@@ -49,3 +49,26 @@ def test_cart_cleanup_runs_once_during_testclient_lifespan(monkeypatch):
         assert events == ["started"]
 
     assert events == ["started", "stopped"]
+
+
+def test_payment_reconciliation_wait_does_not_delay_ttl(monkeypatch):
+    started, release, ttl_done = Event(), Event(), Event()
+
+    def reconcile_once():
+        started.set()
+        assert release.wait(timeout=5)
+
+    async def cleanup_loop(stop_event):
+        assert await asyncio.to_thread(started.wait, 5)
+        ttl_done.set()
+        await stop_event.wait()
+
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "saas")
+    monkeypatch.setenv("YOOKASSA_TEST_RECONCILIATION_ENABLED", "1")
+    monkeypatch.setattr(ttl_cleanup.payment_reconciliation, "reconcile_once", reconcile_once)
+    monkeypatch.setattr(ttl_cleanup, "_cleanup_loop", cleanup_loop)
+    with TestClient(create_app()):
+        try:
+            assert ttl_done.wait(timeout=5) and started.is_set()
+        finally:
+            release.set()

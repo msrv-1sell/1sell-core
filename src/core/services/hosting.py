@@ -1,9 +1,13 @@
 """SaaS entitlements and resource usage, independent of customer payments."""
 
+from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import Literal
+import os
+import re
+from typing import Annotated, Literal
 
+from pydantic import BaseModel, StringConstraints
 from sqlalchemy import text
 
 from ..mw.tenant import integration_access_mode
@@ -17,6 +21,7 @@ class HostingPlan(str, Enum):
 
 ORDER_LIMITS = {HostingPlan.FREE: 300, HostingPlan.PRO: 5000, HostingPlan.ENTERPRISE: None}
 SKU_LIMITS = {HostingPlan.FREE: 3000, HostingPlan.PRO: 100_000, HostingPlan.ENTERPRISE: None}
+MAX_AI_TOKENS = 2**53 - 1
 HostingPeriodStatus = Literal["unpaid", "scheduled", "active", "expired"]
 
 
@@ -73,6 +78,75 @@ def order_usage(session, tenant_id, start, end):
         FROM orders
         WHERE tenant_id = :tenant AND created_at >= :start AND created_at < :end
     """), {"tenant": tenant_id, "start": start, "end": end}).one()
+
+
+AiCounter = Annotated[str, StringConstraints(pattern=r"^[0-9]+$")]
+
+
+class AiUsageTotals(BaseModel):
+    tokens: AiCounter
+    cost_microrubles: AiCounter
+    gitsell_credits: AiCounter
+    unpriced_events: AiCounter
+
+
+def ai_usage(session, tenant_id, start, end):
+    tokens, cost, credits, unpriced = session.execute(text("""
+        WITH completed AS (
+            SELECT tokens, cost_microrubles, gitsell_credits,
+                   coalesce(cost_known, reserved_tokens IS NULL OR cost_microrubles > 0) AS priced
+            FROM ai_usage_events
+            WHERE tenant_id = :tenant AND occurred_at >= :start AND occurred_at < :end
+              AND (reserved_tokens IS NULL OR settled_at IS NOT NULL)
+        )
+        SELECT coalesce(sum(tokens), 0), coalesce(sum(cost_microrubles) FILTER (WHERE priced), 0),
+               coalesce(sum(gitsell_credits), 0), count(*) FILTER (WHERE NOT priced)
+        FROM completed
+    """), {"tenant": tenant_id, "start": start, "end": end}).one()
+    return {"tokens": str(tokens), "cost_microrubles": str(cost),
+            "gitsell_credits": str(credits), "unpriced_events": str(unpriced)}
+
+
+def ai_token_limit(plan: HostingPlan, tenant_id: str | None = None) -> int:
+    setting = f"SAAS_AI_{plan.name}_TOKENS_PER_MONTH"
+    if tenant_id and tenant_id == os.getenv("AI_ASSISTANT_DEMO_TENANT"):
+        setting = "AI_ASSISTANT_DEMO_TOKENS_PER_MONTH"
+    configured = os.getenv(setting, "")
+    if integration_access_mode() != "saas" or not re.fullmatch(r"[0-9]{1,16}", configured):
+        return 0
+    limit = int(configured)
+    return limit if limit <= MAX_AI_TOKENS else 0
+
+
+def ai_token_usage(session, tenant_id, start, end) -> tuple[int, int]:
+    used, reserved = session.execute(text("""
+        SELECT coalesce(sum(tokens) FILTER (WHERE settled_at IS NOT NULL), 0),
+               coalesce(sum(reserved_tokens) FILTER (WHERE settled_at IS NULL), 0)
+        FROM ai_usage_events
+        WHERE tenant_id = :tenant AND occurred_at >= :start AND occurred_at < :end
+          AND reserved_tokens IS NOT NULL
+    """), {"tenant": tenant_id, "start": start, "end": end}).one()
+    return int(used), int(reserved)
+
+
+def pro_quote(session, tenant_id, at):
+    price = os.getenv("SAAS_PRO_MONTHLY_KOPECKS", "")
+    if integration_access_mode() != "saas" or not re.fullmatch(r"[1-9][0-9]{0,11}", price):
+        return None
+    if hosting_plan(session, tenant_id, at)[0] == HostingPlan.ENTERPRISE:
+        return None
+    last_end, pending = session.execute(text("""
+        SELECT max(period_end) FILTER (WHERE paid_at IS NOT NULL AND period_start <= :at),
+               bool_or(period_end > :at AND (paid_at IS NULL OR period_start > :at))
+        FROM hosting_invoices WHERE tenant_id = :tenant
+    """), {"tenant": tenant_id, "at": at}).one()
+    if pending:
+        return None
+    today = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = max(today, last_end) if last_end else today
+    year, month = (start.year + 1, 1) if start.month == 12 else (start.year, start.month + 1)
+    end = start.replace(year=year, month=month, day=min(start.day, monthrange(year, month)[1]))
+    return {"amount_kopecks": price, "period_start": start, "period_end": end}
 
 
 def sku_usage(session, tenant_id):

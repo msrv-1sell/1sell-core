@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, HTTPException, Path, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AwareDatetime, BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
 from ..services.hosting import (
-    HostingPeriodStatus, HostingPlan, ORDER_LIMITS, SKU_LIMITS, hosting_period_status, hosting_plan,
+    AiUsageTotals, HostingPeriodStatus, HostingPlan, ORDER_LIMITS, SKU_LIMITS, ai_usage, hosting_period_status, hosting_plan,
     lock_hosting, order_usage, sku_usage, utc_month,
 )
 
@@ -57,6 +57,52 @@ class TenantBilling(TenantPlan):
     period: UsagePeriod
     usage: OrderUsage
     orders_per_month_limit: int | None = Field(description="SaaS monthly order limit. Null for Enterprise.")
+
+
+class AiUsageEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    event_id: UUID
+    occurred_at: AwareDatetime
+    tokens: int = Field(strict=True, ge=0, le=2**53 - 1)
+    cost_microrubles: int = Field(strict=True, ge=0, le=2**53 - 1)
+
+
+@router.post("/tenants/{tenant_id}/ai-usage", status_code=202)
+def record_ai_usage(tenant_id: TenantId, event: AiUsageEvent, credentials: BillingCredentials):
+    require_operator(credentials)
+    params = {"tenant_id": tenant_id, **event.model_dump()}
+    with session_scope(tenant_id=tenant_id) as session:
+        lock_hosting(session, tenant_id)
+        if not session.scalar(text("SELECT id FROM tenants WHERE id = :tenant_id FOR KEY SHARE"), params):
+            raise HTTPException(404, detail={"code": "tenant_not_found"})
+        event_id = session.scalar(text("""
+            INSERT INTO ai_usage_events (tenant_id, event_id, occurred_at, tokens, cost_microrubles)
+            VALUES (:tenant_id, :event_id, :occurred_at, :tokens, :cost_microrubles)
+            ON CONFLICT (tenant_id, event_id) DO NOTHING RETURNING event_id
+        """), params)
+        if event_id is None:
+            prior = session.execute(text("""
+                SELECT occurred_at, tokens, cost_microrubles, reserved_tokens FROM ai_usage_events
+                WHERE tenant_id = :tenant_id AND event_id = :event_id
+            """), params).mappings().one()
+            if prior["reserved_tokens"] is not None or any(
+                prior[key] != params[key] for key in ("occurred_at", "tokens", "cost_microrubles")
+            ):
+                raise HTTPException(409, detail={"code": "ai_usage_event_conflict"})
+    return {"event_id": event.event_id}
+
+
+class OperatorAiUsage(AiUsageTotals):
+    period: UsagePeriod
+
+
+@router.get("/tenants/{tenant_id}/ai-usage", responses={200: {"model": OperatorAiUsage}})
+def get_ai_usage(tenant_id: TenantId, credentials: BillingCredentials):
+    require_operator(credentials)
+    start, end = utc_month(datetime.now(timezone.utc))
+    with session_scope(tenant_id=tenant_id) as session:
+        return {"period": {"start": start, "end": end}, **ai_usage(session, tenant_id, start, end)}
 
 
 def require_operator(credentials: HTTPAuthorizationCredentials | None) -> None:
@@ -207,6 +253,7 @@ def issue_hosting_invoice(
     terms["plan"] = issue.plan.value
     try:
         with session_scope(tenant_id=tenant_id) as session:
+            lock_hosting(session, tenant_id)
             row = session.execute(text("""
                 INSERT INTO hosting_invoices
                     (id, tenant_id, external_number, plan, currency, amount_kopecks, period_start, period_end)

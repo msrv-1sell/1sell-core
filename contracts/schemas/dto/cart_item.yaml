@@ -1,6 +1,14 @@
 type: object
 required: [offer_id, qty]
 properties:
+  title:
+    type: string
+    nullable: true
+    description: Название товара
+  variant_label:
+    type: string
+    nullable: true
+    description: Описание выбранного варианта товара
   offer_id:
     type: string
     description: "Идентификатор офера (варианта)"
@@ -9,6 +17,11 @@ properties:
     format: decimal
     minimum: 0.001
     description: "Количество (может быть нецелым)"
+  price:
+    type: number
+    format: decimal
+    nullable: true
+    description: Сохранённая цена позиции в GET /cart
   price_snapshot:
     type: object
     description: "Снимок цены на момент добавления"

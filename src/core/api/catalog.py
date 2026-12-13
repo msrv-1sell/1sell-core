@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-from typing import Optional
+from typing import Annotated, Optional
 
 from fastapi import APIRouter, Query, Response, HTTPException
-from sqlalchemy import and_, MetaData, Table, select, func, text
+from sqlalchemy import and_, select, func, text
 import hashlib
 import json
 
+from ..catalog_attributes import ATTRIBUTE_STORAGE_COLUMNS, catalog_attributes, catalog_specifications
+from ..catalog_media import catalog_gallery_items, catalog_media_kind, catalog_media_urls
 from ..db import session_scope
+from ..table_metadata import reflected_tables
 from ..mw.tenant import get_tenant_id
 from ..models.catalog import ProductPublic, ProductDetail, OfferPublic, Money, Price
 from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE
@@ -71,10 +74,11 @@ def list_catalog_products(
         description="Сортировка: updated_desc, updated_asc, price_asc, price_desc, title_asc, title_desc",
     ),
     response: Response = None,
+    limit: Annotated[int | None, Query(ge=1, le=101)] = None,
+    offset: Annotated[int, Query(ge=0, le=100_000)] = 0,
 ) -> list[ProductPublic]:
     if response is not None:
         response.headers.append("Vary", "X-Tenant-Id")
-    md = MetaData()
     price_min_value: Optional[float] = None
     price_max_value: Optional[float] = None
 
@@ -100,10 +104,9 @@ def list_catalog_products(
         if price_max_value < 0:
             price_max_value = None
     with session_scope() as s:
-        t_products = Table("products", md, autoload_with=s.bind)
-        t_offers = Table("offers", md, autoload_with=s.bind)
-        t_prices = Table("prices", md, autoload_with=s.bind)
-        t_categories = Table("categories", md, autoload_with=s.bind)
+        t_products, t_offers, t_prices, t_categories = reflected_tables(
+            s, "products", "offers", "prices", "categories",
+        )
 
         # Получаем продукты с информацией о категориях
         stmt = select(
@@ -299,7 +302,10 @@ def list_catalog_products(
             # По умолчанию сортируем по дате обновления
             order_clause = t_products.c.updated_at.desc().nullslast()
 
-        product_rows = s.execute(stmt.order_by(order_clause)).mappings().all()
+        stmt = stmt.order_by(order_clause)
+        if limit is not None:
+            stmt = stmt.order_by(t_products.c.id).limit(limit).offset(offset)
+        product_rows = s.execute(stmt).mappings().all()
 
         result = []
         for product_row in product_rows:
@@ -340,19 +346,9 @@ def list_catalog_products(
                     amount=float(min_price_row[0]), currency=min_price_row[1] or "RUB"
                 )
 
-            # Обрабатываем изображения для primary_image_url
-            images = product_data.get("images", [])
-            if isinstance(images, str):
-                # Если images - это строка (JSON), парсим её
-                try:
-                    images = json.loads(images) if images else []
-                except (ValueError, TypeError):
-                    images = []
-            elif not isinstance(images, list):
-                images = []
-
-            # Определяем primary_image_url (первое изображение)
-            primary_image_url = images[0] if images else None
+            primary_image_url = next(
+                (url for url in catalog_media_urls(product_data.get("images")) if catalog_media_kind(url) == "image"), None,
+            )
 
             # Обрабатываем атрибуты продукта
             attributes = product_data.get("attributes", {})
@@ -416,14 +412,11 @@ def get_product_detail(
     """Получить детальную информацию о продукте"""
     if response is not None:
         response.headers.append("Vary", "X-Tenant-Id")
-    md = MetaData()
 
     with session_scope() as s:
-        t_products = Table("products", md, autoload_with=s.bind)
-        t_offers = Table("offers", md, autoload_with=s.bind)
-        t_prices = Table("prices", md, autoload_with=s.bind)
-        t_stocks = Table("stocks", md, autoload_with=s.bind)
-        t_categories = Table("categories", md, autoload_with=s.bind)
+        t_products, t_offers, t_prices, t_stocks, t_categories = reflected_tables(
+            s, "products", "offers", "prices", "stocks", "categories",
+        )
 
         # Получаем продукт с информацией о категории
         stmt = (
@@ -464,28 +457,13 @@ def get_product_detail(
             else:
                 primary_category_path = category_path
 
-        # Обрабатываем изображения
-        images = product_data.get("images", [])
-        if isinstance(images, str):
-            try:
-                images = json.loads(images) if images else []
-            except (ValueError, TypeError):
-                images = []
-        elif not isinstance(images, list):
-            images = []
+        gallery = catalog_gallery_items(catalog_media_urls(product_data.get("images")))
+        images = [item["url"] for item in gallery if item["kind"] == "image"]
 
         # Определяем primary_image_url (первое изображение)
         primary_image_url = images[0] if images else None
 
-        # Обрабатываем атрибуты продукта
-        attributes = product_data.get("attributes", {})
-        if isinstance(attributes, str):
-            try:
-                attributes = json.loads(attributes) if attributes else {}
-            except (ValueError, TypeError):
-                attributes = {}
-        elif not isinstance(attributes, dict):
-            attributes = {}
+        attributes = catalog_attributes(product_data.get("attributes"))
 
         # Преобразуем канонические атрибуты в простой формат
         processed_attributes = {}
@@ -524,37 +502,9 @@ def get_product_detail(
         for offer_row in offers_rows:
             offer_data = dict(offer_row)
 
-            # Обрабатываем изображения оффера
-            offer_images = offer_data.get("images", [])
-            if isinstance(offer_images, str):
-                try:
-                    offer_images = json.loads(offer_images) if offer_images else []
-                except (ValueError, TypeError):
-                    offer_images = []
-            elif not isinstance(offer_images, list):
-                offer_images = []
+            media = offer_media(offer_data)
 
-            # Обрабатываем видео оффера
-            offer_videos = offer_data.get("videos", [])
-            if isinstance(offer_videos, str):
-                try:
-                    offer_videos = json.loads(offer_videos) if offer_videos else []
-                except (ValueError, TypeError):
-                    offer_videos = []
-            elif not isinstance(offer_videos, list):
-                offer_videos = []
-
-            # Обрабатываем атрибуты оффера
-            offer_attributes = offer_data.get("attributes", {})
-            if isinstance(offer_attributes, str):
-                try:
-                    offer_attributes = (
-                        json.loads(offer_attributes) if offer_attributes else {}
-                    )
-                except (ValueError, TypeError):
-                    offer_attributes = {}
-            elif not isinstance(offer_attributes, dict):
-                offer_attributes = {}
+            offer_attributes = catalog_attributes(offer_data.get("attributes"))
 
             # Преобразуем канонические атрибуты оффера
             processed_offer_attributes = {}
@@ -594,9 +544,9 @@ def get_product_detail(
                     price=price,
                     in_stock=available_quantity > 0,
                     available_quantity=available_quantity,
-                    images=offer_images,
-                    videos=offer_videos,
+                    **media,
                     attributes=processed_offer_attributes,
+                    specifications=catalog_specifications(offer_attributes),
                     description_md=description_md,
                     description_html=description_html,
                 )
@@ -627,7 +577,9 @@ def get_product_detail(
             min_price=min_price,
             primary_image_url=primary_image_url,
             images=images,
+            gallery=gallery,
             attributes=processed_attributes,
+            specifications=catalog_specifications(attributes),
             description_md=description_md,
             description_html=description_html,
             offers=offers,
@@ -651,15 +603,11 @@ def list_catalog_offers(
 ) -> list[OfferPublic]:
     if response is not None:
         response.headers.append("Vary", "X-Tenant-Id")
-    md = MetaData()
     with session_scope() as s:
-        t_offers = Table("offers", md, autoload_with=s.bind)
-        t_prices = Table("prices", md, autoload_with=s.bind)
-        t_stocks = Table("stocks", md, autoload_with=s.bind)
-
-        t_products = Table("products", md, autoload_with=s.bind)
+        t_offers, t_prices, t_stocks, t_products = reflected_tables(s, "offers", "prices", "stocks", "products")
         stmt = (
-            select(t_offers, t_prices.c.price_type, t_prices.c.amount, t_prices.c.currency,
+            select(*(column for column in t_offers.c if column.name not in ATTRIBUTE_STORAGE_COLUMNS),
+                   t_prices.c.price_type, t_prices.c.amount, t_prices.c.currency,
                    t_prices.c.updated_at.label("price_updated_at"),
                    AgentStockRepository.available_quantity().label("stock_qty"))
             .join(t_products, t_offers.c.product_id == t_products.c.id)
@@ -699,34 +647,9 @@ def list_catalog_offers(
                 )
 
             # Обрабатываем атрибуты
-            attributes = offer_data.get("attributes", {})
-            if isinstance(attributes, str):
-                try:
-                    attributes = json.loads(attributes) if attributes else {}
-                except (ValueError, TypeError):
-                    attributes = {}
-            elif not isinstance(attributes, dict):
-                attributes = {}
+            attributes = catalog_attributes(offer_data.get("attributes"))
 
-            # Обрабатываем изображения
-            images = offer_data.get("images", [])
-            if isinstance(images, str):
-                try:
-                    images = json.loads(images) if images else []
-                except (ValueError, TypeError):
-                    images = []
-            elif not isinstance(images, list):
-                images = []
-
-            # Обрабатываем видео
-            videos = offer_data.get("videos", [])
-            if isinstance(videos, str):
-                try:
-                    videos = json.loads(videos) if videos else []
-                except (ValueError, TypeError):
-                    videos = []
-            elif not isinstance(videos, list):
-                videos = []
+            media = offer_media(offer_data)
 
             # Удаляем поля цены и медиа из данных предложения
             fields_to_remove = [
@@ -746,11 +669,11 @@ def list_catalog_offers(
                 OfferPublic(
                     **offer_data,
                     attributes=attributes,
+                    specifications=catalog_specifications(attributes),
                     price=price,
                     in_stock=available_quantity > 0,
                     available_quantity=available_quantity,
-                    images=images,
-                    videos=videos,
+                    **media,
                 )
             )
 
@@ -760,3 +683,13 @@ def list_catalog_offers(
             _set_cache_headers(response, etag, max_age=0)
 
         return result
+
+
+def offer_media(offer):
+    gallery = catalog_gallery_items(catalog_media_urls(offer.get("images")))
+    videos = [item["url"] for item in gallery if item["kind"] == "video"]
+    return {
+        "gallery": gallery,
+        "images": [item["url"] for item in gallery if item["kind"] == "image"],
+        "videos": list(dict.fromkeys([*videos, *catalog_media_urls(offer.get("videos"))])),
+    }

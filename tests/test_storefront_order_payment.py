@@ -1,4 +1,6 @@
 import json
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from secrets import token_urlsafe
 
 import httpx
@@ -7,7 +9,10 @@ from sqlalchemy import text
 
 from src.core.db import session_scope
 from src.core.payments.connectors.yookassa import YooKassaTestConnector
+from src.core.repositories.access_tokens import AccessTokensRepository
+from src.core.repositories.payments import PaymentsRepository
 from src.core.services.agent_stock_cleanup import cleanup_agent_stock_once
+from src.core.services.seller_memberships import ROLE_OPERATIONS
 
 from test_agent_checkout import checkout
 from test_checkout_stock_reservations import expire, state
@@ -88,6 +93,155 @@ def test_only_order_owner_can_start_and_read(storefront, monkeypatch):
         **payment, "next_action": None, "reservation_state": "consumed", "payment_status": "succeeded",
     }
     assert tuple(state(payment["order_id"])) == ("consumed", 1, 0, shop)
+
+
+@pytest.fixture
+def refund_summary_seller(storefront):
+    _, shop, *_ = storefront
+    seller_token = token_urlsafe(32)
+    with session_scope(tenant_id=shop) as session:
+        seller_id = session.scalar(text("""
+            INSERT INTO users (email, is_confirmed) VALUES (:email, true) RETURNING id
+        """), {"email": f"refund-{shop}@example.test"})
+        AccessTokensRepository(session).create(
+            seller_id, seller_token, datetime.now(timezone.utc) + timedelta(minutes=10),
+        )
+        session.execute(text("""
+            INSERT INTO seller_memberships (tenant_id, user_id, role)
+            VALUES (:shop, :user, 'staff'), (:other, :user, 'staff')
+        """), {"shop": shop, "other": f"other-{shop}", "user": seller_id})
+    try:
+        yield {"Authorization": f"Bearer {seller_token}"}
+    finally:
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("DELETE FROM users WHERE id = :id"), {"id": seller_id})
+
+
+def test_refund_summary_matches_buyer_and_seller_for_selected_payment(storefront, refund_summary_seller, monkeypatch):
+    client, shop, offer, host, foreign, integration, buyer_token = storefront
+    buyer = {**host, "Authorization": f"Bearer {buyer_token}"}
+    seller = refund_summary_seller
+    monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {"provider": "dev"}}))
+    with session_scope(tenant_id=shop) as session:
+        session.execute(text("UPDATE prices SET amount = 1000.00, currency = 'RUB' WHERE offer_id = :offer"),
+                        {"offer": offer})
+    created, payment_url = create_order(client, buyer, offer)
+    order_id = created.json()["id"]
+    order_url = f"{ORDERS}/{order_id}"
+    seller_url = f"/api/v1/seller/shops/{shop}/orders/detail"
+    params = {"order_id": order_id}
+
+    def assert_summary(payment_status, summary, *, expected_payment_id):
+        for result in (
+            client.get(payment_url, headers=buyer),
+            client.post(payment_url, headers=buyer),
+            client.get(order_url, headers=buyer),
+            client.get(seller_url, headers=seller, params=params),
+        ):
+            assert result.status_code == 200, result.text
+            data = result.json()
+            assert data["payment_status"] == payment_status
+            assert data["refund_summary"] == summary
+            assert Decimal(str(data.get("amount", data.get("total")))) == Decimal("1000.00")
+            if "payment_id" in data:
+                assert data["payment_id"] == expected_payment_id
+            assert "provider-refund-private" not in result.text
+            assert "refund-payload-private" not in result.text
+
+    assert client.get(payment_url, headers=buyer).json()["refund_summary"] is None
+    started = client.post(payment_url, headers=buyer)
+    assert started.status_code == 200, started.text
+    payment_id = started.json()["payment_id"]
+    assert client.post("/api/v1/payments/webhook/dev", headers=integration, json={
+        "payment_id": payment_id, "status": "succeeded",
+    }).status_code == 200
+    assert_summary("succeeded", None, expected_payment_id=payment_id)
+
+    pending_id = f"{payment_id}-pending"
+    with session_scope(tenant_id=shop) as session:
+        repo = PaymentsRepository(session)
+        repo.create_refund(f"{payment_id}-failed", payment_id, Decimal("21.01"), "RUB", "failed", {})
+    assert_summary("succeeded", None, expected_payment_id=payment_id)
+
+    with session_scope(tenant_id=shop) as session:
+        repo = PaymentsRepository(session)
+        repo.create_refund(
+            f"{payment_id}-partial", payment_id, Decimal("250.25"), "RUB", "succeeded",
+            {"private": "refund-payload-private"}, "provider-refund-private",
+        )
+        repo.create_refund(pending_id, payment_id, Decimal("100.10"), "RUB", "pending", {})
+        repo.create_refund(f"{payment_id}-foreign", payment_id, Decimal("125.00"), "USD", "succeeded", {})
+    partial = {"currency": "RUB", "refunded_amount": "250.25", "pending_amount": "100.10"}
+    for _ in range(2):
+        assert_summary("succeeded", partial, expected_payment_id=payment_id)
+
+    other_buyer = {**buyer, "Authorization": f"Bearer {buyer_token.replace('buyer-123-', 'buyer-456-')}"}
+    for headers in (other_buyer, {**buyer, **foreign}):
+        for result in (client.get(payment_url, headers=headers), client.post(payment_url, headers=headers),
+                       client.get(order_url, headers=headers)):
+            assert result.status_code == 404 and "refund_summary" not in result.json()
+    other_seller_url = f"/api/v1/seller/shops/other-{shop}/orders/detail"
+    result = client.get(other_seller_url, headers=seller, params=params)
+    assert result.status_code == 404 and "refund_summary" not in result.json()
+    with monkeypatch.context() as limited_seller:
+        limited_seller.setitem(ROLE_OPERATIONS, "staff", ("catalog.read",))
+        denied = client.get(seller_url, headers=seller, params=params)
+        assert denied.status_code == 403
+        assert denied.json()["error"]["code"] == "seller_operation_forbidden"
+        assert "refund_summary" not in denied.json()
+
+    with session_scope(tenant_id=shop) as session:
+        PaymentsRepository(session).update_refund(pending_id, status="succeeded")
+    assert_summary("succeeded", {"currency": "RUB", "refunded_amount": "350.35", "pending_amount": "0.00"},
+                   expected_payment_id=payment_id)
+
+    with session_scope(tenant_id=shop) as session:
+        repo = PaymentsRepository(session)
+        repo.create_refund(f"{payment_id}-final", payment_id, Decimal("649.65"), "RUB", "succeeded", {})
+        repo.update_intent(payment_id, status="refunded")
+    assert_summary("refunded", {"currency": "RUB", "refunded_amount": "1000.00", "pending_amount": "0.00"},
+                   expected_payment_id=payment_id)
+
+    newer_id = f"{payment_id}-newer"
+    with session_scope(tenant_id=shop) as session:
+        repo = PaymentsRepository(session)
+        repo.create_intent(newer_id, order_id, Decimal("1000.00"), "RUB", "dev", "succeeded", {}, {})
+    assert_summary("succeeded", None, expected_payment_id=newer_id)
+    with session_scope(tenant_id=shop) as session:
+        PaymentsRepository(session).create_refund(
+            f"{newer_id}-partial", newer_id, Decimal("10.11"), "RUB", "succeeded", {},
+        )
+    assert_summary("succeeded", {"currency": "RUB", "refunded_amount": "10.11", "pending_amount": "0.00"},
+                   expected_payment_id=newer_id)
+
+
+def test_guest_refund_summary_requires_the_original_order_session(storefront, monkeypatch):
+    client, shop, offer, host, foreign, integration, buyer_token = storefront
+    monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {"provider": "dev"}}))
+    created, url = create_order(client, host, offer)
+    guest = {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
+    started = client.post(url, headers=guest)
+    assert started.status_code == 200, started.text
+    payment_id = started.json()["payment_id"]
+    assert started.json()["refund_summary"] is None
+    assert client.post("/api/v1/payments/webhook/dev", headers=integration, json={
+        "payment_id": payment_id, "status": "succeeded",
+    }).status_code == 200
+    with session_scope(tenant_id=shop) as session:
+        repo = PaymentsRepository(session)
+        repo.create_refund(f"{payment_id}-created", payment_id, Decimal("1.45"), "EUR", "created", {})
+        repo.create_refund(f"{payment_id}-pending", payment_id, Decimal("2.30"), "EUR", "pending", {})
+
+    for request in (client.get, client.post):
+        result = request(url, headers=guest)
+        assert result.status_code == 200, result.text
+        assert result.json()["refund_summary"] == {
+            "currency": "EUR", "refunded_amount": "0.00", "pending_amount": "3.75",
+        }
+        for headers in ({**host, GUEST_SESSION: token_urlsafe(32)}, {**guest, **foreign},
+                        {**guest, "Authorization": f"Bearer {buyer_token}"}):
+            denied = request(url, headers=headers)
+            assert denied.status_code == 404 and "refund_summary" not in denied.json()
 
 
 def test_guest_scope_and_reversible_unavailability(storefront, monkeypatch):
@@ -220,6 +374,21 @@ def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypa
     assert len(attempts) >= 2 and all(attempt == attempts[0] for attempt in attempts)
     assert recovered["payment_id"] == pending["payment_id"]
 
+    def journal():
+        with session_scope(tenant_id=shop) as session:
+            return session.execute(text("""
+                SELECT operation, operation_id, last_seen_at, resolved_at
+                FROM payment_discrepancies WHERE order_id = :order
+            """), {"order": order_id}).all()
+
+    assert journal() == []
+    payment.update(test=False, status=final_status)
+    assert client.get(url, headers=buyer).json() == recovered
+    assert tuple(state(order_id)) == ("held", 1, 1, shop)
+    opened, = journal()
+    assert (opened.operation, opened.operation_id, opened.resolved_at) == ("payment", recovered["payment_id"], None)
+
+    payment["test"] = True
     payment["status"] = final_status
     reconciled = client.get(url, headers=buyer).json()
     succeeded = final_status == "succeeded"
@@ -228,3 +397,5 @@ def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypa
     assert tuple(state(order_id)) == (
         "consumed" if succeeded else "released", 1, 0 if succeeded else 1, shop,
     )
+    closed, = journal()
+    assert closed[:3] == opened[:3] and closed.resolved_at >= opened.last_seen_at

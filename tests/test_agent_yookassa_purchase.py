@@ -117,6 +117,17 @@ def test_sandbox_purchase_reconciles_verified_payment(sandbox_checkout):
     assert client.get(endpoint, headers=headers(buyer["X-Tenant-Id"], other_grant)).status_code == 404
     assert len(calls) == before
 
+    def journal():
+        with session_scope(tenant_id=buyer["X-Tenant-Id"]) as session:
+            return session.execute(text("""
+                SELECT operation, operation_id, first_seen_at, last_seen_at, resolved_at
+                FROM payment_discrepancies WHERE order_id = :order
+            """), {"order": pending["order_id"]}).all()
+
+    controls["fail_read"] = True
+    assert client.get(endpoint, headers=buyer).json() == pending
+    assert journal() == []
+    controls["fail_read"] = False
     for mismatch in (
         {"test": False}, {"id": "foreign-payment"}, {"metadata": {}},
         {"amount": {"value": "39.99", "currency": "RUB"}},
@@ -124,12 +135,19 @@ def test_sandbox_purchase_reconciles_verified_payment(sandbox_checkout):
     ):
         controls["read_override"] = {"status": "succeeded", **mismatch}
         assert client.get(endpoint, headers=buyer).json() == pending
+    opened, = journal()
+    assert (opened.operation, opened.operation_id, opened.resolved_at) == ("payment", pending["payment_id"], None)
+    assert opened.last_seen_at > opened.first_seen_at
     controls["read_override"] = {"status": "succeeded"}
     controls["fail_read"] = True
     assert client.get(endpoint, headers=buyer).json() == pending
+    assert journal() == [opened]
     controls["fail_read"] = False
     paid = {**pending, "payment_status": "succeeded", "next_action": None}
     assert client.get(endpoint, headers=agent).json() == paid
+    resolved, = journal()
+    assert resolved[:4] == opened[:4]
+    assert resolved.resolved_at >= opened.last_seen_at
     before = len(calls)
     assert client.get(endpoint, headers=buyer).json() == paid
     assert buy(client, url, agent, "new-key").json() == paid

@@ -15,7 +15,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import APIRouter, HTTPException, Header, Request, Depends
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr, constr
-from sqlalchemy import MetaData, Table, select, update, delete
+from sqlalchemy import MetaData, Table, select, update, delete, func
 from sqlalchemy.orm import Session
 
 from ..db import session_scope
@@ -142,10 +142,15 @@ def _merge_guest_cart_to_user(s: Session, user_id: int, guest_token: str) -> Non
     md = MetaData()
     t_carts = Table("carts", md, autoload_with=s.bind)
     t_cart_items = Table("cart_items", md, autoload_with=s.bind)
+    tenant = func.current_setting("app.tenant_id", True)
+    carts = select(t_carts).where(t_carts.c.tenant_id == tenant)
 
+    # Блокируем обе корзины до изменений позиций, сначала гостевую.
     # Находим корзину гостя
     guest_cart = (
-        s.execute(select(t_carts).where(t_carts.c.guest_token == guest_token).limit(1))
+        s.execute(carts.where(
+            t_carts.c.guest_token == guest_token, t_carts.c.user_id.is_(None),
+        ).limit(1).with_for_update())
         .mappings()
         .first()
     )
@@ -155,7 +160,7 @@ def _merge_guest_cart_to_user(s: Session, user_id: int, guest_token: str) -> Non
 
     # Находим или создаем корзину пользователя
     user_cart = (
-        s.execute(select(t_carts).where(t_carts.c.user_id == str(user_id)).limit(1))
+        s.execute(carts.where(t_carts.c.user_id == str(user_id)).limit(1).with_for_update())
         .mappings()
         .first()
     )
@@ -165,7 +170,7 @@ def _merge_guest_cart_to_user(s: Session, user_id: int, guest_token: str) -> Non
         new_cart_id = f"cart-{secrets.token_urlsafe(16)}"
         s.execute(
             t_carts.insert().values(
-                id=new_cart_id, user_id=str(user_id), guest_token=None, version=1
+                id=new_cart_id, user_id=str(user_id), guest_token=None, version=1, tenant_id=guest_cart["tenant_id"]
             )
         )
         user_cart = (
@@ -216,6 +221,7 @@ def _merge_guest_cart_to_user(s: Session, user_id: int, guest_token: str) -> Non
                     offer_id=offer_id,
                     qty=guest_qty,
                     price_snapshot=guest_item["price_snapshot"],
+                    tenant_id=user_cart["tenant_id"],
                 )
             )
 

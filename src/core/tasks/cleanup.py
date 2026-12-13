@@ -11,7 +11,7 @@ from ..celery_app import celery_app
 from ..db import session_scope
 from ..media_client import get_media_client
 from ..media_config import media_config
-from ..media_scope import lock_media_store, managed_media_key, media_prefix, owns_media_key
+from ..media_scope import lock_media_store, media_prefix, owns_media_key, retained_media_key
 from ..mw.tenant import integration_access_mode, tenant_var
 from ..repositories.tenants import maintenance_tenants
 from ..services.ttl_cleanup import cleanup_carts_once
@@ -160,7 +160,19 @@ def cleanup_orphaned_media() -> dict:
                                     raise
                                 continue
                             if isinstance(items, list):
-                                references.update(managed_media_key(url) for url in items if isinstance(url, str))
+                                references.update(
+                                    retained_media_key(url, tenant_id) for url in items if isinstance(url, str)
+                                )
+
+                    appearance_images = session.execute(text("""
+                        WITH settings AS (
+                            SELECT draft AS data FROM storefront_appearance WHERE tenant_id = :tenant
+                            UNION ALL
+                            SELECT settings AS data FROM storefront_appearance_publications WHERE tenant_id = :tenant
+                        )
+                        SELECT data ->> 'logo_url' FROM settings UNION SELECT data ->> 'cover_url' FROM settings
+                    """), {"tenant": tenant_id or "default"}).scalars()
+                    references.update(retained_media_key(url, tenant_id) for url in appearance_images if url)
 
                     media_client = get_media_client()
                     prefix = root / media_prefix(tenant_id) if saas else root

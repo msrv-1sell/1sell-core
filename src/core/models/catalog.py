@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Literal
 from pydantic import BaseModel, Field
 
 
@@ -22,6 +22,14 @@ class Price(BaseModel):
     updated_at: Optional[datetime] = Field(default=None, description="Обновлено")
 
 
+class GalleryMedia(BaseModel):
+    kind: Literal["image", "video"]
+    url: str
+
+
+Specification = str | bool | int | float
+
+
 class ProductDetail(BaseModel):
     """Детальная информация о продукте для PDP"""
 
@@ -40,8 +48,12 @@ class ProductDetail(BaseModel):
     images: List[str] = Field(
         default_factory=list, description="Список URL изображений продукта"
     )
+    gallery: list[GalleryMedia] = Field(default_factory=list, description="Фото и видео товара в порядке витрины")
     attributes: Optional[Dict[str, Any]] = Field(
         default=None, description="Атрибуты продукта (бренд, материал и т.д.)"
+    )
+    specifications: dict[str, Specification | list[Specification]] = Field(
+        default_factory=dict, description="Характеристики для отображения в карточке товара"
     )
     description_md: Optional[str] = Field(
         default=None, description="Описание продукта в Markdown"
@@ -89,11 +101,15 @@ class OfferPublic(BaseModel):
     images: List[str] = Field(
         default_factory=list, description="Список URL изображений варианта"
     )
+    gallery: list[GalleryMedia] = Field(default_factory=list, description="Фото и видео варианта в порядке витрины")
     videos: List[str] = Field(
         default_factory=list, description="Список URL видео (YouTube/Vimeo)"
     )
     attributes: Optional[Dict[str, Any]] = Field(
         default=None, description="Атрибуты варианта (цвет, размер и т.д.)"
+    )
+    specifications: dict[str, Specification | list[Specification]] = Field(
+        default_factory=dict, description="Характеристики варианта для отображения на витрине"
     )
     description_md: Optional[str] = Field(
         default=None, description="Описание оффера в Markdown"

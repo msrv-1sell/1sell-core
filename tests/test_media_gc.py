@@ -82,6 +82,26 @@ def test_cleanup_orphaned_media_with_orphaned_files():
             mock_client.delete_object.assert_any_call("orphaned2.jpg")
 
 
+def test_saas_cleanup_keeps_referenced_media_after_domain_changes(monkeypatch, tmp_path):
+    tenant = "demo-store"
+    prefix = f"tenants/{tenant.encode().hex()}/"
+    directory = tmp_path / prefix
+    directory.mkdir(parents=True)
+    (directory / "linked.webp").write_bytes(b"synthetic referenced cover")
+    (directory / "abandoned.webp").write_bytes(b"synthetic orphan")
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "saas")
+    monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", '{"new.example.test":"demo-store"}')
+    monkeypatch.setattr("src.core.tasks.cleanup.maintenance_tenants", lambda: [tenant])
+    with patch("src.core.tasks.cleanup.session_scope") as scope:
+        db = scope.return_value.__enter__.return_value
+        db.execute.return_value.fetchall.return_value = [(f'["https://old.example.test/media/{prefix}linked.webp"]',)]
+        result = cleanup_orphaned_media()
+    assert result["status"] == "success"
+    assert result["deleted_count"] == 1
+    assert (directory / "linked.webp").is_file()
+    assert not (directory / "abandoned.webp").exists()
+
+
 def test_cleanup_orphaned_media_with_errors():
     """Тест очистки с ошибками при удалении"""
     # Создаем тестовые файлы

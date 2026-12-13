@@ -3,6 +3,8 @@ from hashlib import sha256
 from sqlalchemy import MetaData, Table, and_, func, or_, select
 from sqlalchemy.orm import Session
 
+from ..table_metadata import reflected_tables
+
 from .agent_stock import AgentStockRepository, WAREHOUSE
 
 
@@ -87,10 +89,7 @@ class AgentCheckoutRepository:
         ))
 
     def catalog_rows(self, offer_ids, skus, *, lock=False):
-        offers = self.table("offers")
-        products = self.table("products")
-        prices = self.table("prices")
-        stocks = self.table("stocks")
+        offers, products, prices, stocks = reflected_tables(self.session, "offers", "products", "prices", "stocks")
         now = func.clock_timestamp() if lock else func.statement_timestamp()
         query = (
             select(offers.c.id, offers.c.sku, prices.c.amount, prices.c.currency, AgentStockRepository.available_quantity())

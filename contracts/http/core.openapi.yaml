@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.36
+  version: 0.1.37
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -217,6 +217,61 @@ paths:
                   sale_settings: { $ref: '#/components/schemas/ShopSaleSettings' }
         '404':
           description: Неизвестный домен витрины в режиме SaaS.
+  /meta/appearance:
+    get:
+      operationId: getStorefrontAppearance
+      summary: Read the requested storefront's published appearance
+      security: []
+      responses:
+        '200':
+          description: The publication for the storefront resolved from the request host
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [version, settings]
+                properties:
+                  version:
+                    type: string
+                    format: uuid
+                    nullable: true
+                  settings:
+                    type: object
+                    nullable: true
+                    description: Null indicates the standard storefront appearance.
+                    properties:
+                      theme:
+                        type: string
+                        enum: [classic, soft]
+                      accent:
+                        type: string
+                        pattern: '^#[0-9a-f]{6}$'
+                      brand:
+                        type: string
+                        nullable: true
+                      headline:
+                        type: string
+                        nullable: true
+                      description:
+                        type: string
+                        nullable: true
+                      logo_url:
+                        type: string
+                        nullable: true
+                      cover_url:
+                        type: string
+                        nullable: true
+                      navigation:
+                        type: array
+                        items:
+                          type: object
+                          required: [target, label]
+                          properties:
+                            target:
+                              type: string
+                              enum: [home, catalog, account]
+                            label:
+                              type: string
   /meta/auth-config:
     get:
       operationId: getAuthConfig
@@ -403,11 +458,16 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
   /orders/statuses:batch:
-    post:
+    patch:
       operationId: batchOrderStatuses
-      summary: Batch update of order statuses and tracking
+      summary: Обновить статусы заказов
+      description: Для отсутствующих заказов Core возвращает ошибки по индексам позиций.
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - in: header
+          name: Idempotency-Key
+          required: false
+          schema: { type: string, maxLength: 64 }
+          description: Принимается для совместимости. Повтор того же статуса сохраняет время изменения заказа.
       requestBody:
         required: true
         content:
@@ -418,11 +478,75 @@ paths:
                 $ref: '#/components/schemas/OrderStatusUpdate'
       responses:
         '200':
-          description: Batch result
+          description: Итоги обновления
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/BatchResult'
+                type: object
+                required: [succeeded, failed]
+                properties:
+                  succeeded: { type: integer, minimum: 0 }
+                  failed: { type: integer, minimum: 0 }
+                  errors:
+                    type: array
+                    nullable: true
+                    items:
+                      type: object
+                      required: [index, code, message]
+                      properties:
+                        index: { type: integer, minimum: 0 }
+                        code: { type: string }
+                        message: { type: string }
+                        details: { type: object, nullable: true, additionalProperties: true }
+  /orders/marketplace-statuses:batch:
+    patch:
+      operationId: applyMarketplaceStatuses
+      summary: Сверка статусов импортированных заказов
+      description: >-
+        Требует ключ интеграции с правом записи. Применяет изменения в указанном
+        канале авторизованного магазина. Повторные и запоздалые статусы
+        сохраняют текущий статус и время изменения заказа. Для найденных заказов
+        сохраняются последний наблюдённый статус, время его обработки и результат сверки.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [channel, items]
+              properties:
+                channel:
+                  $ref: '#/components/schemas/MarketplaceChannel'
+                items:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  description: Идентификаторы заказов должны быть уникальны в пакете.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [id, status]
+                    properties:
+                      id: { type: string, minLength: 1, maxLength: 64 }
+                      status:
+                        type: string
+                        enum: [new, processing, packed, shipped, ready_for_pickup, delivered, cancelled, partially_returned, returned]
+      responses:
+        '200':
+          description: Итоги сверки статусов
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated, unchanged, stale, missing]
+                properties:
+                  updated: { type: integer, minimum: 0 }
+                  unchanged: { type: integer, minimum: 0 }
+                  stale: { type: integer, minimum: 0 }
+                  missing: { type: integer, minimum: 0 }
+        '422':
+          description: Неверный канал или некорректный пакет
   /catalog/products:
     get:
       operationId: listCatalogProducts
@@ -452,6 +576,14 @@ paths:
           name: q
           schema: { type: string }
           description: Поиск по названию товара без учёта регистра
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 101 }
+          description: Максимальное число товаров в ответе
+        - in: query
+          name: offset
+          schema: { type: integer, minimum: 0, maximum: 100000, default: 0 }
+          description: Число пропущенных товаров при заданном limit
         - in: query
           name: sort
           schema:
@@ -920,7 +1052,12 @@ paths:
   /cart:
     get:
       operationId: getCart
-      summary: Get current cart (by user or guest_token)
+      summary: Получить текущую корзину
+      description: Для очистки корзины передайте полученный ETag без преобразований в If-Match.
+      security:
+        - bearerAuth: []
+        - guestCartCookie: []
+        - {}
       parameters:
         - $ref: '#/components/parameters/CartId'
       responses:
@@ -928,10 +1065,11 @@ paths:
           description: Current cart
           headers:
             ETag:
-              schema: { type: string }
+              description: Слабый ETag текущей версии корзины.
+              schema: { type: string, pattern: '^W/"[0-9]+"$', example: 'W/"12"' }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Cart' }
+              schema: { $ref: '#/components/schemas/CurrentCart' }
         '401':
           description: Unauthorized
           content:
@@ -953,6 +1091,26 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Cart' }
+    delete:
+      operationId: clearCart
+      summary: Clear the current session's cart
+      description: An authenticated buyer or guest session can empty its existing cart in the current storefront.
+      security:
+        - bearerAuth: []
+        - guestCartCookie: []
+      parameters:
+        - in: header
+          name: If-Match
+          required: true
+          description: A single weak cart ETag returned by GET /cart.
+          schema: { type: string, pattern: '^W/"[0-9]+"$', example: 'W/"12"' }
+      responses:
+        '204': { description: Cart emptied }
+        '401': { description: Invalid buyer session }
+        '404': { description: The current session has no cart }
+        '409': { description: If-Match does not match the current cart ETag }
+        '422': { description: A request body is not allowed }
+        '428': { description: If-Match is required }
   /cart/items:
     post:
       operationId: addOrUpdateCartItem
@@ -1105,7 +1263,12 @@ paths:
     post:
       operationId: cancelPaymentIntent
       summary: Отменить платёжный intent
-      description: Идемпотентно отменяет intent, если он ещё не завершён.
+      description: >-
+        Для тестовой ЮKassa нужен Bearer-ключ интеграции с правом write или readwrite
+        своего магазина. Core использует сохранённый профиль обычного или агентского
+        checkout и сверяет исходный платёж. Запрос отмены к ЮKassa отправляется только
+        при waiting_for_capture. Оплаченный у провайдера платёж сохраняет статус succeeded.
+        Повтор использует то же намерение и не создаёт новую отмену завершённого платежа.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
         - in: path
@@ -1115,12 +1278,27 @@ paths:
       security: [{ bearerAuth: [] }]
       responses:
         '200':
-          description: Обновлённый intent
+          description: Подтверждённое состояние платежа после проверки
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PaymentIntent' }
+        '400':
+          description: Привязка платежа недоступна или проверка ответа провайдера не прошла
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Требуется действующий интеграционный токен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: У интеграционного ключа нет права записи
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
-          description: Not found
+          description: Платёж не найден в области доступа интеграции
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1128,8 +1306,14 @@ paths:
     post:
       operationId: createPaymentRefund
       summary: Создать возврат платежа
+      description: >-
+        В SaaS используется Bearer-ключ интеграции с правом write или readwrite
+        своего магазина. Для тестовой ЮKassa также нужен Idempotency-Key. Core использует сохранённый профиль
+        исходного обычного или агентского платежа. Повтор ключа с той же суммой
+        возвращает тот же возврат. Для прежнего пути других провайдеров ключ остаётся
+        необязательным.
       parameters:
-        - $ref: '#/components/parameters/IdempotencyKey'
+        - $ref: '#/components/parameters/PaymentRefundIdempotencyKey'
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -1138,17 +1322,34 @@ paths:
             schema: { $ref: '#/components/schemas/PaymentRefundCreate' }
       responses:
         '201':
-          description: Возврат создан
+          description: Новый или уже зарегистрированный возврат
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PaymentRefund' }
         '400':
-          description: Validation error
+          description: >-
+            payment_error. Ключ тестовой ЮKassa отсутствует или повторён с другой
+            суммой, сумма недопустима либо привязка или ответ провайдера не прошли проверку.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Требуется действующий интеграционный токен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: У интеграционного ключа нет права записи
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
-          description: Payment not found
+          description: Платёж не найден в области доступа интеграции
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '422':
+          description: Не прошла валидация тела запроса
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1156,6 +1357,11 @@ paths:
     get:
       operationId: getPaymentRefund
       summary: Получить статус возврата
+      description: >-
+        В SaaS используется Bearer-ключ интеграции с правом read или readwrite
+        своего магазина. Для pending с известным внешним ID Core читает состояние
+        возврата у провайдера с проверкой исходного платежа. Запрос не создаёт возврат
+        и не требует Idempotency-Key.
       security: [{ bearerAuth: [] }]
       parameters:
         - in: path
@@ -1164,12 +1370,27 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: Текущий статус возврата
+          description: Текущее состояние возврата
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PaymentRefund' }
+        '400':
+          description: Привязка недоступна либо ответ провайдера не прошёл проверку или не получен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401':
+          description: Требуется действующий интеграционный токен
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '403':
+          description: У интеграционного ключа нет права чтения
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '404':
-          description: Not found
+          description: Возврат не найден в области доступа интеграции
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
@@ -1416,7 +1637,7 @@ paths:
       operationId: purchaseAgentQuote
       summary: Оформить заказ и инициировать оплату
       description: Запрос без тела. Требуется токен, создавший расчёт. Для первой попытки нужен действующий подтверждённый
-        расчёт. Ядро повторно сверяет условия, фиксирует заказ и идентификатор платежа до обращения к эмулятору. Сумма
+        расчёт. Ядро повторно сверяет условия, фиксирует заказ и идентификатор платежа до обращения к провайдеру. Сумма
         должна быть больше нуля и не превышать 9999999999.99. Повторы с любым ключом для того же расчёта используют
         те же идентификаторы, в том числе после истечения расчёта при действующем токене агента. Успешный ответ отражает
         текущий статус платежа.
@@ -1477,8 +1698,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgentCommerceError'
         '503':
-          description: payment_provider_unavailable — эмулятор недоступен. Исполнение поддерживается с dev-провайдером
-            в dev/test.
+          description: payment_provider_unavailable — недоступен профиль или провайдер оплаты.
+            payment_retry_window_expired — истекло окно безопасного повтора создания платежа.
           content:
             application/json:
               schema:
@@ -1627,6 +1848,384 @@ paths:
         '409':
           description: Текущее состояние заказа или оплаты не позволяет его отменить.
 
+  /seller/shops/{tenant_id}/synchronizations/detail:
+    get:
+      operationId: getSellerSynchronizationDetail
+      summary: Получить наблюдения маркетплейса по заказу или SKU
+      description: Требуются integrations.manage, orders.read и catalog.read. Передайте ровно один точный фильтр order_id или sku.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+        - name: order_id
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 64, pattern: '\S' }
+        - name: sku
+          in: query
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '\S' }
+        - name: channel
+          in: query
+          schema: { $ref: '#/components/schemas/MarketplaceChannel' }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 20, default: 10 }
+      responses:
+        '200':
+          description: Наблюдения по найденным заказам магазина
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerSyncDetail' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет прав на детализацию синхронизаций }
+        '422': { description: Некорректный фильтр }
+  /seller/shops/{tenant_id}/assistant:
+    parameters:
+      - $ref: '#/components/parameters/SellerTenantId'
+    get:
+      operationId: getSellerAssistantSettings
+      summary: Получить настройки и доступные блоки помощника
+      responses:
+        '200':
+          description: Настройки помощника
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerAssistantSettings' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет членства в магазине }
+    put:
+      operationId: setSellerAssistantSettings
+      summary: Выбрать блоки помощника
+      description: >-
+        Блок sync_retry выключен по умолчанию и включается владельцем вместе с sync.
+        Выключение любого из этих блоков завершает действие неподтверждённых предложений.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [blocks]
+              properties:
+                blocks:
+                  type: array
+                  items: { $ref: '#/components/schemas/SellerAssistantBlock' }
+      responses:
+        '200':
+          description: Настройки помощника
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerAssistantSettings' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права на изменение настроек }
+  /seller/shops/{tenant_id}/assistant/mcp-grants:
+    post:
+      operationId: issueSellerMcpGrant
+      summary: Выдать токен MCP с выбранными блоками
+      description: Для права preview_sync_retry в запросе должны быть указаны оба блока sync и sync_retry.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [blocks]
+              properties:
+                blocks:
+                  type: array
+                  minItems: 1
+                  items: { $ref: '#/components/schemas/SellerAssistantBlock' }
+      responses:
+        '201':
+          description: Новый токен выдаётся один раз
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, blocks, expires_at, token]
+                properties:
+                  id: { type: string, format: uuid }
+                  blocks:
+                    type: array
+                    items: { $ref: '#/components/schemas/SellerAssistantBlock' }
+                  expires_at: { type: string, format: date-time }
+                  token: { type: string }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Запрошенные блоки недоступны для выдачи }
+  /seller/shops/{tenant_id}/assistant/sync-retries/preview:
+    post:
+      operationId: previewSellerSyncRetry
+      summary: Подготовить повтор последней неуспешной сверки
+      description: >-
+        Требуются роль владельца, право integrations.manage и включённые блоки sync и sync_retry.
+        Предложение действует 10 минут. Аналогичный вызов preview_sync_retry в MCP требует оба блока в токене.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [channel]
+              properties:
+                channel: { $ref: '#/components/schemas/MarketplaceChannel' }
+      responses:
+        '200':
+          description: Предложение повтора
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerSyncRetry' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права на подготовку повтора }
+        '409': { description: Нет подходящей завершившейся ошибкой сверки }
+        '422': { description: Некорректный канал или поля запроса }
+  /seller/shops/{tenant_id}/assistant/sync-retries:
+    get:
+      operationId: listSellerSyncRetries
+      summary: Показать последние предложения и постановки повтора в очередь
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      responses:
+        '200':
+          description: До 20 последних предложений. Статус queued означает постановку в очередь.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [records]
+                properties:
+                  records:
+                    type: array
+                    maxItems: 20
+                    items: { $ref: '#/components/schemas/SellerSyncRetry' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права на чтение журнала }
+  /seller/shops/{tenant_id}/assistant/sync-retries/{id}/confirm:
+    post:
+      operationId: confirmSellerSyncRetry
+      summary: Подтвердить постановку повтора в очередь
+      description: >-
+        Владелец подтверждает предложение в кабинете со своей сессией.
+        Сверка может обновить статусы заказов магазина без отправки статусов наружу.
+        Повтор подтверждения того же предложения не создаёт ещё одно задание.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Постановка подтверждена
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerSyncRetry' }
+        '401': { description: Требуется сессия владельца кабинета }
+        '403': { description: Нет права на подтверждение или отозван исходный грант }
+        '404': { description: Предложение недоступно в запрошенном магазине }
+        '409': { description: Предложение просрочено или исходная сверка больше не подходит }
+        '422': { description: Некорректный идентификатор или непустое тело запроса }
+  /seller/shops/{tenant_id}/assistant/report/sync:
+    post:
+      operationId: getSellerAssistantSyncReport
+      summary: Получить сводку или детали синхронизаций
+      description: >-
+        Для сводки доступен блок sync. Запрос с order_id или sku и вызов
+        get_sync_status через MCP с такими аргументами требуют блоки sync, orders и catalog.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/SellerSyncSummaryQuery'
+                - $ref: '#/components/schemas/SellerSyncDetailQuery'
+      responses:
+        '200':
+          description: Сводка или детали синхронизаций
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SellerSyncSummary'
+                  - $ref: '#/components/schemas/SellerSyncDetail'
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет прав на запрошенные данные }
+        '422': { description: Некорректный фильтр }
+  /seller/shops/{tenant_id}/assistant/ask:
+    post:
+      operationId: askSellerAssistant
+      summary: Запросить отчёт у помощника продавца
+      description: >-
+        Явный точный фильтр order_id=… или sku=… запрашивает детали сверки
+        без обращения к модели. Допускаются channel=… и limit=… . Значение
+        фильтра с пробелами можно заключить в кавычки.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, minLength: 2, maxLength: 240, example: 'Сверка sku=SKU-1 channel=ozon limit=5' }
+      responses:
+        '200':
+          description: Отчёт помощника
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/SellerSyncDetail'
+                  - $ref: '#/components/schemas/SellerSyncSummary'
+                  - type: object
+                    required: [block, records]
+                    properties:
+                      block: { type: string, enum: [catalog, orders, appearance] }
+                      records: { type: array, items: { type: object } }
+                      one_c_configured: { type: boolean, nullable: true }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет прав на запрошенные данные }
+        '422': { description: Некорректный запрос }
+  /seller/shops/{tenant_id}/hosting:
+    get:
+      operationId: getSellerHostingSummary
+      summary: Получить тариф, квоты и расход помощника магазина
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      responses:
+        '200':
+          description: Тариф, счета и учёт помощника за календарный месяц UTC
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerHostingSummary' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права billing.manage }
+  /internal/v1/billing/tenants/{tenant_id}/ai-usage:
+    servers:
+      - url: /
+    parameters:
+      - name: tenant_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]*$' }
+    get:
+      operationId: getOperatorAiUsage
+      summary: Получить учёт помощника за календарный месяц UTC
+      security:
+        - billingAdminBearer: []
+      responses:
+        '200':
+          description: Границы месяца и итоговые показатели
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/AiUsageTotals'
+                  - type: object
+                    required: [period]
+                    properties:
+                      period:
+                        type: object
+                        required: [start, end]
+                        properties:
+                          start: { type: string, format: date-time, description: Включительная граница UTC }
+                          end: { type: string, format: date-time, description: Исключительная граница UTC }
+        '401': { description: Требуется токен оператора биллинга }
+    post:
+      operationId: recordOperatorAiUsage
+      summary: Записать событие с явно заданной стоимостью
+      security:
+        - billingAdminBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [event_id, occurred_at, tokens, cost_microrubles]
+              properties:
+                event_id: { type: string, format: uuid }
+                occurred_at: { type: string, format: date-time }
+                tokens: { type: integer, minimum: 0, maximum: 9007199254740991 }
+                cost_microrubles: { type: integer, minimum: 0, maximum: 9007199254740991 }
+      responses:
+        '202':
+          description: Событие принято или уже учтено
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [event_id]
+                properties:
+                  event_id: { type: string, format: uuid }
+        '401': { description: Требуется токен оператора биллинга }
+        '404': { description: Магазин не найден }
+        '409': { description: Событие с таким ID уже существует с другими данными }
+  /seller/shops/{tenant_id}/payment-discrepancies:
+    get:
+      operationId: listSellerPaymentDiscrepancies
+      summary: Расхождения при сверке тестовых платежей и возвратов
+      description: >-
+        Журнал чтения для владельца магазина с правом billing.manage.
+        Записи сортируются от последнего обнаружения. has_more указывает наличие
+        записей за пределами выбранного лимита.
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+        - name: state
+          in: query
+          schema: { type: string, enum: [open, resolved], default: open }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+        - name: order_id
+          in: query
+          description: Точный идентификатор заказа Core
+          schema: { type: string, minLength: 1, maxLength: 64, pattern: '\S' }
+      responses:
+        '200':
+          description: Расхождения в выбранном состоянии
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerPaymentDiscrepancies' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права на чтение журнала }
+        '422': { description: Некорректный фильтр }
+  /seller/shops/{tenant_id}/orders/detail:
+    get:
+      operationId: getSellerOrderDetail
+      summary: Получить сведения о заказе в кабинете продавца
+      description: Требуется право orders.read для указанного магазина.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+        - name: order_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 64 }
+      responses:
+        '200':
+          description: Заказ продавца
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerOrderDetail' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права на чтение заказов магазина }
+        '404': { description: Заказ не найден в магазине }
   /orders/{order_id}/checkout/payment:
     parameters:
       - in: path
@@ -1670,9 +2269,17 @@ paths:
 
 components:
   securitySchemes:
+    guestCartCookie:
+      type: apiKey
+      in: cookie
+      name: guest_token
     bearerAuth:
       type: http
       scheme: bearer
+    billingAdminBearer:
+      type: http
+      scheme: bearer
+      description: Отдельный токен оператора биллинга.
     buyerBearer:
       type: http
       scheme: bearer
@@ -1703,6 +2310,11 @@ components:
       description: Seconds until the rate limit window resets
       schema: { type: integer }
   parameters:
+    SellerTenantId:
+      name: tenant_id
+      in: path
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
     AgentCommerceTenant:
       in: header
       name: X-Tenant-Id
@@ -1719,6 +2331,12 @@ components:
       required: true
       schema: { type: string, minLength: 1, maxLength: 255, pattern: '\S' }
       description: Ключ запроса покупки. Идентификатор расчёта определяет единственный заказ и платёж.
+    PaymentRefundIdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: false
+      schema: { type: string, maxLength: 255 }
+      description: Для тестовой ЮKassa обязателен непустой ключ. У остальных провайдеров действует прежний необязательный ключ.
     IdempotencyKey:
       in: header
       name: Idempotency-Key
@@ -1737,6 +2355,185 @@ components:
         Явный идентификатор корзины. Если не указан — сервер определяет корзину
         по cookie гостя/пользователя (обратная совместимость).
   schemas:
+    AiUsageTotals:
+      type: object
+      required: [tokens, cost_microrubles, gitsell_credits, unpriced_events]
+      properties:
+        tokens:
+          type: string
+          pattern: '^[0-9]+$'
+          description: Токены модели по завершённым событиям
+        cost_microrubles:
+          type: string
+          pattern: '^[0-9]+$'
+          description: Сумма известных значений в микрорублях
+        gitsell_credits:
+          type: string
+          pattern: '^[0-9]+$'
+          description: Сумма известных списаний кредитов GitSell
+        unpriced_events:
+          type: string
+          pattern: '^[0-9]+$'
+          description: Число завершённых событий с неизвестной стоимостью
+    SellerHostingSummary:
+      type: object
+      required: [plan, orders_count, agent_orders_count, orders_limit, sku_count, sku_limit, period_end, invoices, pro_quote, ai_usage, assistant_budget]
+      properties:
+        plan: { type: string, enum: [free, pro, enterprise] }
+        orders_count: { type: integer }
+        agent_orders_count: { type: integer }
+        orders_limit: { type: integer, nullable: true }
+        sku_count: { type: integer }
+        sku_limit: { type: integer, nullable: true }
+        period_end: { type: string, format: date-time, nullable: true }
+        invoices:
+          type: array
+          items:
+            type: object
+            required: [external_number, plan, amount_kopecks, period_start, period_end, period_status]
+            properties:
+              external_number: { type: string }
+              plan: { type: string, enum: [free, pro, enterprise] }
+              amount_kopecks: { type: string }
+              period_start: { type: string, format: date-time }
+              period_end: { type: string, format: date-time }
+              period_status: { type: string, enum: [unpaid, scheduled, active, expired] }
+        pro_quote:
+          type: object
+          nullable: true
+          required: [amount_kopecks, period_start, period_end]
+          properties:
+            amount_kopecks: { type: string }
+            period_start: { type: string, format: date-time }
+            period_end: { type: string, format: date-time }
+        ai_usage:
+          $ref: '#/components/schemas/AiUsageTotals'
+        assistant_budget:
+          type: object
+          required: [limit, used, reserved, remaining]
+          properties:
+            limit: { type: string }
+            used: { type: string }
+            reserved: { type: string }
+            remaining: { type: string }
+    OrderStatusUpdate:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string }
+        status: { type: string }
+        tracking: { type: string, nullable: true, description: Зарезервировано для совместимости }
+    MarketplaceChannel:
+      type: string
+      enum: [ozon, ozon-sandbox, wildberries, wildberries-sandbox, yandex-market, yandex-market-test]
+    SellerAssistantBlock:
+      type: string
+      enum: [catalog, orders, sync, appearance, appearance_draft, sync_retry]
+    SellerAssistantSettings:
+      type: object
+      required: [enabled, available, can_manage, can_ask, can_suggest_appearance]
+      properties:
+        enabled:
+          type: array
+          items: { $ref: '#/components/schemas/SellerAssistantBlock' }
+        available:
+          type: array
+          items: { $ref: '#/components/schemas/SellerAssistantBlock' }
+        can_manage: { type: boolean }
+        can_ask: { type: boolean }
+        can_suggest_appearance: { type: boolean }
+    SellerSyncRetry:
+      type: object
+      additionalProperties: false
+      required: [id, channel, since, until, created_at, expires_at, source, state, confirmed_at]
+      properties:
+        id: { type: string, format: uuid }
+        channel: { $ref: '#/components/schemas/MarketplaceChannel' }
+        since: { type: string, format: date-time, description: Начало окна в UTC }
+        until: { type: string, format: date-time, description: Конец окна в UTC }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+        source: { type: string, enum: [cabinet, mcp] }
+        state: { type: string, enum: [pending, expired, stale, queued] }
+        confirmed_at: { type: string, format: date-time, nullable: true }
+    SellerSyncSummaryQuery:
+      type: object
+      additionalProperties: false
+      properties:
+        channel:
+          type: string
+          nullable: true
+          enum: [1c, ozon, ozon-sandbox, wildberries, wildberries-sandbox, yandex-market, yandex-market-test, null]
+        query: { type: string, maxLength: 128, description: Зарезервировано для совместимости }
+        limit: { type: integer, minimum: 1, maximum: 20, default: 10, description: Зарезервировано для совместимости }
+    SellerSyncSummary:
+      type: object
+      required: [block, records, one_c_configured]
+      properties:
+        block: { type: string, enum: [sync] }
+        records: { type: array, items: { type: object } }
+        one_c_configured: { type: boolean, nullable: true }
+    SellerSyncDetailQuery:
+      type: object
+      additionalProperties: false
+      description: Ровно один непустой точный фильтр order_id или sku.
+      oneOf:
+        - required: [order_id]
+          properties:
+            order_id: { type: string }
+            sku: { type: string, nullable: true, enum: [null] }
+        - required: [sku]
+          properties:
+            order_id: { type: string, nullable: true, enum: [null] }
+            sku: { type: string }
+      properties:
+        order_id: { type: string, nullable: true, minLength: 1, maxLength: 64, pattern: '\S' }
+        sku: { type: string, nullable: true, minLength: 1, maxLength: 128, pattern: '\S' }
+        channel:
+          type: string
+          nullable: true
+          enum: [ozon, ozon-sandbox, wildberries, wildberries-sandbox, yandex-market, yandex-market-test, null]
+        limit: { type: integer, minimum: 1, maximum: 20, default: 10 }
+    SellerSyncDetail:
+      type: object
+      additionalProperties: false
+      required: [block, detail, records, has_more]
+      properties:
+        block: { type: string, enum: [sync] }
+        detail: { type: boolean, enum: [true] }
+        records:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [order_id, channel, sku, status, observed_status, observed_at, outcome]
+            properties:
+              order_id: { type: string }
+              channel: { $ref: '#/components/schemas/MarketplaceChannel' }
+              sku: { type: string, nullable: true }
+              status: { type: string, description: Текущий статус заказа в Core }
+              observed_status: { type: string, nullable: true, description: Последний статус от канала при сверке }
+              observed_at: { type: string, format: date-time, nullable: true, description: Время обработки наблюдения в Core }
+              outcome: { type: string, enum: [updated, unchanged, stale, null], nullable: true }
+        has_more: { type: boolean }
+    RefundSummary:
+      type: object
+      nullable: true
+      additionalProperties: false
+      required: [currency, refunded_amount, pending_amount]
+      description: Сводка по платежу, к которому относится payment_status. Равна null, если обе суммы нулевые или данных нет.
+      properties:
+        currency: { type: string, example: RUB }
+        refunded_amount:
+          type: string
+          pattern: '^[0-9]+\.[0-9]{2}$'
+          description: Сумма возвратов в статусе succeeded с двумя десятичными знаками.
+          example: '250.25'
+        pending_amount:
+          type: string
+          pattern: '^[0-9]+\.[0-9]{2}$'
+          description: Сумма возвратов в статусах created и pending с двумя десятичными знаками.
+          example: '100.10'
     StorefrontOrderPayment:
       type: object
       required: [order_id, payment_id, payment_status, amount, currency, reservation_state, next_action]
@@ -1748,6 +2545,8 @@ components:
           enum: [not_started, unavailable, reconciliation_required, created, pending, requires_action, succeeded, failed, cancelled, refunded]
         amount: { type: string, description: Сумма в десятичной записи }
         currency: { type: string, pattern: '^[A-Z]{3}$' }
+        refund_summary:
+          $ref: '#/components/schemas/RefundSummary'
         reservation_state:
           type: string
           enum: [held, expired, consumed, released]
@@ -1953,6 +2752,8 @@ components:
         payment_status:
           type: string
           enum: [created, pending, requires_action, succeeded, failed, cancelled, refunded]
+        refund_summary:
+          $ref: '#/components/schemas/RefundSummary'
         next_action:
           type: object
           nullable: true
@@ -1980,6 +2781,8 @@ components:
         - type: object
           required: [items]
           properties:
+            refund_summary:
+              $ref: '#/components/schemas/RefundSummary'
             items:
               type: array
               items:
@@ -1989,6 +2792,71 @@ components:
                   offer_id: { type: string }
                   qty: { type: number }
                   price: { type: number, nullable: true }
+    SellerPaymentDiscrepancies:
+      type: object
+      required: [records, has_more]
+      additionalProperties: false
+      properties:
+        has_more: { type: boolean }
+        records:
+          type: array
+          items:
+            type: object
+            required: [order_id, operation, reason, first_seen_at, last_seen_at, resolved_at]
+            additionalProperties: false
+            properties:
+              order_id: { type: string }
+              operation: { type: string, enum: [payment, refund] }
+              reason: { type: string, enum: [invalid_response] }
+              first_seen_at: { type: string, format: date-time, description: Время первого обнаружения в UTC }
+              last_seen_at: { type: string, format: date-time, description: Время последнего обнаружения в UTC }
+              resolved_at: { type: string, format: date-time, nullable: true }
+    SellerOrderDetail:
+      type: object
+      required: [id, status, channel, total, currency, created_at, updated_at, payment_status, guest_email, guest_phone, shipping, items]
+      properties:
+        id: { type: string }
+        status: { type: string }
+        channel: { type: string, nullable: true }
+        total: { type: string, nullable: true }
+        currency: { type: string, nullable: true }
+        created_at: { type: string, format: date-time, nullable: true }
+        updated_at: { type: string, format: date-time, nullable: true }
+        payment_status: { type: string, nullable: true }
+        refund_summary:
+          $ref: '#/components/schemas/RefundSummary'
+        guest_email: { type: string, nullable: true }
+        guest_phone: { type: string, nullable: true }
+        shipping:
+          type: object
+          nullable: true
+          required: [method, address, fee]
+          properties:
+            method: { type: string, enum: [delivery, pickup, null], nullable: true }
+            address: { type: string, nullable: true }
+            fee: { type: string, nullable: true }
+        items:
+          type: array
+          items:
+            type: object
+            required: [offer_id, title, sku, qty, price]
+            properties:
+              offer_id: { type: string }
+              title: { type: string, nullable: true }
+              sku: { type: string, nullable: true }
+              qty: { type: string }
+              price: { type: string, nullable: true }
+    CurrentCart:
+      type: object
+      required: [id, items, total]
+      properties:
+        id: { type: string }
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/CartItem' }
+        total: { type: number, format: decimal }
+        discount: { type: number, format: decimal, nullable: true }
+        applied_coupon: { type: string, nullable: true }
     Cart:
       $ref: '../schemas/dto/cart.yaml'
     CartItem:
@@ -2002,9 +2870,15 @@ components:
           properties:
             description_md: { type: string, nullable: true }
             description_html: { type: string, nullable: true }
+            specifications:
+              $ref: '../schemas/dto/specifications.yaml'
             images:
               type: array
               items: { type: string }
+            gallery:
+              type: array
+              description: Фото и видео товара в порядке витрины
+              items: { $ref: '../schemas/dto/gallery_media.yaml' }
             offers:
               type: array
               items: { $ref: '#/components/schemas/OfferPublic' }
@@ -2216,6 +3090,7 @@ components:
           additionalProperties: true
     NextAction:
       type: object
+      nullable: true
       properties:
         type:
           type: string
@@ -2228,6 +3103,7 @@ components:
         id: { type: string }
         payment_id: { type: string }
         amount: { type: number, format: decimal }
+        currency: { type: string, example: RUB }
         status:
           type: string
           enum: [created, pending, succeeded, failed]

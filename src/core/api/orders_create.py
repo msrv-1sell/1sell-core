@@ -12,11 +12,12 @@ from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Header, Request, Response  # type: ignore[import]
 from pydantic import BaseModel, Field  # type: ignore[import]
-from sqlalchemy import MetaData, Table, func, insert, select  # type: ignore[import]
+from sqlalchemy import func, insert, select  # type: ignore[import]
 
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from ..db import session_scope
+from ..table_metadata import reflected_tables
 from ..repositories.access_tokens import AccessTokensRepository
 from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
@@ -76,11 +77,7 @@ router = APIRouter(tags=["orders"])  # security добавляется middlewar
 
 def _validate_offers_and_prices(session, items: List[OrderItemIn]) -> Dict[str, Any]:
     """Валидирует существование офферов и получает актуальные цены"""
-    md = MetaData()
-    t_offers = Table("offers", md, autoload_with=session.bind)
-    t_products = Table("products", md, autoload_with=session.bind)
-    t_prices = Table("prices", md, autoload_with=session.bind)
-    t_stocks = Table("stocks", md, autoload_with=session.bind)
+    t_offers, t_products, t_prices, t_stocks = reflected_tables(session, "offers", "products", "prices", "stocks")
 
     offer_ids = [item.offer_id for item in items]
 
@@ -248,9 +245,7 @@ def persist_order(
     status="new", channel="web", guest_email=None, guest_phone=None, shipping_address_id=None,
     shipping=None,
 ) -> OrderOut:
-    md = MetaData()
-    t_orders = Table("orders", md, autoload_with=s.connection())
-    t_items = Table("order_items", md, autoload_with=s.connection())
+    t_orders, t_items = reflected_tables(s, "orders", "order_items")
     saas = integration_access_mode() == "saas"
     if saas:
         lock_hosting(s, tenant_id)
@@ -276,7 +271,7 @@ def persist_order(
         raise HTTPException(status_code=409, detail="Order already exists")
 
     if shipping is not None:
-        delivery = Table("order_deliveries", md, autoload_with=s.connection())
+        delivery, = reflected_tables(s, "order_deliveries")
         s.execute(delivery.insert().values(
             tenant_id=tenant_id, order_id=order_id, shipping_address_id=shipping_address_id,
             shipping=shipping,
@@ -307,9 +302,8 @@ def persist_order(
     )
 
 
-def accepted_order_response(session, orders, order, currency=None):
-    items = Table("order_items", orders.metadata, autoload_with=session.connection())
-    delivery = Table("order_deliveries", orders.metadata, autoload_with=session.connection())
+def accepted_order_response(session, order, currency=None):
+    items, delivery = reflected_tables(session, "order_items", "order_deliveries")
     address_id = session.scalar(select(delivery.c.shipping_address_id).where(
         delivery.c.tenant_id == order.tenant_id, delivery.c.order_id == order.id,
     ))
@@ -360,7 +354,6 @@ def create_order(
     x_user_id: Optional[str] = Header(default=None, alias="X-User-Id"),
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> OrderOut:
-    md = MetaData()
     tenant_id = get_tenant_id()
     storefront = (
         integration_access_mode() == "saas"
@@ -457,7 +450,7 @@ def create_order(
                     set_acceptance_version(response, recorded.version)
                 return cached
 
-        t_orders = Table("orders", md, autoload_with=s.connection())
+        t_orders, = reflected_tables(s, "orders")
 
         # Проверка существования заказа
         existing = s.execute(select(t_orders).where(
@@ -481,13 +474,13 @@ def create_order(
                     recorded = sale_terms.find(order_id=order_id)
                     if recorded is not None:
                         set_acceptance_version(response, recorded.version)
-                    return accepted_order_response(s, t_orders, existing, hold.currency)
+                    return accepted_order_response(s, existing, hold.currency)
                 raise HTTPException(status_code=409, detail="Order already exists")
             if request_hash is not None and existing.user_id == x_user_id:
                 recorded = sale_terms.find(order_id=order_id)
                 if recorded is not None and recorded.request_hash == request_hash:
                     set_acceptance_version(response, recorded.version)
-                    return accepted_order_response(s, t_orders, existing)
+                    return accepted_order_response(s, existing)
             raise HTTPException(status_code=409, detail="Order already exists")
 
         terms = sale_terms.current()

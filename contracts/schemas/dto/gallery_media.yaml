@@ -1,0 +1,7 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: GalleryMedia
+type: object
+required: [kind, url]
+properties:
+  kind: { type: string, enum: [image, video] }
+  url: { type: string, format: uri-reference }

@@ -1,0 +1,15 @@
+$schema: https://json-schema.org/draft/2020-12/schema
+title: CatalogSpecifications
+description: Характеристики для отображения в карточке товара с исходными подписями
+type: object
+additionalProperties:
+  oneOf:
+    - { type: string }
+    - { type: number }
+    - { type: boolean }
+    - type: array
+      items:
+        oneOf:
+          - { type: string }
+          - { type: number }
+          - { type: boolean }

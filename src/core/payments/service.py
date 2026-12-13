@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import uuid
+from functools import partial
 from hashlib import sha256
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Mapping, Optional
 
 from sqlalchemy import MetaData, Table, select, text, update
 from sqlalchemy.orm import Session
 
+from ..repositories import payment_discrepancies
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.payments import PaymentsRepository
 from .schemas import (
@@ -19,12 +21,13 @@ from .schemas import (
     PaymentRefundCreateSchema,
     PaymentRefundSchema,
 )
-from .checkout_config import reserved_yookassa
+from .checkout_config import LEGACY_SECRET_REF, reserved_yookassa
 from .connectors import get_connector
-from .receipts import load_receipt, record_registration
+from .receipts import finish_pending_registration, has_pending_registration, load_receipt, record_registration
 from .connectors.yookassa import (
     IDEMPOTENCY_WINDOW,
     YOOKASSA_TEST_PROVIDER_NAME,
+    YooKassaReadMismatch,
     YooKassaTestConnector,
 )
 
@@ -168,24 +171,31 @@ class PaymentService:
             raise RuntimeError("payment_intent_not_persisted")
         return self._build_intent_model(created_row)
 
-    def refresh_checkout_payment(self, quote, *, skip_locked: bool = False) -> None:
+    def refresh_checkout_payment(
+        self, quote, *, skip_locked: bool = False, read_only_connector: YooKassaTestConnector | None = None,
+    ) -> None:
         row = self.repo.get_by_id(quote.payment_id, lock=True, skip_locked=skip_locked)
         if (
             row is None or row["provider"] != YOOKASSA_TEST_PROVIDER_NAME
             or row["status"] in TERMINAL_STATUSES or row["order_id"] != quote.order_id
+            or row["tenant_id"] != quote.tenant_id
             or not row["provider_intent_id"]
         ):
             return
 
         try:
-            connector = reserved_yookassa(quote)
+            connector = read_only_connector or reserved_yookassa(quote)
             result = connector.fetch_payment(
                 provider_intent_id=row["provider_intent_id"],
                 payment_id=quote.payment_id,
                 order_id=quote.order_id,
                 amount=Decimal(quote.terms["total"]),
                 currency=quote.terms["currency"],
+                verify_shop=read_only_connector is not None,
             )
+        except YooKassaReadMismatch:
+            payment_discrepancies.record_invalid_response(quote.tenant_id, quote.order_id, "payment", row["id"])
+            return
         except ValueError:
             return
 
@@ -199,6 +209,17 @@ class PaymentService:
             self.repo.update_intent(quote.payment_id, status=status, next_action=action)
             self.repo.add_event(quote.payment_id, "intent.reconciled", {"status": status}, None)
             self._apply_order_status(quote.order_id, status)
+        payment_discrepancies.resolve(self.session, quote.tenant_id, quote.order_id, "payment", row["id"])
+
+    def refresh_pending_test_receipt(self, payment, connector: YooKassaTestConnector) -> None:
+        """Read registration on an already verified payment locked by the caller."""
+        scope = {"tenant_id": payment["tenant_id"], "order_id": payment["order_id"], "payment_id": payment["id"]}
+        # YooKassa refunds are separate operations. The source payment remains succeeded remotely.
+        if payment["status"] not in {"succeeded", "refunded"} or not has_pending_registration(self.session, **scope):
+            return
+        result = connector.fetch_payment(**self._test_payment_terms(payment), verify_shop=True)
+        if result.status == "succeeded":
+            finish_pending_registration(self.session, **scope, status=result.receipt_registration)
 
     def expire_agent_stock(self, quote, hold) -> None:
         """Called with the quote locked against payment dispatch."""
@@ -275,7 +296,11 @@ class PaymentService:
             connector = self._reserved_test_connector(row)
             if row["status"] in TERMINAL_STATUSES:
                 return self._build_intent_model(row)
-            result = connector.cancel_test_payment(**self._test_payment_terms(row))
+            try:
+                result = connector.cancel_test_payment(**self._test_payment_terms(row))
+            except YooKassaReadMismatch:
+                payment_discrepancies.record_invalid_response(row["tenant_id"], row["order_id"], "payment", row["id"])
+                raise
             record_registration(
                 self.session, tenant_id=row["tenant_id"], order_id=row["order_id"],
                 payment_id=payment_id, status=result.receipt_registration,
@@ -286,6 +311,7 @@ class PaymentService:
                 self.repo.update_intent(payment_id, status=status, next_action=action)
                 self.repo.add_event(payment_id, "intent.reconciled", {"status": status}, None)
                 self._apply_order_status(row["order_id"], status)
+            payment_discrepancies.resolve(self.session, row["tenant_id"], row["order_id"], "payment", row["id"])
             return self._build_intent_model(self.repo.get_by_id(payment_id))
         if row["status"] in TERMINAL_STATUSES:
             return self._build_intent_model(row)
@@ -324,23 +350,41 @@ class PaymentService:
     # Refunds
     def _reserved_test_connector(self, payment: dict[str, Any]) -> YooKassaTestConnector:
         tenant_id = self.session.scalar(text("SELECT current_setting('app.tenant_id', true)"))
-        order = self._get_order(payment["order_id"])
-        if order is None or order["tenant_id"] != tenant_id:
+        order_id = payment["order_id"]
+        order = self._get_order(order_id)
+        if order is None or order["tenant_id"] != tenant_id or payment["tenant_id"] != tenant_id:
             raise ValueError("payment_not_found")
-        quotes = Table("agent_checkout_quotes", MetaData(), autoload_with=self.session.connection())
-        quote = self.session.execute(select(quotes).where(
-            quotes.c.payment_id == payment["id"],
-            quotes.c.order_id == payment["order_id"],
-            quotes.c.tenant_id == tenant_id,
-        )).mappings().one_or_none()
+
+        if order["channel"] == "agent":
+            quotes = Table("agent_checkout_quotes", MetaData(), autoload_with=self.session.connection())
+            reservation = self.session.execute(select(quotes).where(
+                quotes.c.payment_id == payment["id"],
+                quotes.c.order_id == order_id,
+                quotes.c.tenant_id == tenant_id,
+            )).mappings().one_or_none()
+        elif order["channel"] == "web":
+            reservation = AgentStockRepository(self.session, tenant_id).get(order_id)
+            if reservation is not None and reservation.payment_secret_ref in (None, LEGACY_SECRET_REF):
+                # Storefront checkout always reserves an explicit shop profile.
+                raise ValueError("payment_provider_unavailable")
+        else:
+            raise ValueError("payment_provider_unavailable")
+
         if (
-            quote is None or quote.payment_provider != YOOKASSA_TEST_PROVIDER_NAME
-            or not payment["provider_intent_id"]
-            or Decimal(quote.terms["total"]) != payment["amount"]
-            or quote.terms["currency"] != payment["currency"]
+            reservation is None or reservation.payment_id != payment["id"]
+            or reservation.payment_provider != YOOKASSA_TEST_PROVIDER_NAME
+            or payment["provider"] != YOOKASSA_TEST_PROVIDER_NAME or not payment["provider_intent_id"]
+            or payment["currency"] != "RUB" or not isinstance(reservation.terms, dict)
+            or reservation.terms.get("currency") != payment["currency"]
         ):
             raise ValueError("payment_provider_unavailable")
-        return reserved_yookassa(quote)
+        try:
+            expected_amount = Decimal(str(reservation.terms.get("total")))
+        except InvalidOperation:
+            raise ValueError("payment_provider_unavailable") from None
+        if not expected_amount.is_finite() or expected_amount != payment["amount"]:
+            raise ValueError("payment_provider_unavailable")
+        return reserved_yookassa(reservation)
 
     @staticmethod
     def _test_payment_terms(payment: dict[str, Any]) -> dict[str, Any]:
@@ -392,18 +436,30 @@ class PaymentService:
     ) -> PaymentRefundSchema:
         if refund["status"] in {"succeeded", "failed"}:
             return self._build_refund_model(refund)
+        known_refund = refund["status"] == "pending" and bool(refund["provider_refund_id"])
+        tenant_id, order_id, payment_id = payment["tenant_id"], payment["order_id"], payment["id"]
+        on_source_verified = partial(
+            payment_discrepancies.resolve_verified_source_payment, tenant_id, order_id, payment_id,
+        )
         terms = self._test_payment_terms(payment)
         terms["payment_amount"] = terms.pop("amount")
-        result = connector.dispatch_test_refund(
-            **terms, amount=refund["amount"], refund_id=refund["id"],
-            retry_deadline=refund["retry_deadline"], provider_refund_id=refund["provider_refund_id"],
-        )
-        refunds = self.repo.list_refunds_for_payment(payment["id"])
-        if any(
-            other["id"] != refund["id"] and other["provider_refund_id"] == result.provider_refund_id
-            for other in refunds
-        ):
-            raise ValueError("yookassa_invalid_response")
+        try:
+            result = connector.dispatch_test_refund(
+                **terms, amount=refund["amount"], refund_id=refund["id"],
+                retry_deadline=refund["retry_deadline"], provider_refund_id=refund["provider_refund_id"],
+                on_payment_verified=on_source_verified if known_refund else None,
+            )
+            refunds = self.repo.list_refunds_for_payment(payment_id)
+            if any(
+                other["id"] != refund["id"] and other["provider_refund_id"] == result.provider_refund_id
+                for other in refunds
+            ):
+                raise YooKassaReadMismatch("refund")
+        except YooKassaReadMismatch as exc:
+            if known_refund:
+                operation_id = payment_id if exc.operation == "payment" else refund["id"]
+                payment_discrepancies.record_invalid_response(tenant_id, order_id, exc.operation, operation_id)
+            raise
         self.repo.update_refund(
             refund["id"], status=result.status, provider_refund_id=result.provider_refund_id,
         )
@@ -415,6 +471,8 @@ class PaymentService:
             if refunded == payment["amount"]:
                 self.repo.update_intent(payment["id"], status="refunded", next_action={})
                 self._apply_order_status(payment["order_id"], "refunded")
+        if known_refund:
+            payment_discrepancies.resolve(self.session, tenant_id, order_id, "refund", refund["id"])
         return self._build_refund_model(self.repo.get_refund(refund["id"]))
 
     def create_refund(
@@ -482,6 +540,16 @@ class PaymentService:
         if not refund_row:
             raise RuntimeError("refund_not_persisted")
         return self._build_refund_model(refund_row)
+
+    def refresh_known_test_refund(self, payment, refund_id: str, connector: YooKassaTestConnector) -> None:
+        """Refresh a refund whose source payment is already locked by the caller."""
+        row = self.repo.get_refund(refund_id)
+        if (
+            row is not None and row["payment_id"] == payment["id"]
+            and row["currency"] == payment["currency"] and row["retry_deadline"] is not None
+            and payment["status"] == "succeeded" and row["status"] == "pending" and row["provider_refund_id"]
+        ):
+            self._dispatch_test_refund(payment, row, connector)
 
     def get_refund(self, refund_id: str) -> PaymentRefundSchema:
         row = self.repo.get_refund(refund_id)

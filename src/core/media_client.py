@@ -72,9 +72,9 @@ class MediaClient:
         else:
             raise RuntimeError("Медиа клиент не инициализирован")
     
-    def object_exists(self, object_key: str) -> bool:
+    def object_exists(self, object_key: str, *, tenant_id: str | None = None) -> bool:
         """Проверяет существование объекта"""
-        if not owns_media_key(object_key, get_tenant_id()):
+        if not owns_media_key(object_key, tenant_id or get_tenant_id()):
             return False
         if self._s3_client:
             return self._s3_client.object_exists(object_key)

@@ -13,9 +13,10 @@ from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..payments.checkout_config import reserved_yookassa, resolve_storefront_payment
 from ..payments.connectors.yookassa import IDEMPOTENCY_WINDOW, YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.receipts import reserve_receipt
-from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus
+from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundSummary
 from ..payments.service import TERMINAL_STATUSES, PaymentService
 from ..repositories.agent_stock import AgentStockRepository
+from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
 
 router = APIRouter(tags=["buyer-orders"])
@@ -36,6 +37,7 @@ class StorefrontOrderPayment(BaseModel):
     amount: Decimal
     currency: str
     reservation_state: Literal["held", "expired", "consumed", "released"]
+    refund_summary: RefundSummary | None = None
 
 
 def _owned_order(service, stock, order_id, request, credentials, guest_session, *, lock):
@@ -168,6 +170,9 @@ def _payment(order_id, request, credentials, guest_session, *, start):
             order_id=order_id, payment_id=payment_id or hold.payment_id, payment_status=status,
             next_action=action, amount=row["amount"] if row else (hold.payment_amount or order["total"]),
             currency=hold.currency, reservation_state=hold.state,
+            refund_summary=get_refund_summary(
+                session, tenant_id=stock.tenant_id, order_id=order_id, payment_id=row["id"] if row else None,
+            ),
         )
 
 

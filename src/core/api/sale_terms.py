@@ -5,7 +5,9 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, model_validator
-from sqlalchemy import MetaData, Table, select, text
+from sqlalchemy import select, text
+
+from ..table_metadata import reflected_tables
 from sqlalchemy.dialects.postgresql import insert
 
 
@@ -86,10 +88,10 @@ class SaleTermsRepository:
     def __init__(self, session, tenant_id):
         self.session = session
         self.tenant_id = tenant_id
-        self.metadata = MetaData()
 
     def table(self, name):
-        return Table(name, self.metadata, autoload_with=self.session.connection())
+        table, = reflected_tables(self.session, name)
+        return table
 
     def lock_configuration(self, *, write=False):
         lock = "pg_advisory_xact_lock" if write else "pg_advisory_xact_lock_shared"

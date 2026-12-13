@@ -5,6 +5,7 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response
 
+from ..catalog_media import catalog_media_kind
 from ..media_config import media_config
 from ..media_scope import owns_media_key
 from ..mw.tenant import get_tenant_id, integration_access_mode
@@ -97,8 +98,11 @@ def get_media_file(
     if not content_type:
         content_type = "image/webp" if full_path.suffix.lower() == ".webp" else "application/octet-stream"
     
+    video = catalog_media_kind(file_path) == "video"
     return FileResponse(
         path=str(full_path),
         media_type=content_type,
-        filename=Path(file_path).name
+        filename=Path(file_path).name,
+        content_disposition_type="inline" if video else "attachment",
+        headers={"X-Content-Type-Options": "nosniff"} if video else None,
     )

@@ -31,6 +31,49 @@ def test_saas_new_guest_gets_its_own_cart_and_cookie(monkeypatch):
         assert second.get("/api/v1/cart").json()["id"] == other.json()["id"]
 
 
+def test_cart_returns_catalog_title_and_selected_variant_after_reopening(monkeypatch):
+    tenant = f"cart-labels-{uuid4().hex}"
+    product = f"{tenant}-product"
+    chosen, unlabelled = f"{tenant}-blue", f"{tenant}-plain"
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "saas")
+    monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", f'{{"shop.example.test":"{tenant}"}}')
+    with session_scope(tenant_id=tenant) as session:
+        session.execute(text("INSERT INTO tenants (id, name) VALUES (:tenant, :tenant)"), {"tenant": tenant})
+        session.execute(
+            text("INSERT INTO products (id, external_id, title, tenant_id) VALUES (:id, :id, 'Рюкзак', :tenant)"),
+            {"id": product, "tenant": tenant},
+        )
+        session.execute(text("""
+            INSERT INTO offers (id, product_id, sku, attributes) VALUES
+              (:chosen, :product, 'BLUE', '{"color":{"value_slug":"sinii","value_label_ru":"Синий"},"размер":"M"}'),
+              (:unlabelled, :product, 'PLAIN', '{}')
+        """), {"chosen": chosen, "unlabelled": unlabelled, "product": product})
+        for offer_id in (chosen, unlabelled):
+            session.execute(text("""
+                INSERT INTO prices (offer_id, price_type, amount, currency) VALUES (:id, 'regular', 2490, 'RUB')
+            """), {"id": offer_id})
+            session.execute(text("""
+                INSERT INTO stocks (offer_id, warehouse_id, qty) VALUES (:id, 'main', 10)
+            """), {"id": offer_id})
+
+    with TestClient(create_app(), base_url="https://shop.example.test") as browser:
+        response = browser.post("/api/v1/cart/items", json={"offer_id": chosen, "qty": 1, "title": "Подмена"})
+        assert response.status_code == 201, response.text
+        expected = {
+            "offer_id": chosen, "qty": 1, "price": 2490.0, "title": "Рюкзак",
+            "variant_label": "Размер M · Цвет Синий",
+        }
+        assert response.json()["items"] == [expected]
+        with TestClient(create_app(), base_url="https://shop.example.test", cookies=browser.cookies) as reopened:
+            assert reopened.get("/api/v1/cart").json()["items"] == [expected]
+            updated = reopened.patch(f"/api/v1/cart/items/{chosen}", json={"qty": 2})
+            assert updated.json()["items"] == [{**expected, "qty": 2}]
+            added = reopened.post("/api/v1/cart/items", json={"offer_id": unlabelled, "qty": 1})
+            items = {item["offer_id"]: item for item in added.json()["items"]}
+            assert items[unlabelled]["variant_label"] == "Вариант 2"
+            assert items[chosen]["variant_label"] == expected["variant_label"]
+
+
 def test_cart_flow_positive_and_etag():
     # Настраиваем тестовые купоны
     setup_test_coupons()

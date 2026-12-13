@@ -6,6 +6,7 @@ from typing import Optional
 from fastapi import APIRouter, Query, Response
 from sqlalchemy import MetaData, Table, select
 
+from ..catalog_attributes import ATTRIBUTE_STORAGE_COLUMNS
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 
@@ -42,7 +43,7 @@ def list_products_delta(
     md = MetaData()
     with session_scope() as s:
         t = Table("products", md, autoload_with=s.bind)
-        stmt = select(*(column for column in t.c if column.name != "tenant_id"))
+        stmt = select(*(column for column in t.c if column.name != "tenant_id" and column.name not in ATTRIBUTE_STORAGE_COLUMNS))
         stmt = stmt.where(t.c.tenant_id == get_tenant_id())
         if updated_since:
             stmt = stmt.where(t.c.updated_at > _parse_dt(updated_since))

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+from hmac import compare_digest
 import secrets
 from datetime import datetime, timezone
 
@@ -17,7 +18,8 @@ class EmailOtpsRepository:
     def _hash_code(self, code: str) -> str:
         """Хэширует OTP код с солью"""
         salt = secrets.token_hex(16)
-        return hashlib.sha256((salt + ":" + code).encode("utf-8")).hexdigest()
+        digest = hashlib.sha256((salt + ":" + code).encode("utf-8")).hexdigest()
+        return f"{salt}:{digest}"
 
     def create(
         self, email: str, code: str, expires_at: datetime, attempts_left: int = 3
@@ -49,7 +51,7 @@ class EmailOtpsRepository:
                     self._email_otps.c.email == email,
                     self._email_otps.c.expires_at > now,
                     self._email_otps.c.attempts_left > 0,
-                )
+                ).with_for_update()
             )
             .mappings()
             .first()
@@ -66,9 +68,11 @@ class EmailOtpsRepository:
 
     def _verify_code(self, code: str, stored_hash: str) -> bool:
         """Проверяет OTP код против сохраненного хэша"""
-        # В реальной реализации здесь была бы проверка хэша
-        # Для простоты пока возвращаем True если код не пустой
-        return bool(code and len(code) == 4)
+        salt, separator, expected = stored_hash.partition(":")
+        if not separator:
+            return False
+        digest = hashlib.sha256((salt + ":" + code).encode("utf-8")).hexdigest()
+        return compare_digest(digest, expected)
 
     def decrement_attempts(self, email: str) -> bool:
         """Уменьшает количество попыток для email"""

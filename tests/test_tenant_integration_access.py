@@ -120,3 +120,70 @@ def test_on_prem_uses_legacy_key_and_tenant_header(monkeypatch):
     response = client.get("/api/v1/orders/export", headers=headers)
     assert response.status_code == 200
     assert response.headers["X-Tenant-Id"] == "local"
+
+
+def test_marketplace_statuses_are_monotonic_and_scoped(integration_shops):
+    shop_a, shop_b, writer, reader, _ = integration_shops
+    shipment, cancellation, other_channel = (uuid4().hex for _ in range(3))
+    with db.session_scope(tenant_id=shop_a) as session:
+        role = session.scalar(text("SELECT current_user"))
+    with db._engine.begin() as conn:
+        conn.exec_driver_sql(f"GRANT UPDATE ON orders TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE ON marketplace_order_observations TO {role}")
+        conn.execute(text("""
+            INSERT INTO orders (id, tenant_id, status, channel) VALUES (:order, :tenant, 'new', :channel)
+        """), [
+            {"order": shipment, "tenant": shop_a, "channel": "ozon"},
+            {"order": cancellation, "tenant": shop_a, "channel": "ozon"},
+            {"order": other_channel, "tenant": shop_a, "channel": "wildberries"},
+        ])
+        conn.execute(text("UPDATE orders SET channel = 'ozon' WHERE id = :id"), {"id": shop_b})
+
+    client = TestClient(create_app())
+    path = "/api/v1/orders/marketplace-statuses:batch"
+
+    def apply(*observations, channel="ozon", key=writer):
+        return client.patch(path, headers={"Authorization": f"Bearer {key}", "X-Tenant-Id": shop_b}, json={
+            "channel": channel, "items": [{"id": order, "status": status} for order, status in observations],
+        })
+
+    assert apply((shipment, "delivered"), key=reader).status_code == 403
+    assert apply((shipment, "delivered"), channel="web").status_code == 422
+    assert apply((shipment, "shipped"), (shipment, "delivered")).status_code == 422
+    response = apply((shipment, "delivered"), (cancellation, "cancelled"),
+                     (other_channel, "delivered"), (shop_b, "cancelled"))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"updated": 2, "unchanged": 0, "stale": 0, "missing": 2}
+
+    query = text("SELECT updated_at FROM orders WHERE id = :id")
+    with db.session_scope(tenant_id=shop_a) as session:
+        changed_at = session.scalar(query, {"id": shipment})
+    assert apply((shipment, "delivered"), (cancellation, "processing")).json() == {
+        "updated": 0, "unchanged": 1, "stale": 1, "missing": 0,
+    }
+    assert apply((shipment, "cancelled")).json()["stale"] == 1
+    with db.session_scope(tenant_id=shop_a) as session:
+        assert session.scalar(query, {"id": shipment}) == changed_at
+    assert apply((shipment, "partially_returned")).json()["updated"] == 1
+    assert apply((shipment, "returned")).json()["updated"] == 1
+    assert apply((shipment, "delivered")).json()["stale"] == 1
+    with db.session_scope(tenant_id=shop_a) as session:
+        rows = session.execute(text("""
+            SELECT order_id, observed_status, outcome
+            FROM marketplace_order_observations ORDER BY order_id
+        """)).all()
+        assert {tuple(row) for row in rows} == {
+            (shipment, "delivered", "stale"), (cancellation, "processing", "stale"),
+        }
+    with db.session_scope(tenant_id=shop_b) as session:
+        assert session.scalar(text("SELECT count(*) FROM marketplace_order_observations")) == 0
+
+    with db._engine.begin() as conn:
+        conn.exec_driver_sql(f"REVOKE INSERT ON marketplace_order_observations FROM {role}")
+    fail_write = TestClient(create_app(), raise_server_exceptions=False).patch(
+        path, headers={"Authorization": f"Bearer {writer}"},
+        json={"channel": "wildberries", "items": [{"id": other_channel, "status": "shipped"}]},
+    )
+    assert fail_write.status_code == 500
+    with db.session_scope(tenant_id=shop_a) as session:
+        assert session.scalar(text("SELECT status FROM orders WHERE id = :id"), {"id": other_channel}) == "new"

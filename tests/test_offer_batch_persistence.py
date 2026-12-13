@@ -113,3 +113,47 @@ def test_imported_offers_prices_and_stocks_survive_restart_and_stay_in_shop(monk
                 })
                 assert response.status_code == 422
                 assert response.json()["error"]["code"] == code
+
+
+def test_image_imports_keep_uploaded_catalog_videos(monkeypatch):
+    monkeypatch.delenv("TEST_TENANT_ID", raising=False)
+    monkeypatch.setenv("API_KEYS", "")
+    marker = uuid4().hex
+    headers = {"X-Tenant-Id": f"shop-{marker}"}
+    product = {"id": marker, "external_id": marker, "title": f"Video {marker}"}
+    offer = {"product_id": marker, "sku": "demo"}
+    cover = "https://example.test/cover.png"
+    replacement = "https://example.test/replacement.jpg"
+    product_clip = f"/media/tenants/ab/seller-products/{'a' * 64}/gallery/{'b' * 64}.mp4"
+    offer_clip = product_clip.replace("seller-products", "seller-variants")
+
+    with TestClient(create_app()) as client:
+        detail = f"/api/v1/catalog/products/{marker}"
+
+        def import_images(product_images, offer_images):
+            for kind, payload in (
+                ("products", {**product, "images": product_images}),
+                ("offers", {**offer, "images": offer_images}),
+            ):
+                response = client.post(f"/api/v1/{kind}:batch", headers=headers, json=[payload])
+                assert response.status_code == 200 and response.json()["succeeded"] == 1, response.json()
+
+        import_images([product_clip, cover], [offer_clip, cover])
+        initial = client.get(detail, headers=headers).json()
+        import_images([cover], [cover])
+        unchanged = client.get(detail, headers=headers).json()
+        assert unchanged["gallery"] == initial["gallery"]
+        assert unchanged["offers"][0]["gallery"] == initial["offers"][0]["gallery"]
+        assert unchanged["primary_image_url"] == cover
+
+        import_images([replacement, product_clip], [replacement, offer_clip])
+        echoed = client.get(detail, headers=headers).json()
+        assert [item["url"] for item in echoed["gallery"]] == [replacement, product_clip]
+        assert [item["url"] for item in echoed["offers"][0]["gallery"]] == [replacement, offer_clip]
+
+        import_images([replacement], [])
+        changed = client.get(detail, headers=headers).json()
+        assert changed["gallery"] == [{"kind": "image", "url": replacement}, {"kind": "video", "url": product_clip}]
+        assert changed["primary_image_url"] == replacement
+        assert changed["offers"][0]["images"] == []
+        assert changed["offers"][0]["videos"] == [offer_clip]

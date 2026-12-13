@@ -40,11 +40,12 @@ def test_buyer_reads_order_and_payment_after_agent_purchase(buyer_order):
     assert order["payment_status"] == "succeeded"
     assert order["total"] == 39.98
     assert order["currency"] == "EUR"
+    assert order["refund_summary"] is None
     assert order["items"] == [{"offer_id": offer, "qty": 2, "price": 19.99}]
 
     listed = client.get("/api/v1/account/orders", headers=buyer, params={"limit": 1})
     assert listed.status_code == 200, listed.text
-    assert listed.json() == [{key: value for key, value in order.items() if key != "items"}]
+    assert listed.json() == [{key: value for key, value in order.items() if key not in {"items", "refund_summary"}}]
     assert client.get("/api/v1/account/orders", headers=buyer, params={"limit": 101}).status_code == 422
 
 

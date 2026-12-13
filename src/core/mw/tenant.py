@@ -5,6 +5,7 @@ import os
 import re
 from contextvars import ContextVar
 
+from sqlalchemy import text
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
@@ -12,6 +13,7 @@ from starlette.responses import JSONResponse, Response
 
 
 tenant_var: ContextVar[str] = ContextVar("tenant_id", default="default")
+STOREFRONT_MCP_PATH = "/mcp/storefront"
 
 
 def get_tenant_id() -> str:
@@ -26,7 +28,7 @@ def integration_access_mode() -> str:
 
 
 STOREFRONT_PREFIXES = (
-    "/api/v1/catalog/", "/api/v1/auth/", "/api/v1/agent-checkout/",
+    "/api/v1/catalog/", "/api/v1/auth/", "/api/v1/agent-checkout/", "/api/v1/assistant/",
     "/api/v1/cart", "/api/v1/meta/", "/api/v1/utils/address/",
     "/media/", "/internal/webhooks/", "/api/v1/account/addresses",
 )
@@ -50,37 +52,76 @@ def verified_domains() -> dict[str, str]:
     return json.loads(os.getenv("SAAS_VERIFIED_DOMAINS", "{}"))
 
 
-def storefront_tenant(request: Request) -> str | None:
-    # The ingress validates Host against its TLS virtual host.
-    hosts = request.headers.getlist("host")
-    if len(hosts) != 1:
-        return None
-    match = re.fullmatch(r"([a-z0-9.-]+)\.?(?::[0-9]{1,5})?", hosts[0].lower())
-    if not match:
-        return None
-    hostname = match[1].rstrip(".")
-    tenant_id = verified_domains().get(hostname)
-    if not isinstance(tenant_id, str) or not tenant_id:
-        return None
+DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+RESERVED_STORES = frozenset({"admin", "api", "assets", "demo", "mail", "seller", "www"})
 
+
+def self_service_domain() -> str | None:
+    domain = os.getenv("SAAS_SELF_SERVICE_DOMAIN", "")
+    if integration_access_mode() != "saas" or not domain or len(domain) > 189:
+        return None
+    labels = domain.split(".")
+    return domain if len(labels) >= 2 and all(DNS_LABEL.fullmatch(part) for part in labels) else None
+
+
+def is_self_service_hostname(hostname: str) -> bool:
+    domain = self_service_domain()
+    if domain and hostname.endswith("." + domain):
+        slug = hostname.removesuffix("." + domain)
+        # All generated addresses are immediate children of the configured zone.
+        return bool(DNS_LABEL.fullmatch(slug) and slug not in RESERVED_STORES)
+    return False
+
+
+def resolve_storefront_host(host: str) -> str | None:
+    match = re.fullmatch(r"([a-z0-9.-]+)\.?(?::([0-9]{1,5}))?", host.lower())
+    if not match or (match[2] and int(match[2]) > 65535):
+        return None
+    hostname = match[1].removesuffix(".")
+    tenant_id = verified_domains().get(hostname)
     from ..db import session_scope
     from ..repositories.tenants import TenantsRepository
 
-    with session_scope(tenant_id="") as session:
-        return tenant_id if TenantsRepository(session).is_enabled(tenant_id) else None
+    if isinstance(tenant_id, str) and tenant_id:
+        with session_scope(tenant_id="") as session:
+            return tenant_id if TenantsRepository(session).is_enabled(tenant_id) else None
+    if is_self_service_hostname(hostname):
+        with session_scope(tenant_id="") as session:
+            return session.scalar(text("SELECT id FROM tenants WHERE storefront_hostname = :host AND enabled"),
+                                  {"host": hostname})
+    return None
+
+
+def managed_storefront_hostname(session, tenant_id: str) -> str | None:
+    if not self_service_domain():
+        return None
+    hostname = session.scalar(text("SELECT storefront_hostname FROM tenants WHERE id = :id AND enabled"),
+                              {"id": tenant_id})
+    return hostname if hostname and is_self_service_hostname(hostname) else None
+
+
+def storefront_tenant(request: Request) -> str | None:
+    # The ingress validates Host against its TLS virtual host.
+    hosts = request.headers.getlist("host")
+    if len(hosts) == 1:
+        return resolve_storefront_host(hosts[0])
+    return None
 
 
 class TenantMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         tenant_id = getattr(request.state, "integration_tenant_id", None)
+        path = request.url.path
         if integration_access_mode() == "on-prem":
-            tenant_id = tenant_id or request.headers.get("X-Tenant-Id") or "default"
+            if path == STOREFRONT_MCP_PATH:
+                tenant_id = os.getenv("STOREFRONT_MCP_TENANT", "default")
+            else:
+                tenant_id = tenant_id or request.headers.get("X-Tenant-Id") or "default"
         elif tenant_id is None:
             from .auth import is_buyer_order_request
 
-            path = request.url.path
             if (
-                path.startswith(STOREFRONT_PREFIXES) or is_buyer_order_request(request)
+                path == STOREFRONT_MCP_PATH or path.startswith(STOREFRONT_PREFIXES) or is_buyer_order_request(request)
                 or is_storefront_checkout(request) or is_storefront_payment(request)
             ):
                 tenant_id = await run_in_threadpool(storefront_tenant, request)

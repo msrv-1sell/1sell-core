@@ -128,4 +128,26 @@ def record_registration(session, *, tenant_id, order_id, payment_id, status):
         ON CONFLICT (payment_id) DO UPDATE SET registration_status = EXCLUDED.registration_status
         WHERE yookassa_payment_receipts.tenant_id = EXCLUDED.tenant_id
           AND yookassa_payment_receipts.order_id = EXCLUDED.order_id
+          AND yookassa_payment_receipts.registration_status IS DISTINCT FROM 'succeeded'
+          AND yookassa_payment_receipts.registration_status IS DISTINCT FROM 'canceled'
+    """), {"tenant": tenant_id, "order": order_id, "payment": payment_id, "status": status})
+
+
+def has_pending_registration(session, *, tenant_id, order_id, payment_id) -> bool:
+    return session.scalar(text("""
+        SELECT EXISTS (
+            SELECT FROM yookassa_payment_receipts
+            WHERE tenant_id = :tenant AND order_id = :order AND payment_id = :payment
+              AND registration_status = 'pending'
+        )
+    """), {"tenant": tenant_id, "order": order_id, "payment": payment_id})
+
+
+def finish_pending_registration(session, *, tenant_id, order_id, payment_id, status):
+    if status not in {"succeeded", "canceled"}:
+        return
+    session.execute(text("""
+        UPDATE yookassa_payment_receipts SET registration_status = :status
+        WHERE tenant_id = :tenant AND order_id = :order AND payment_id = :payment
+          AND registration_status = 'pending'
     """), {"tenant": tenant_id, "order": order_id, "payment": payment_id, "status": status})

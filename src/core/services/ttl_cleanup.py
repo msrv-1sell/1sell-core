@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from time import monotonic
 from typing import Optional
@@ -11,7 +12,10 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..repositories.tenants import maintenance_tenants
 from .agent_stock_cleanup import cleanup_agent_stock_once
+from . import payment_reconciliation
 
+
+logger = logging.getLogger(__name__)
 
 TTL_DAYS = int(os.getenv("CART_TTL_DAYS", "30"))
 STOCK_INTERVAL_SECONDS = 60
@@ -54,13 +58,32 @@ async def _cleanup_loop(stop_event: asyncio.Event) -> None:
             continue
 
 
+async def _payment_reconciliation_loop(stop_event: asyncio.Event) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.to_thread(payment_reconciliation.reconcile_once)
+        except Exception:
+            logger.warning("Test payment reconciliation pass failed")
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=payment_reconciliation.INTERVAL_SECONDS)
+        except asyncio.TimeoutError:
+            continue
+
+
+async def _run_schedulers(stop_event: asyncio.Event) -> None:
+    async with asyncio.TaskGroup() as group:
+        group.create_task(_cleanup_loop(stop_event))
+        if payment_reconciliation.enabled():
+            group.create_task(_payment_reconciliation_loop(stop_event))
+
+
 def start_cleanup_scheduler(
     loop: Optional[asyncio.AbstractEventLoop] = None,
 ) -> tuple[asyncio.Event, asyncio.Task[None]]:
     """Запускает очистку TTL корзин и возвращает событие остановки и задачу."""
     loop = loop or asyncio.get_event_loop()
     stop_event: asyncio.Event = asyncio.Event()
-    task = loop.create_task(_cleanup_loop(stop_event))
+    task = loop.create_task(_run_schedulers(stop_event))
     return stop_event, task
 
 

@@ -81,6 +81,10 @@ class ConnectorClient:
             raise ValueError("Core rejected part of the order status batch")
         return result
 
+    def apply_marketplace_statuses(self, channel, updates):
+        return self._request("PATCH", "/api/v1/orders/marketplace-statuses:batch", headers=self.authorization,
+                             json={"channel": channel, "items": updates}, replayable=True).json()
+
     def product_offers(self, product_id):
         return self._request("GET", "/api/v1/catalog/offers", headers=self.store_headers,
                              params={"product_id": product_id}).json()

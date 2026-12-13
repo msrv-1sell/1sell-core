@@ -1,12 +1,15 @@
 import json
+import logging
 
 from fastapi.testclient import TestClient
 
 from src.core.app import create_app
 
 
-def test_json_logging_with_trace_id(monkeypatch, capsys, preserve_logging):
+def test_json_logging_with_trace_id(monkeypatch, capsys, caplog, preserve_logging):
     monkeypatch.setenv("JSON_LOGGING", "1")
+    # TestClient shares stdout with Core and can use httpx2 as its client transport.
+    caplog.set_level(logging.WARNING, logger="httpx2")
     app = create_app()
 
     @app.post("/logging-test/{order_ref}")

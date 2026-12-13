@@ -14,13 +14,14 @@ from ..db import session_scope
 from ..payments.checkout_config import resolve_checkout_payment
 from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.receipts import reserve_receipt
-from ..payments.schemas import NextAction, PaymentIntentCreateSchema, PaymentStatus
+from ..payments.schemas import NextAction, PaymentIntentCreateSchema, PaymentStatus, RefundSummary
 from ..payments.service import PaymentService, TERMINAL_STATUSES
 from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..services.hosting import lock_hosting
 from ..repositories.access_tokens import AccessTokensRepository
 from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
+from ..repositories.payments import get_refund_summary
 from .orders_create import configured_shipping, persist_order
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
 
@@ -389,6 +390,7 @@ class PurchaseResponse(BaseModel):
     payment_id: str
     payment_status: PaymentStatus
     next_action: NextAction | None
+    refund_summary: RefundSummary | None = None
 
 
 PURCHASE_PATH = "/quotes/{quote_id}/purchase"
@@ -403,6 +405,10 @@ def purchase_response(quote, payments, hold):
         payment_id=quote.payment_id,
         payment_status=row["status"] if row else status,
         next_action=NextAction.model_validate(action) if action else None,
+        refund_summary=get_refund_summary(
+            payments.session, tenant_id=quote.tenant_id, order_id=quote.order_id,
+            payment_id=row["id"] if row else None,
+        ),
     )
 
 

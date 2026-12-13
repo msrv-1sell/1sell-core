@@ -3,6 +3,8 @@ from uuid import uuid4
 from sqlalchemy import Table, func, select
 from sqlalchemy.dialects.postgresql import insert
 
+from ..catalog_attributes import catalog_attributes, imported_attributes
+from ..catalog_media import update_catalog_images
 from ..media_scope import validate_managed_media
 from ..services.hosting import HostingSkuLimitReached, sku_slot_available
 from .batch import BatchRepository
@@ -27,6 +29,8 @@ class OfferBatchRepository(BatchRepository):
             validate_managed_media(values.get(field), self.tenant_id)
         if "attributes" in values and values["attributes"] is None:
             values["attributes"] = {}
+        if "attributes" in values:
+            values["attribute_import_snapshot"] = catalog_attributes(values["attributes"])
         if not sku_slot_available(self.session, self.tenant_id, offer.product_id, offer.sku):
             raise HostingSkuLimitReached
         return self.upsert(
@@ -68,9 +72,14 @@ class OfferBatchRepository(BatchRepository):
         table = self.table(name)
         values["updated_at"] = updated_at if updated_at is not None else func.clock_timestamp()
         statement = insert(table).values(**key, **values, **insert_only)
+        changes = {field: statement.excluded[field] for field in values}
+        if "attributes" in changes:
+            changes["attributes"] = imported_attributes(statement.excluded.attributes, table.c.seller_attribute_overrides)
+        if "images" in changes:
+            changes["images"] = update_catalog_images(table.c.images, statement.excluded.images)
         return self.session.execute(
             statement.on_conflict_do_update(
                 index_elements=[table.c[field] for field in key],
-                set_={field: statement.excluded[field] for field in values},
+                set_=changes,
             ).returning(table.c.id)
         ).scalar_one()

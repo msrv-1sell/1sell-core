@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 
@@ -41,17 +41,19 @@ def list_keys():
     summary="Create API key / Создать API-ключ",
     responses={200: {"description": "Created"}, 401: {"description": "Unauthorized"}},
 )
-def create_key(role: str, tenant_id: str | None = None):
+def create_key(role: str, tenant_id: str | None = None, integration_source: Literal["1c"] | None = None):
     key = secrets.token_urlsafe(24)
     with session_scope() as s:
         scoped_connector = connector_channel(role) is not None
+        if integration_source and (scoped_connector or integration_access_mode() != "saas"):
+            raise HTTPException(status_code=422, detail="invalid_integration_source")
         if scoped_connector or integration_access_mode() == "saas":
             if not scoped_connector and role not in {"read", "write", "readwrite"}:
                 raise HTTPException(status_code=422, detail="invalid_role")
             if not tenant_id or not TenantsRepository(s).is_enabled(tenant_id):
                 raise HTTPException(status_code=422, detail="active_tenant_required")
         repo = ApiKeysRepository(s)
-        repo.create(key, role, tenant_id)
+        repo.create(key, role, tenant_id, integration_source)
         s.commit()
     return {"key": key, "role": role}
 

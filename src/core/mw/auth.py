@@ -11,7 +11,8 @@ from starlette.responses import JSONResponse, Response
 from ..admin import OPERATOR_PATHS
 from ..db import session_scope
 from ..repositories.api_keys import ApiKeysRepository
-from .tenant import integration_access_mode, is_storefront_checkout, is_storefront_payment
+from ..services.one_c_exchange import OPERATIONS, record_exchange
+from .tenant import STOREFRONT_MCP_PATH, integration_access_mode, is_storefront_checkout, is_storefront_payment
 
 
 SELLER_PREFIX = "/api/v1/seller"
@@ -59,9 +60,9 @@ def is_buyer_order_request(request: Request) -> bool:
     )
 
 
-def _active_binding(token: str) -> tuple[str, str] | None:
+def _active_binding(token: str):
     with session_scope(tenant_id="") as session:
-        return ApiKeysRepository.active_binding(session, token)
+        return ApiKeysRepository.active_binding_details(session, token)
 
 
 class AuthMiddleware(BaseHTTPMiddleware):
@@ -73,13 +74,14 @@ class AuthMiddleware(BaseHTTPMiddleware):
 
         path = request.url.path
         if (
-            path.rstrip("/") in ("/healthz", "/readyz", "/metrics", "/docs", "/redoc", "/openapi.json", "/favicon.ico")
+            path.rstrip("/") in ("/healthz", "/readyz", "/metrics", "/docs", "/redoc", "/openapi.json", "/favicon.ico", "/mcp")
             or path.rstrip("/") in OPERATOR_PATHS
+            or path == STOREFRONT_MCP_PATH
             or path.startswith("/docs/")
             or path.startswith("/api/v1/catalog/")
             or (mode == "saas" and path.startswith(("/media/", "/api/v1/account/addresses")))
             or path.startswith(("/api/v1/auth/", SELLER_PREFIX + "/"))
-            or path.startswith("/api/v1/agent-checkout/")
+            or path.startswith(("/api/v1/agent-checkout/", "/api/v1/assistant/"))
             or is_buyer_order_request(request)
             or (mode == "saas" and is_storefront_payment(request))
             or path.startswith("/api/v1/cart")
@@ -102,7 +104,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             binding = await run_in_threadpool(_active_binding, token)
             if checkout and binding is None:
                 return await call_next(request)
-            role = binding[1] if binding else None
+            role = binding.role if binding else None
         else:
             role = keys.get(token)
         if not role:
@@ -111,5 +113,10 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=403, content={"error": {"code": "forbidden", "message": "insufficient_role"}})
         request.state.integration_authorized = True
         if binding:
-            request.state.integration_tenant_id = binding[0]
+            request.state.integration_tenant_id = binding.tenant_id
+            operation = OPERATIONS.get((request.method, path.rstrip("/"))) if binding.integration_source == "1c" else None
+            if operation:
+                response = await call_next(request)
+                await run_in_threadpool(record_exchange, binding.tenant_id, operation, response.status_code)
+                return response
         return await call_next(request)

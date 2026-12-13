@@ -3,15 +3,16 @@ from __future__ import annotations
 import hashlib
 from datetime import datetime, timezone
 
-from sqlalchemy import MetaData, Table, select, insert, update, delete
+from sqlalchemy import select, insert, update, delete
 from sqlalchemy.orm import Session
+
+from ..table_metadata import reflected_tables
 
 
 class AccessTokensRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
-        md = MetaData()
-        self._access_tokens = Table("access_tokens", md, autoload_with=session.bind)
+        self._access_tokens, = reflected_tables(session, "access_tokens")
 
     def _hash_token(self, token: str) -> str:
         """Хэширует access токен"""

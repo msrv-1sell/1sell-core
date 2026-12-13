@@ -1,14 +1,16 @@
 from __future__ import annotations
 
-from sqlalchemy import MetaData, Table, select, text, update
+from sqlalchemy import select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
+
+from ..table_metadata import reflected_tables
 
 
 class TenantsRepository:
     def __init__(self, session: Session) -> None:
         self.session = session
-        self._table = Table("tenants", MetaData(), autoload_with=session.connection())
+        self._table, = reflected_tables(session, "tenants")
 
     def list_all(self) -> list[dict]:
         rows = self.session.execute(select(self._table).order_by(self._table.c.created_at.desc())).mappings().all()

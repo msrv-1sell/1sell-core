@@ -6,7 +6,7 @@ from .mw.tenant import get_tenant_id, integration_access_mode
 from typing import Iterator
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import URL
+from sqlalchemy.engine import Engine, URL
 from sqlalchemy.orm import sessionmaker, Session
 
 
@@ -70,8 +70,8 @@ def verify_runtime_role() -> None:
 
 
 @contextmanager
-def session_scope(*, tenant_id: str | None = None) -> Iterator[Session]:
-    session: Session = _SessionLocal()
+def session_scope(*, tenant_id: str | None = None, bind: Engine | None = None) -> Iterator[Session]:
+    session: Session = _SessionLocal() if bind is None else _SessionLocal(bind=bind)
     try:
         if tenant_id is None:
             tenant_id = get_tenant_id()

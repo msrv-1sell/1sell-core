@@ -1,4 +1,5 @@
 import json
+import logging
 import time
 
 from fastapi.testclient import TestClient
@@ -6,9 +7,10 @@ from fastapi.testclient import TestClient
 from src.core.app import create_app
 
 
-def test_slow_requests_logged(monkeypatch, capsys, preserve_logging):
+def test_slow_requests_logged(monkeypatch, capsys, caplog, preserve_logging):
     monkeypatch.setenv("JSON_LOGGING", "1")
     monkeypatch.setenv("SLOW_REQUEST_MS", "10")
+    caplog.set_level(logging.WARNING, logger="httpx2")
     app = create_app()
 
     @app.get("/slow-test/{order_ref}")

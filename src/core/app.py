@@ -30,6 +30,14 @@ def _dump_routes(app: FastAPI) -> None:
 
 
 def create_app() -> FastAPI:
+    from starlette.routing import Route
+
+    from .api.seller_mcp import build_mcp
+    from .api.storefront_mcp import build_storefront_mcp
+    from .mw.tenant import STOREFRONT_MCP_PATH
+
+    mcp_transport, mcp_endpoint = build_mcp()
+    storefront_transport, storefront_endpoint = build_storefront_mcp()
     try:
         from .services.ttl_cleanup import start_cleanup_scheduler
     except Exception as e:
@@ -43,17 +51,20 @@ def create_app() -> FastAPI:
 
             verify_runtime_role()
 
-        if start_cleanup_scheduler is None:
-            yield
-            return
-
-        stop_event, task = start_cleanup_scheduler(asyncio.get_running_loop())
-        app.state.ttl_cleanup_stop = stop_event
-        try:
-            yield
-        finally:
-            stop_event.set()
-            await task
+        async with (
+            mcp_transport.router.lifespan_context(mcp_transport),
+            storefront_transport.router.lifespan_context(storefront_transport),
+        ):
+            if start_cleanup_scheduler is None:
+                yield
+                return
+            stop_event, task = start_cleanup_scheduler(asyncio.get_running_loop())
+            app.state.ttl_cleanup_stop = stop_event
+            try:
+                yield
+            finally:
+                stop_event.set()
+                await task
 
     app = FastAPI(
         title="1sell Platform Core API / Ядро 1sell",
@@ -148,12 +159,25 @@ def create_app() -> FastAPI:
         _handle_import_error("orders/export", e)
 
     from .api.seller_memberships import router as seller_router
+    from .api.seller_onboarding import router as seller_onboarding_router
     from .api.seller_operations import router as seller_operations_router
     app.include_router(seller_router)
+    app.include_router(seller_onboarding_router)
     app.include_router(seller_operations_router)
+    from .api.seller_agent import router as seller_agent_router
+    app.include_router(seller_agent_router)
+    from .api.seller_appearance import public_router as public_appearance_router, router as seller_appearance_router
+    app.include_router(seller_appearance_router)
+    app.include_router(public_appearance_router, prefix="/api/v1")
+    app.router.routes.append(Route("/mcp", mcp_endpoint))
+    app.router.routes.append(Route(STOREFRONT_MCP_PATH, storefront_endpoint))
 
     from .api.billing import router as billing_router
     app.include_router(billing_router)
+    from .api.ai_budget import router as ai_budget_router
+    app.include_router(ai_budget_router)
+    from .api.storefront_assistant import router as assistant_router
+    app.include_router(assistant_router, prefix="/api/v1")
     from .api.connector_jobs import router as connector_jobs_router
     app.include_router(connector_jobs_router)
 

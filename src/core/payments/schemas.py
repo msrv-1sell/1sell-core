@@ -59,6 +59,14 @@ class PaymentRefundCreateSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class RefundSummary(BaseModel):
+    currency: str
+    refunded_amount: str
+    pending_amount: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class PaymentRefundSchema(BaseModel):
     id: str
     payment_id: str

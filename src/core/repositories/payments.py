@@ -5,11 +5,37 @@ from decimal import Decimal
 import json
 from typing import Any, Dict, Optional
 
-from sqlalchemy import MetaData, Table, select, insert, update
+from sqlalchemy import MetaData, Table, select, insert, text, update
 from sqlalchemy.orm import Session
+
+from ..payments.schemas import RefundSummary
 
 
 PaymentRow = Dict[str, Any]
+
+
+def get_refund_summary(
+    session: Session, *, tenant_id: str, order_id: str, payment_id: str | None,
+) -> RefundSummary | None:
+    if payment_id is None:
+        return None
+
+    row = session.execute(text("""
+        SELECT p.currency,
+               COALESCE(SUM(r.amount) FILTER (WHERE r.status = 'succeeded'), 0) AS refunded_amount,
+               COALESCE(SUM(r.amount) FILTER (WHERE r.status IN ('created', 'pending')), 0) AS pending_amount
+        FROM payments p
+        JOIN payment_refunds r ON r.payment_id = p.id AND r.currency = p.currency
+        WHERE p.tenant_id = :tenant AND p.order_id = :order_id AND p.id = :payment_id
+        GROUP BY p.currency
+    """), {"tenant": tenant_id, "order_id": order_id, "payment_id": payment_id}).one_or_none()
+    if row is None or (row.refunded_amount == 0 and row.pending_amount == 0):
+        return None
+    return RefundSummary(
+        currency=row.currency,
+        refunded_amount=f"{row.refunded_amount:.2f}",
+        pending_amount=f"{row.pending_amount:.2f}",
+    )
 
 
 def _json_default(value: Any) -> Any:

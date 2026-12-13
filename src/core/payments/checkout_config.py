@@ -32,7 +32,9 @@ def _legacy_yookassa(tenant_id: str) -> YooKassaTestConnector:
     return get_connector(YOOKASSA_TEST_PROVIDER_NAME)
 
 
-def _configured_yookassa(config: CheckoutPaymentConfig) -> YooKassaTestConnector:
+def _configured_yookassa(
+    config: CheckoutPaymentConfig, *, read_deadline: float | None = None,
+) -> YooKassaTestConnector:
     sandbox_enabled = dev_payments_enabled() or os.getenv("YOOKASSA_TEST_ENABLED") == "1"
     if (
         not sandbox_enabled
@@ -44,16 +46,20 @@ def _configured_yookassa(config: CheckoutPaymentConfig) -> YooKassaTestConnector
     ):
         raise ValueError("payment_provider_unavailable")
     return YooKassaTestConnector(
-        config.shop_id, os.getenv(config.secret_ref, ""), config.return_url,
+        config.shop_id, os.getenv(config.secret_ref, ""), config.return_url, read_deadline=read_deadline,
     )
 
 
-def _shop_profile(raw: str, tenant_id: str) -> CheckoutPaymentConfig:
+def _payment_profiles(raw: str) -> dict:
     try:
         profiles = json.loads(raw)
     except ValueError:
         raise ValueError("payment_provider_unavailable") from None
-    profile = profiles.get(tenant_id) if isinstance(profiles, dict) else None
+    return profiles if isinstance(profiles, dict) else {}
+
+
+def _shop_profile(raw: str, tenant_id: str) -> CheckoutPaymentConfig:
+    profile = _payment_profiles(raw).get(tenant_id)
     if profile == {"provider": DEV_PROVIDER_NAME}:
         get_connector(DEV_PROVIDER_NAME)
         return CheckoutPaymentConfig(DEV_PROVIDER_NAME)
@@ -123,3 +129,25 @@ def reserved_yookassa(reservation) -> YooKassaTestConnector:
         YOOKASSA_TEST_PROVIDER_NAME, reservation.payment_shop_id,
         reservation.payment_return_url, secret_ref,
     ))
+
+
+def reconciliation_tenants() -> set[str]:
+    try:
+        profiles = _payment_profiles(os.getenv("AGENT_TENANT_PAYMENT_CONFIG", "{}"))
+    except ValueError:
+        return set()
+    return {tenant for tenant, profile in profiles.items()
+            if isinstance(profile, dict) and profile.get("provider") == YOOKASSA_TEST_PROVIDER_NAME}
+
+
+def reconciliation_yookassa(reservation, *, deadline: float) -> YooKassaTestConnector:
+    """Require the current shop binding as well as the original reservation."""
+    config = _shop_profile(os.getenv("AGENT_TENANT_PAYMENT_CONFIG", "{}"), reservation.tenant_id)
+    if (
+        config.provider != YOOKASSA_TEST_PROVIDER_NAME
+        or reservation.payment_provider != config.provider
+        or reservation.payment_shop_id != config.shop_id
+        or reservation.payment_secret_ref != config.secret_ref
+    ):
+        raise ValueError("payment_provider_unavailable")
+    return _configured_yookassa(config, read_deadline=deadline)

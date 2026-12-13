@@ -1,0 +1,244 @@
+from pathlib import Path
+import re
+
+import pytest
+import yaml
+
+from scripts.validate_openapi import CONTRACT_VERSION, CONTRACTS, ContractError, validate_contract
+from src.core.api.cart import Cart
+from src.core.api.orders_statuses_batch import BatchError, OrderStatusUpdate
+from src.core.app import create_app
+from src.core.repositories.connector_jobs import MARKETPLACE_CHANNELS
+
+
+SHOP = "/seller/shops/{tenant_id}"
+ASSISTANT = SHOP + "/assistant"
+OPERATOR_USAGE = "/internal/v1/billing/tenants/{tenant_id}/ai-usage"
+PAYMENT = "/orders/{order_id}/checkout/payment"
+
+
+# Static contracts and FastAPI's route table can be checked without starting the app.
+@pytest.fixture(scope="session", autouse=True)
+def setup_test_database():
+    pass
+
+
+@pytest.fixture(autouse=True)
+def clean_database():
+    pass
+
+
+@pytest.fixture(scope="module")
+def contract():
+    spec, checked = validate_contract(CONTRACTS / "http/core.openapi.yaml")
+    assert spec["info"]["version"] == CONTRACT_VERSION
+    assert set((CONTRACTS / "schemas/dto").rglob("*.yaml")) <= checked
+    return spec
+
+
+def operation(contract, path, method):
+    return contract["paths"][path][method]
+
+
+def response_schema(op, status="200"):
+    return op["responses"][status]["content"]["application/json"]["schema"]
+
+
+def schema_ref(name):
+    return {"$ref": f"#/components/schemas/{name}"}
+
+
+def test_order_contract_keeps_refund_summary_optional_and_payment_scoped(contract):
+    schema = contract["components"]["schemas"]
+    for path, methods, model in (
+        (PAYMENT, ("get", "post"), "StorefrontOrderPayment"),
+        ("/agent-checkout/quotes/{quote_id}/purchase", ("get", "post"), "AgentPurchase"),
+        ("/orders/{order_id}", ("get",), "BuyerOrderDetail"),
+        (SHOP + "/orders/detail", ("get",), "SellerOrderDetail"),
+    ):
+        for method in methods:
+            assert response_schema(operation(contract, path, method)) == schema_ref(model)
+        output = schema[model]["allOf"][-1] if model == "BuyerOrderDetail" else schema[model]
+        assert "refund_summary" not in output["required"]
+        assert output["properties"]["refund_summary"] == schema_ref("RefundSummary")
+
+    summary = schema["RefundSummary"]
+    assert summary["nullable"] and not summary["additionalProperties"]
+    assert set(summary["required"]) == {"currency", "refunded_amount", "pending_amount"}
+    for amount in ("refunded_amount", "pending_amount"):
+        field = summary["properties"][amount]
+        assert field["type"] == "string"
+        assert re.fullmatch(field["pattern"], "250.25")
+        assert not re.fullmatch(field["pattern"], "250.2")
+
+
+def test_seller_sync_filters_and_retry_authorization(contract):
+    schemas = contract["components"]["schemas"]
+    assert set(schemas["MarketplaceChannel"]["enum"]) == set(MARKETPLACE_CHANNELS)
+    detail = operation(contract, SHOP + "/synchronizations/detail", "get")
+    filters = {param["name"]: param["schema"] for param in detail["parameters"] if param.get("in") == "query"}
+    assert set(filters) == {"order_id", "sku", "channel", "limit"}
+    assert filters["limit"] == {"type": "integer", "minimum": 1, "maximum": 20, "default": 10}
+    assert filters["order_id"]["maxLength"] == 64 and filters["sku"]["maxLength"] == 128
+    assert response_schema(detail) == schema_ref("SellerSyncDetail")
+
+    report = operation(contract, ASSISTANT + "/report/sync", "post")
+    assert report["requestBody"]["content"]["application/json"]["schema"]["oneOf"] == [
+        schema_ref("SellerSyncSummaryQuery"), schema_ref("SellerSyncDetailQuery"),
+    ]
+    detail_query = schemas["SellerSyncDetailQuery"]
+    for branch, (filter_name, other) in zip(detail_query["oneOf"], (("order_id", "sku"), ("sku", "order_id")), strict=True):
+        assert branch["required"] == [filter_name]
+        assert branch["properties"][filter_name]["type"] == "string"
+        assert branch["properties"][other]["enum"] == [None]
+
+    observation = schemas["SellerSyncDetail"]["properties"]["records"]["items"]
+    assert set(observation["required"]) == {
+        "order_id", "channel", "sku", "status", "observed_status", "observed_at", "outcome",
+    }
+    assert observation["properties"]["outcome"]["enum"] == ["updated", "unchanged", "stale", None]
+
+    preview = operation(contract, ASSISTANT + "/sync-retries/preview", "post")
+    confirm = operation(contract, ASSISTANT + "/sync-retries/{id}/confirm", "post")
+    retry_log = operation(contract, ASSISTANT + "/sync-retries", "get")
+    assert "requestBody" not in confirm
+    assert {"200", "401", "403", "404", "409", "422"} <= confirm["responses"].keys()
+    assert response_schema(preview) == response_schema(confirm) == schema_ref("SellerSyncRetry")
+    assert response_schema(retry_log)["properties"]["records"]["maxItems"] == 20
+    retry = schemas["SellerSyncRetry"]["properties"]
+    assert retry["source"]["enum"] == ["cabinet", "mcp"]
+    assert retry["state"]["enum"] == ["pending", "expired", "stale", "queued"]
+    assert retry["confirmed_at"]["nullable"]
+    assert "sync_retry" in schemas["SellerAssistantBlock"]["enum"]
+
+
+def test_discrepancies_and_ai_usage_contracts(contract):
+    schemas = contract["components"]["schemas"]
+    journal = operation(contract, SHOP + "/payment-discrepancies", "get")
+    params = {param["name"]: param["schema"] for param in journal["parameters"] if param.get("in") == "query"}
+    assert params["state"]["enum"] == ["open", "resolved"]
+    assert params["state"]["default"] == "open"
+    assert (params["limit"]["minimum"], params["limit"]["default"], params["limit"]["maximum"]) == (1, 20, 50)
+    assert response_schema(journal) == schema_ref("SellerPaymentDiscrepancies")
+    record = schemas["SellerPaymentDiscrepancies"]["properties"]["records"]["items"]
+    assert not record["additionalProperties"]
+    assert set(record["required"]) == {"order_id", "operation", "reason", "first_seen_at", "last_seen_at", "resolved_at"}
+
+    seller_usage = schemas["SellerHostingSummary"]["properties"]["ai_usage"]
+    billing = contract["paths"][OPERATOR_USAGE]
+    assert billing["servers"] == [{"url": "/"}]
+    assert billing["get"]["security"] == [{"billingAdminBearer": []}]
+    assert seller_usage == response_schema(billing["get"])["allOf"][0] == schema_ref("AiUsageTotals")
+    usage = schemas["AiUsageTotals"]
+    assert set(usage["required"]) == {"tokens", "cost_microrubles", "gitsell_credits", "unpriced_events"}
+    for field in usage["properties"].values():
+        assert field["type"] == "string"
+        assert re.fullmatch(field["pattern"], "17500") and not re.fullmatch(field["pattern"], "-1")
+
+
+def test_cart_current_response_and_conditional_clear(contract):
+    get = operation(contract, "/cart", "get")
+    clear = operation(contract, "/cart", "delete")
+    current = contract["components"]["schemas"]["CurrentCart"]
+    assert response_schema(get) == schema_ref("CurrentCart")
+    assert set(current["properties"]) == set(Cart.model_fields)
+    header = get["responses"]["200"]["headers"]["ETag"]["schema"]
+    assert re.fullmatch(header["pattern"], 'W/"12"')
+    assert clear["parameters"][0]["schema"] == header
+    assert clear["parameters"][0]["name"] == "If-Match" and clear["parameters"][0]["required"]
+    assert "requestBody" not in clear and "content" not in clear["responses"]["204"]
+    assert {"204", "409", "428"} <= clear["responses"].keys()
+
+
+def test_refund_keys_and_integration_cancellation_keep_operation_ids(contract):
+    refund = operation(contract, "/payments/refunds", "post")
+    get_refund = operation(contract, "/payments/refunds/{id}", "get")
+    cancel = operation(contract, "/payments/intents/{id}", "post")
+    assert [op["operationId"] for op in (refund, get_refund, cancel)] == [
+        "createPaymentRefund", "getPaymentRefund", "cancelPaymentIntent",
+    ]
+    assert all(op["security"] == [{"bearerAuth": []}] for op in (refund, get_refund, cancel))
+    assert refund["parameters"] == [{"$ref": "#/components/parameters/PaymentRefundIdempotencyKey"}]
+    header = contract["components"]["parameters"]["PaymentRefundIdempotencyKey"]
+    assert header["name"] == "Idempotency-Key" and not header["required"]
+    assert "ЮKassa обязателен" in header["description"]
+    assert all(param["name"] != "Idempotency-Key" for param in get_refund["parameters"])
+    for op, success in ((refund, "201"), (get_refund, "200"), (cancel, "200")):
+        assert {success, "400", "401", "403", "404"} <= op["responses"].keys()
+    assert response_schema(refund, "201") == response_schema(get_refund) == schema_ref("PaymentRefund")
+    assert response_schema(cancel) == schema_ref("PaymentIntent")
+
+
+def test_documented_methods_exist_in_core_and_batch_statuses_use_patch(contract):
+    runtime_paths = create_app().openapi()["paths"]
+    for path, methods in (
+        ("/cart", ("get", "delete")),
+        ("/orders/statuses:batch", ("patch",)),
+        ("/orders/marketplace-statuses:batch", ("patch",)),
+        (PAYMENT, ("get", "post")),
+        ("/orders/{order_id}", ("get",)),
+        ("/agent-checkout/quotes/{quote_id}/purchase", ("get", "post")),
+        ("/payments/refunds", ("post",)),
+        ("/payments/refunds/{id}", ("get",)),
+        ("/payments/intents/{id}", ("post",)),
+        (SHOP + "/orders/detail", ("get",)),
+        (SHOP + "/payment-discrepancies", ("get",)),
+        (SHOP + "/synchronizations/detail", ("get",)),
+        (ASSISTANT + "/report/sync", ("post",)),
+        (ASSISTANT + "/sync-retries", ("get",)),
+        (ASSISTANT + "/sync-retries/preview", ("post",)),
+        (ASSISTANT + "/sync-retries/{id}/confirm", ("post",)),
+        (SHOP + "/hosting", ("get",)),
+        (OPERATOR_USAGE, ("get", "post")),
+    ):
+        normalized_path = re.sub(r"{\w+}", "{}", path)
+        runtime = next(
+            item for route, item in runtime_paths.items()
+            if re.sub(r"{\w+}", "{}", route) == ("" if path.startswith("/internal/") else "/api/v1") + normalized_path
+        )
+        for method in methods:
+            assert method in contract["paths"][path] and method in runtime
+
+    batch_path = "/orders/statuses:batch"
+    assert "post" not in contract["paths"][batch_path] and "post" not in runtime_paths["/api/v1" + batch_path]
+    batch = operation(contract, batch_path, "patch")
+    assert batch["operationId"] == "batchOrderStatuses"
+    assert batch["requestBody"]["content"]["application/json"]["schema"]["items"] == schema_ref("OrderStatusUpdate")
+    update_schema = contract["components"]["schemas"]["OrderStatusUpdate"]
+    assert set(update_schema["properties"]) == set(OrderStatusUpdate.model_fields)
+    assert update_schema["required"] == ["id", "status"] and update_schema["properties"]["tracking"]["nullable"]
+    errors = response_schema(batch)["properties"]["errors"]
+    assert errors["nullable"] and errors["items"]["properties"]["details"]["nullable"]
+    assert set(errors["items"]["properties"]) == set(BatchError.model_fields)
+
+
+@pytest.mark.parametrize("reference", [
+    "#/components/schemas/Missing",
+    "../schemas/dto/sample.yaml#/properties/broken",
+    "../schemas/dto/missing.yaml",
+    "../../outside.yaml",
+    "https://example.invalid/schema.yaml",
+])
+def test_validator_rejects_broken_internal_and_external_refs(tmp_path, reference):
+    source = tmp_path / "http/core.openapi.yaml"
+    source.parent.mkdir()
+    dto = tmp_path / "schemas/dto/sample.yaml"
+    dto.parent.mkdir(parents=True)
+    dto.write_text("type: object\nproperties:\n  name: {type: string}\n")
+    spec = {"openapi": "3.0.3", "info": {"version": CONTRACT_VERSION}, "paths": {},
+            "components": {"schemas": {"Referenced": {"$ref": reference}}}}
+    source.write_text(yaml.safe_dump(spec))
+    with pytest.raises(ContractError, match="reference|pointer"):
+        validate_contract(source)
+
+
+def test_validator_rejects_duplicate_operations(tmp_path):
+    source = Path(tmp_path) / "core.openapi.yaml"
+    source.write_text(yaml.safe_dump({
+        "openapi": "3.0.3", "info": {"version": CONTRACT_VERSION}, "paths": {
+            "/one": {"get": {"operationId": "reused"}},
+            "/two": {"post": {"operationId": "reused"}},
+        },
+    }))
+    with pytest.raises(ContractError, match="Duplicate operationId"):
+        validate_contract(source)

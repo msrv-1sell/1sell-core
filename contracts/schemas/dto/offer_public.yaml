@@ -19,14 +19,20 @@ properties:
     type: object
     additionalProperties: true
     description: "Публичные атрибуты варианта (например, color, size)"
+  specifications:
+    $ref: './specifications.yaml'
   images:
     type: array
-    description: "Абсолютные URL изображений варианта (галерея)"
-    items: { type: string, format: uri }
+    description: "URL изображений варианта"
+    items: { type: string, format: uri-reference }
+  gallery:
+    type: array
+    description: "Фото и видео варианта в порядке витрины"
+    items: { $ref: './gallery_media.yaml' }
   videos:
     type: array
-    description: "Внешние видео URL (YouTube/Vimeo и т. п.), видео у нас не храним"
-    items: { type: string, format: uri }
+    description: "URL загруженных роликов и импортированных видео"
+    items: { type: string, format: uri-reference }
 required: [id, product_id, sku]
 
 example:

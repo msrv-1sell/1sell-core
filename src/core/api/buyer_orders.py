@@ -2,10 +2,13 @@ from datetime import datetime
 
 from fastapi import APIRouter, Query, Response
 from pydantic import BaseModel
-from sqlalchemy import MetaData, Table, select
+from sqlalchemy import select
 
 from ..db import session_scope
+from ..table_metadata import reflected_tables
 from ..mw.tenant import get_tenant_id
+from ..payments.schemas import RefundSummary
+from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
 
 router = APIRouter(tags=["buyer-orders"], responses={401: {"description": "Buyer session required"}})
@@ -29,17 +32,15 @@ class BuyerOrderItem(BaseModel):
 
 class BuyerOrderDetail(BuyerOrderSummary):
     items: list[BuyerOrderItem]
+    refund_summary: RefundSummary | None = None
 
 
 def _buyer_orders(session, credentials):
     buyer = require_buyer(session, credentials)
-    metadata = MetaData()
-    connection = session.connection()
-    orders = Table("orders", metadata, autoload_with=connection)
-    payments = Table("payments", metadata, autoload_with=connection)
+    orders, payments = reflected_tables(session, "orders", "payments")
     latest_payment = (
         select(payments.c.id)
-        .where(payments.c.order_id == orders.c.id)
+        .where(payments.c.order_id == orders.c.id, payments.c.tenant_id == orders.c.tenant_id)
         .order_by(payments.c.created_at.desc(), payments.c.id.desc())
         .limit(1)
         .correlate(orders)
@@ -49,6 +50,7 @@ def _buyer_orders(session, credentials):
         select(
             orders.c.id, orders.c.status, orders.c.total, orders.c.created_at,
             orders.c.updated_at, payments.c.status.label("payment_status"), payments.c.currency,
+            payments.c.id.label("payment_id"),
         )
         .select_from(orders.outerjoin(payments, payments.c.id == latest_payment))
         .where(orders.c.tenant_id == get_tenant_id(), orders.c.user_id == str(buyer["user_id"]))
@@ -83,11 +85,14 @@ def get_buyer_order(order_id: str, response: Response, credentials: BuyerBearer)
         if order is None:
             fail(404, "order_not_found", "Order not found")
 
-        items = Table("order_items", orders.metadata, autoload_with=session.connection())
+        items, = reflected_tables(session, "order_items")
         item_rows = session.execute(
             select(items.c.offer_id, items.c.qty, items.c.price)
             .where(items.c.order_id == order_id)
             .order_by(items.c.id)
         ).mappings().all()
+        refund_summary = get_refund_summary(
+            session, tenant_id=get_tenant_id(), order_id=order_id, payment_id=order["payment_id"],
+        )
     response.headers["Cache-Control"] = "private, no-store"
-    return {**order, "items": item_rows}
+    return {**order, "items": item_rows, "refund_summary": refund_summary}

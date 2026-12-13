@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
-from typing import Any, Mapping
+from time import monotonic
+from typing import Any, Callable, Literal, Mapping
 
 import httpx
 
@@ -25,6 +27,24 @@ _RUB_VALUE = re.compile(r"[0-9]+\.[0-9]{2}")
 
 class YooKassaError(ValueError):
     """A safe error code suitable for callers of the payment service."""
+
+
+class YooKassaReadMismatch(YooKassaError):
+    """A response that could not be matched to the known operation being read."""
+
+    def __init__(self, operation: Literal["payment", "refund"]) -> None:
+        super().__init__("yookassa_invalid_response")
+        self.operation = operation
+
+
+@contextmanager
+def _known_operation_read(operation: Literal["payment", "refund"]):
+    try:
+        yield
+    except YooKassaError as exc:
+        if str(exc) != "yookassa_invalid_response":
+            raise
+        raise YooKassaReadMismatch(operation) from None
 
 
 def _is_web_url(value: object, *, allow_loopback_http: bool = False) -> bool:
@@ -68,6 +88,7 @@ class YooKassaTestConnector(PaymentConnector):
         return_url: str,
         *,
         transport: httpx.BaseTransport | None = None,
+        read_deadline: float | None = None,
     ) -> None:
         if (
             not re.fullmatch(r"[1-9][0-9]*", shop_id)
@@ -79,6 +100,7 @@ class YooKassaTestConnector(PaymentConnector):
         self._auth = httpx.BasicAuth(shop_id, secret_key)
         self.return_url = return_url
         self._transport = transport
+        self._read_deadline = read_deadline
 
     @classmethod
     def from_env(cls, *, transport: httpx.BaseTransport | None = None) -> YooKassaTestConnector:
@@ -99,15 +121,23 @@ class YooKassaTestConnector(PaymentConnector):
             timeout=10.0,
         )
 
-    @staticmethod
     def _request(
-        client: httpx.Client, method: str, path: str, **kwargs: Any
+        self, client: httpx.Client, method: str, path: str, **kwargs: Any
     ) -> dict[str, Any]:
+        if self._read_deadline is not None:
+            if method != "GET":
+                raise YooKassaError("yookassa_read_only")
+            remaining = self._read_deadline - monotonic()
+            if remaining <= 0:
+                raise YooKassaError("yookassa_transport_error")
+            kwargs["timeout"] = min(3.0, remaining)
         try:
             response = client.request(method, path, **kwargs)
         except httpx.HTTPError:
             pass
         else:
+            if self._read_deadline is not None and monotonic() >= self._read_deadline:
+                raise YooKassaError("yookassa_transport_error")
             if not response.is_success:
                 raise YooKassaError("yookassa_http_error")
             try:
@@ -169,6 +199,7 @@ class YooKassaTestConnector(PaymentConnector):
         order_id: str,
         amount: Decimal | float,
         currency: str,
+        verify_shop: bool = False,
     ) -> ConnectorIntentResult:
         """Read by provider ID, matching the caller's reserved IDs and confirmed terms.
 
@@ -179,8 +210,9 @@ class YooKassaTestConnector(PaymentConnector):
         if not _IDENTIFIER.fullmatch(provider_intent_id):
             raise YooKassaError("yookassa_invalid_payment_id")
         with self._client() as client:
-            payment = self._request(client, "GET", f"payments/{provider_intent_id}")
-        return self._validate_payment(payment, value, link, provider_intent_id)
+            if verify_shop:
+                self._verify_shop(client)
+            return self._read_verified_payment(client, provider_intent_id, value, link)
 
     @staticmethod
     def _expected(
@@ -254,8 +286,14 @@ class YooKassaTestConnector(PaymentConnector):
         if not _IDENTIFIER.fullmatch(provider_intent_id):
             raise YooKassaError("yookassa_invalid_payment_id")
         self._verify_shop(client)
-        payment = self._request(client, "GET", f"payments/{provider_intent_id}")
-        return self._validate_payment(payment, value, link, provider_intent_id)
+        return self._read_verified_payment(client, provider_intent_id, value, link)
+
+    def _read_verified_payment(
+        self, client: httpx.Client, provider_intent_id: str, value: str, link: dict[str, str],
+    ) -> ConnectorIntentResult:
+        with _known_operation_read("payment"):
+            payment = self._request(client, "GET", f"payments/{provider_intent_id}")
+            return self._validate_payment(payment, value, link, provider_intent_id)
 
     def cancel_test_payment(
         self, *, provider_intent_id: str, payment_id: str,
@@ -284,6 +322,7 @@ class YooKassaTestConnector(PaymentConnector):
         self, *, provider_intent_id: str, payment_id: str, order_id: str,
         payment_amount: Decimal, currency: str, amount: Decimal, refund_id: str,
         retry_deadline: datetime, provider_refund_id: str | None,
+        on_payment_verified: Callable[[], None] | None = None,
     ) -> ConnectorRefundResult:
         value = _amount_value(amount)
         with self._client() as client:
@@ -291,21 +330,29 @@ class YooKassaTestConnector(PaymentConnector):
                 client, provider_intent_id=provider_intent_id, payment_id=payment_id,
                 order_id=order_id, amount=payment_amount, currency=currency,
             )
+            if on_payment_verified is not None:
+                on_payment_verified()
             if payment.status != "succeeded":
                 raise YooKassaError("yookassa_payment_not_refundable")
             if provider_refund_id is not None:
                 if not _IDENTIFIER.fullmatch(provider_refund_id):
                     raise YooKassaError("yookassa_invalid_refund_id")
-                refund = self._request(client, "GET", f"refunds/{provider_refund_id}")
-            else:
-                if datetime.now(timezone.utc) >= retry_deadline:
-                    raise YooKassaError("yookassa_retry_window_expired")
-                refund = self._request(
-                    client, "POST", "refunds", headers={"Idempotence-Key": refund_id},
-                    json={"payment_id": provider_intent_id,
-                          "amount": {"value": value, "currency": currency}},
-                )
+                with _known_operation_read("refund"):
+                    refund = self._request(client, "GET", f"refunds/{provider_refund_id}")
+                    return self._validate_refund(refund, provider_intent_id, value, currency, provider_refund_id)
+            if datetime.now(timezone.utc) >= retry_deadline:
+                raise YooKassaError("yookassa_retry_window_expired")
+            refund = self._request(
+                client, "POST", "refunds", headers={"Idempotence-Key": refund_id},
+                json={"payment_id": provider_intent_id,
+                      "amount": {"value": value, "currency": currency}},
+            )
+        return self._validate_refund(refund, provider_intent_id, value, currency, None)
 
+    @staticmethod
+    def _validate_refund(
+        refund: dict[str, Any], provider_intent_id: str, value: str, currency: str, provider_refund_id: str | None,
+    ) -> ConnectorRefundResult:
         # The refund object may omit test. The shop and source payment were
         # both authenticated and verified in the same provider session.
         refund_amount = refund.get("amount")

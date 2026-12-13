@@ -2,13 +2,16 @@ from __future__ import annotations
 
 import os
 from decimal import Decimal
-from fastapi import APIRouter, Header, HTTPException, Path, Response, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response, Request
 from pydantic import BaseModel, Field, conint, constr
-from typing import List, Optional, Tuple
+from typing import List, Literal, Optional, Tuple
 from uuid import uuid4
-from sqlalchemy import MetaData, Table, select, func, update, delete
+from sqlalchemy import select, func, update, delete
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
+
+from ..table_metadata import reflected_tables
+from src.core.catalog_attributes import catalog_attributes, catalog_specifications
 from src.core.db import session_scope
 from src.core.mw.tenant import get_tenant_id, integration_access_mode
 from src.core.repositories.coupons import CouponsRepository
@@ -36,16 +39,21 @@ def _find_or_create_cart(
     cart_id: Optional[str] = None,
     x_user_id: Optional[str] = None,
     create_if_not_found: bool = True,
+    *,
+    lock: Literal["read", "write"] | None = None,
+    current_session_only: bool = False,
 ) -> Tuple[dict, Optional[str]]:
     """Находит или создает корзину. Возвращает (cart_row, guest_token)"""
-    md = MetaData()
-    t_carts = Table("carts", md, autoload_with=s.bind)
+    t_carts, = reflected_tables(s, "carts")
     tenant_id = func.current_setting("app.tenant_id", True)
     tenant_carts = select(t_carts).where(t_carts.c.tenant_id == tenant_id)
+    # All writers take the cart lock before changing any items or the version.
+    if lock is not None:
+        tenant_carts = tenant_carts.with_for_update(read=lock == "read")
     guest_token: Optional[str] = request.cookies.get("guest_token")
     cart_row = None
 
-    if integration_access_mode() == "saas":
+    if current_session_only or integration_access_mode() == "saas":
         x_user_id = _storefront_user(s, request)
         if x_user_id:
             tenant_carts = tenant_carts.where(t_carts.c.user_id == x_user_id)
@@ -120,6 +128,8 @@ class CartItem(BaseModel):
     offer_id: constr(min_length=1, max_length=128)
     qty: int
     price: Optional[float] = Field(default=None, description="Snapshot price at the time of adding")
+    title: str | None = Field(default=None, description="Текущее название товара")
+    variant_label: str | None = Field(default=None, description="Описание выбранного варианта для покупателя")
 
 
 class Cart(BaseModel):
@@ -141,6 +151,65 @@ class UpdateItemRequest(BaseModel):
 
 class ApplyCouponRequest(BaseModel):
     code: constr(min_length=1, max_length=64)
+
+
+def cart_variant_label(attributes, position: int, has_later_variant: bool) -> str:
+    specs = catalog_specifications(catalog_attributes(attributes))
+    labels = []
+
+    def format_value(value):
+        if isinstance(value, list):
+            return ", ".join(format_value(item) for item in value)
+        if isinstance(value, bool):
+            return "Да" if value else "Нет"
+        return str(value)
+
+    for axis, title in (("size", "Размер"), ("color", "Цвет")):
+        value = specs.pop(axis, None)
+        alias = specs.pop(title.lower(), None)
+        value = value if value is not None else alias
+        if value is not None:
+            labels.append(f"{title} {format_value(value)}")
+
+    for name, value in specs.items():
+        if name.casefold() not in {"sku", "артикул"}:
+            label = name.replace("_", " ").replace("-", " ").strip()
+            if label:
+                labels.append(f"{label[0].upper() + label[1:]} {format_value(value)}")
+
+    if labels:
+        return " · ".join(labels)
+    if position == 1 and not has_later_variant:
+        return "Стандартный вариант"
+    return f"Вариант {position}"
+
+
+def load_cart_items(s: Session, cart_id: str, *, missing_price=None) -> list[CartItem]:
+    items, offers, products = reflected_tables(s, "cart_items", "offers", "products")
+    siblings = offers.alias("cart_sibling_offers")
+    product_offers = siblings.c.product_id == offers.c.product_id
+    position = select(func.count()).where(product_offers, siblings.c.sku <= offers.c.sku).correlate(offers).scalar_subquery()
+    has_later = select(siblings.c.id).where(product_offers, siblings.c.sku > offers.c.sku).correlate(offers).exists()
+    stmt = (
+        select(items.c.offer_id, items.c.qty, items.c.price_snapshot, products.c.title, offers.c.attributes,
+               position.label("variant_position"), has_later.label("has_later_variant"))
+        .select_from(items.outerjoin(offers, items.c.offer_id == offers.c.id).outerjoin(
+            products, (offers.c.product_id == products.c.id) & (products.c.tenant_id == get_tenant_id()),
+        ))
+        .where(items.c.cart_id == cart_id)
+        .order_by(items.c.offer_id)
+    )
+    return [
+        CartItem(
+            offer_id=row.offer_id,
+            qty=row.qty,
+            price=float(row.price_snapshot) if row.price_snapshot is not None else missing_price,
+            title=row.title,
+            variant_label=cart_variant_label(row.attributes, row.variant_position, row.has_later_variant)
+            if row.title is not None else None,
+        )
+        for row in s.execute(stmt)
+    ]
 
 
 @router.get(
@@ -168,27 +237,58 @@ def get_cart(
     with session_scope() as s:
         # Находим или создаем корзину
         cart_row, guest_token = _find_or_create_cart(
-            s, request, response, cart_id, x_user_id, create_if_not_found=True
+            s, request, response, cart_id, x_user_id, create_if_not_found=True, lock="read"
         )
         
-        md = MetaData()
-        t_items = Table("cart_items", md, autoload_with=s.bind)
-
-        # Загружаем позиции
-        items = [
-            CartItem(
-                offer_id=row["offer_id"],
-                qty=row["qty"],
-                price=float(row["price_snapshot"]) if row["price_snapshot"] is not None else None,
-            )
-            for row in s.execute(select(t_items).where(t_items.c.cart_id == cart_row["id"]).order_by(t_items.c.offer_id)).mappings().all()
-        ]
+        items = load_cart_items(s, cart_row["id"])
         total = sum((it.price or 0.0) * it.qty for it in items)
         try:
             response.headers["ETag"] = f'W/"{int(cart_row["version"]) }"'
         except Exception:
             pass
         return Cart(id=cart_row["id"], items=items, total=round(total, 2), discount=None, applied_coupon=None)
+
+
+async def require_empty_cart_body(request: Request) -> None:
+    async for chunk in request.stream():
+        if chunk:
+            raise HTTPException(422, detail={"code": "cart_clear_has_body"})
+
+
+@router.delete(
+    "/cart",
+    status_code=204,
+    summary="Clear the current session's cart",
+    dependencies=[Depends(require_empty_cart_body)],
+    responses={
+        204: {"description": "Cart emptied"},
+        404: {"description": "The current session has no cart"},
+        409: {"description": "If-Match does not match the current cart ETag"},
+        422: {"description": "A request body is not allowed"},
+        428: {"description": "If-Match is required"},
+    },
+    openapi_extra={"parameters": [{
+        "in": "header", "name": "If-Match", "required": True, "schema": {"type": "string"},
+        "description": 'Single weak ETag from GET /cart, for example W/"12".',
+    }]},
+)
+def clear_cart(request: Request, response: Response) -> None:
+    tags = request.headers.getlist("If-Match")
+    if not tags:
+        raise HTTPException(428, detail={"code": "if_match_required", "message": "If-Match is required"})
+
+    with session_scope() as s:
+        cart, _ = _find_or_create_cart(
+            s, request, response, create_if_not_found=False, lock="write", current_session_only=True,
+        )
+        if len(tags) != 1 or tags[0].strip() != f'W/"{cart["version"]}"':
+            raise HTTPException(409, detail={"code": "etag_mismatch", "message": "version conflict"})
+
+        carts, items = reflected_tables(s, "carts", "cart_items")
+        s.execute(delete(items).where(items.c.cart_id == cart["id"], items.c.tenant_id == cart["tenant_id"]))
+        s.execute(update(carts).where(
+            carts.c.id == cart["id"], carts.c.tenant_id == cart["tenant_id"],
+        ).values(version=carts.c.version + 1, updated_at=func.now()))
 
 
 @router.post(
@@ -217,7 +317,6 @@ def add_item(
     x_trace_id: Optional[str] = Header(default=None, alias="X-Trace-Id"),
     x_idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> Cart:
-    md = MetaData()
     with session_scope() as s:
         # валидация количества
         if body.qty < 1:
@@ -226,8 +325,7 @@ def add_item(
                 detail={"code": "invalid_quantity", "message": "qty must be >= 1"},
             )
 
-        t_offers = Table("offers", md, autoload_with=s.bind)
-        t_products = Table("products", md, autoload_with=s.bind)
+        t_offers, t_products = reflected_tables(s, "offers", "products")
         offer_query = (
             select(t_offers.c.id)
             .join(t_products, t_offers.c.product_id == t_products.c.id)
@@ -239,7 +337,7 @@ def add_item(
         cart_row = None
         if integration_access_mode() == "saas":
             cart_row, _ = _find_or_create_cart(
-                s, request, response, cart_id, x_user_id, create_if_not_found=True
+                s, request, response, cart_id, x_user_id, create_if_not_found=True, lock="write"
             )
             cart_id = cart_row["id"]
             x_user_id = cart_row["user_id"]
@@ -269,14 +367,11 @@ def add_item(
                 response.status_code = existing["status_code"]
                 return Cart(**existing["response_data"])
         
-        t_carts = Table("carts", md, autoload_with=s.bind)
-        t_items = Table("cart_items", md, autoload_with=s.bind)
-        t_prices = Table("prices", md, autoload_with=s.bind)
-        t_stocks = Table("stocks", md, autoload_with=s.bind)
+        t_carts, t_items, t_prices, t_stocks = reflected_tables(s, "carts", "cart_items", "prices", "stocks")
 
         if cart_row is None:
             cart_row, _ = _find_or_create_cart(
-                s, request, response, cart_id, x_user_id, create_if_not_found=True
+                s, request, response, cart_id, x_user_id, create_if_not_found=True, lock="write"
             )
         cart_id = cart_row["id"]
 
@@ -320,14 +415,7 @@ def add_item(
         )
 
         # return updated cart
-        items = [
-            CartItem(
-                offer_id=row["offer_id"],
-                qty=row["qty"],
-                price=float(row["price_snapshot"]) if row["price_snapshot"] is not None else None,
-            )
-            for row in s.execute(select(t_items).where(t_items.c.cart_id == cart_id).order_by(t_items.c.offer_id)).mappings().all()
-        ]
+        items = load_cart_items(s, cart_id)
         total = sum((it.price or 0.0) * it.qty for it in items)
         new_version = s.execute(select(t_carts.c.version).where(t_carts.c.id == cart_id)).scalar()
         try:
@@ -379,15 +467,12 @@ def update_item(
     x_request_id: Optional[str] = Header(default=None, alias="X-Request-Id"),
     x_trace_id: Optional[str] = Header(default=None, alias="X-Trace-Id"),
 ) -> Cart:
-    md = MetaData()
     with session_scope() as s:
-        t_carts = Table("carts", md, autoload_with=s.bind)
-        t_items = Table("cart_items", md, autoload_with=s.bind)
-        t_stocks = Table("stocks", md, autoload_with=s.bind)
+        t_carts, t_items, t_stocks = reflected_tables(s, "carts", "cart_items", "stocks")
 
         # Находим корзину
         cart_row, guest_token = _find_or_create_cart(
-            s, request, response, cart_id, x_user_id, create_if_not_found=False
+            s, request, response, cart_id, x_user_id, create_if_not_found=False, lock="write"
         )
 
         current_version = int(cart_row["version"]) if cart_row.get("version") is not None else 0
@@ -429,14 +514,7 @@ def update_item(
             .values(version=t_carts.c.version + 1, updated_at=func.now())
         )
 
-        items = [
-            CartItem(
-                offer_id=row["offer_id"],
-                qty=row["qty"],
-                price=float(row["price_snapshot"]) if row["price_snapshot"] is not None else None,
-            )
-            for row in s.execute(select(t_items).where(t_items.c.cart_id == cart_row["id"]).order_by(t_items.c.offer_id)).mappings().all()
-        ]
+        items = load_cart_items(s, cart_row["id"])
         total = sum((it.price or 0.0) * it.qty for it in items)
         new_version = s.execute(select(t_carts.c.version).where(t_carts.c.id == cart_row["id"]).limit(1)).scalar()
         try:
@@ -470,14 +548,12 @@ def remove_item(
     x_request_id: Optional[str] = Header(default=None, alias="X-Request-Id"),
     x_trace_id: Optional[str] = Header(default=None, alias="X-Trace-Id"),
 ) -> None:
-    md = MetaData()
     with session_scope() as s:
-        t_carts = Table("carts", md, autoload_with=s.bind)
-        t_items = Table("cart_items", md, autoload_with=s.bind)
+        t_carts, t_items = reflected_tables(s, "carts", "cart_items")
 
         # Находим корзину
         cart_row, guest_token = _find_or_create_cart(
-            s, request, response, cart_id, x_user_id, create_if_not_found=False
+            s, request, response, cart_id, x_user_id, create_if_not_found=False, lock="write"
         )
 
         if if_match is not None:
@@ -533,25 +609,16 @@ def apply_coupon(
     x_request_id: Optional[str] = Header(default=None, alias="X-Request-Id"),
     x_trace_id: Optional[str] = Header(default=None, alias="X-Trace-Id"),
 ) -> Cart:
-    md = MetaData()
     with session_scope() as s:
-        t_carts = Table("carts", md, autoload_with=s.bind)
-        t_items = Table("cart_items", md, autoload_with=s.bind)
+        t_carts, = reflected_tables(s, "carts")
 
         # Находим корзину
         cart_row, guest_token = _find_or_create_cart(
-            s, request, response, cart_id, x_user_id, create_if_not_found=False
+            s, request, response, cart_id, x_user_id, create_if_not_found=False, lock="write"
         )
 
         # Рассчитываем сумму
-        items = [
-            CartItem(
-                offer_id=row["offer_id"],
-                qty=row["qty"],
-                price=float(row["price_snapshot"]) if row["price_snapshot"] is not None else 0.0,
-            )
-            for row in s.execute(select(t_items).where(t_items.c.cart_id == cart_row["id"]).order_by(t_items.c.offer_id)).mappings().all()
-        ]
+        items = load_cart_items(s, cart_row["id"], missing_price=0.0)
         subtotal = sum((it.price or 0.0) * it.qty for it in items)
 
         # Используем CouponService для валидации и применения купона

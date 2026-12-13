@@ -9,7 +9,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
 from .auth import BILLING_PREFIX, JOBS_PREFIX, SELLER_PREFIX, is_buyer_order_request
-from .tenant import get_tenant_id, integration_access_mode
+from .tenant import STOREFRONT_MCP_PATH, get_tenant_id, integration_access_mode
 
 
 class TokenBucket:
@@ -49,7 +49,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             self.buckets.clear()
         # Пропускаем health/metrics и публичный каталог
         path = request.url.path
-        if path in ("/healthz", "/readyz", "/metrics") or path.startswith("/api/v1/catalog/"):
+        if path in ("/healthz", "/readyz", "/metrics", "/internal/v1/storefront", "/internal/v1/storefront/lookup") or path.startswith("/api/v1/catalog/"):
             return await call_next(request)
 
         # per-tenant/ключ лимиты приоритетнее дефолтных
@@ -58,7 +58,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         api_key = None
         auth = request.headers.get("Authorization", "")
         private_bearer = (
-            path == JOBS_PREFIX
+            path in (JOBS_PREFIX, "/mcp", STOREFRONT_MCP_PATH)
             or path.startswith(("/api/v1/agent-checkout/", BILLING_PREFIX + "/", JOBS_PREFIX + "/", SELLER_PREFIX + "/"))
             or is_buyer_order_request(request)
         )
