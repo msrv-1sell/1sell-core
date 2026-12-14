@@ -440,6 +440,7 @@ def test_schema_downgrade_rejects_losing_new_free_cohort(tariffs):
     _, _, a, b, _, _, _ = tariffs
     with session_scope(tenant_id=a) as session:
         session.execute(text("UPDATE tenants SET legacy_free_limits = true WHERE id = :tenant"), {"tenant": a})
+        prior_revision = session.scalar(text("SELECT version_num FROM alembic_version"))
     with db._engine.connect() as connection:
         can_migrate = connection.scalar(text("""
             SELECT roles.rolsuper OR pg_get_userbyid(tbl.relowner) = current_user
@@ -458,7 +459,7 @@ def test_schema_downgrade_rejects_losing_new_free_cohort(tariffs):
         state = session.execute(text("SELECT id, legacy_free_limits FROM tenants WHERE id IN (:a, :b)"),
                                 {"a": a, "b": b}).all()
         assert dict(state) == {a: True, b: False}
-        assert session.scalar(text("SELECT version_num FROM alembic_version")) == "0082_saas_tariff_packs"
+        assert session.scalar(text("SELECT version_num FROM alembic_version")) == prior_revision
 
 
 def test_pro_and_package_confirmation_race_for_one_bank_operation(tariffs, monkeypatch):

@@ -6,11 +6,12 @@ from urllib.parse import urljoin
 
 try:
     import boto3
-    from botocore.exceptions import ClientError, NoCredentialsError
+    from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
     BOTO3_AVAILABLE = True
 except ImportError:
     BOTO3_AVAILABLE = False
     boto3 = None
+    BotoCoreError = Exception
     ClientError = Exception
     NoCredentialsError = Exception
 
@@ -140,6 +141,24 @@ class S3MediaClient:
                 return False
             raise
     
+    def read_object(self, object_key: str, max_bytes: int) -> bytes:
+        try:
+            response = self.s3_client.get_object(Bucket=self.bucket, Key=object_key, Range=f"bytes=0-{max_bytes}")
+            body = response["Body"]
+            try:
+                data = body.read(max_bytes + 1)
+            finally:
+                body.close()
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in {"404", "NoSuchKey", "InvalidRange"}:
+                raise FileNotFoundError("Media object unavailable") from None
+            raise OSError("Media storage read failed") from None
+        except BotoCoreError:
+            raise OSError("Media storage read failed") from None
+        if len(data) > max_bytes:
+            raise ValueError("Media object exceeds the read limit")
+        return data
+
     def get_object_metadata(self, object_key: str) -> Optional[Dict[str, Any]]:
         """Получает метаданные объекта"""
         try:

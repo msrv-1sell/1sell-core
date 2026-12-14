@@ -79,6 +79,14 @@ class LocalMediaClient:
         file_path = self.base_path / object_key
         return file_path.exists()
     
+    def read_object(self, object_key: str, max_bytes: int) -> bytes:
+        path = (self.base_path / object_key).resolve()
+        with path.open("rb") as file:
+            data = file.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError("Media object exceeds the read limit")
+        return data
+
     def get_object_metadata(self, object_key: str) -> Optional[Dict[str, Any]]:
         """Получает метаданные файла"""
         file_path = self.base_path / object_key

@@ -460,7 +460,7 @@ def get_product_detail(
             else:
                 primary_category_path = category_path
 
-        gallery = catalog_gallery_items(catalog_media_urls(product_data.get("images")))
+        gallery = catalog_gallery_items(catalog_media_urls(product_data.get("images")), product_data.get("gallery_alts"))
         images = [item["url"] for item in gallery if item["kind"] == "image"]
 
         # Определяем primary_image_url (первое изображение)

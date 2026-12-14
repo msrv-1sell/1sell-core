@@ -25,6 +25,7 @@ class Price(BaseModel):
 class GalleryMedia(BaseModel):
     kind: Literal["image", "video"]
     url: str
+    alt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 Specification = str | bool | int | float

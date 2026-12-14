@@ -1,6 +1,7 @@
 import json
 import re
 import subprocess
+from hashlib import sha256
 
 from sqlalchemy import case, cast, func
 from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
@@ -23,8 +24,20 @@ def catalog_media_urls(value):
     return [url for url in value if isinstance(url, str) and url] if isinstance(value, list) else []
 
 
-def catalog_gallery_items(urls):
-    return [{"kind": catalog_media_kind(url), "url": url} for url in urls]
+def catalog_photo_id(url):
+    return sha256(url.encode()).hexdigest()
+
+
+def catalog_gallery_items(urls, alts=None):
+    items = []
+    for url in urls:
+        kind = catalog_media_kind(url)
+        item = {"kind": kind, "url": url}
+        alt = alts.get(catalog_photo_id(url)) if kind == "image" and alts else None
+        if alt:
+            item["alt"] = alt
+        items.append(item)
+    return items
 
 
 def update_catalog_images(current, incoming):

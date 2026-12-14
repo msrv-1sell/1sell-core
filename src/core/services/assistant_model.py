@@ -37,6 +37,10 @@ def _gitsell_integer(value: str) -> int | None:
     return quantity if quantity <= MAX_GITSELL_AMOUNT else None
 
 
+def configured_credit_price() -> int | None:
+    return _gitsell_integer(os.getenv("AI_ASSISTANT_GITSELL_MICRORUBLES_PER_CREDIT", "")) or None
+
+
 async def run_model(tenant_id: str, model_name: str, input_text: str, instructions: str,
                     output_type: type[Output]) -> Output:
     from agents import Agent, ModelSettings, OpenAIResponsesModel, RunConfig, Runner
@@ -44,7 +48,7 @@ async def run_model(tenant_id: str, model_name: str, input_text: str, instructio
     from openai import AsyncOpenAI, OpenAIError
 
     event_id = uuid4()
-    price = _gitsell_integer(os.getenv("AI_ASSISTANT_GITSELL_MICRORUBLES_PER_CREDIT", "")) or None
+    price = configured_credit_price()
     await run_in_threadpool(
         reserve_budget, tenant_id, ReservationRequest(event_id=event_id, max_tokens=RESERVATION_TOKENS),
         gitsell_microrubles_per_credit=price,

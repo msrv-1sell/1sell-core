@@ -5,3 +5,7 @@ required: [kind, url]
 properties:
   kind: { type: string, enum: [image, video] }
   url: { type: string, format: uri-reference }
+  alt:
+    type: string
+    maxLength: 300
+    description: Подпись опубликованного фото товара, если она задана продавцом

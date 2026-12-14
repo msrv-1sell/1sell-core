@@ -80,6 +80,9 @@ def register_error_handlers(app: FastAPI) -> None:
             },
         )
         trace_id = get_trace_id()
+        if request.url.path.startswith("/api/v1/seller/shops/") and "/catalog/assistant" in request.url.path:
+            return _error_response(status_code=422, code="catalog_ai_invalid_input",
+                                   message="Invalid catalog assistant input", trace_id=trace_id)
         if is_sensitive_checkout_profile_path(request.url.path):
             return _error_response(status_code=422, code="checkout_provider_invalid_input",
                                    message="Invalid checkout profile", trace_id=trace_id)

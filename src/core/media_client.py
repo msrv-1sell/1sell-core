@@ -61,6 +61,14 @@ class MediaClient:
         elif not self._s3_client or self._s3_client.upload_object(object_key, data, content_type) is None:
             raise OSError("Media storage write failed")
 
+    def read_object(self, object_key: str, max_bytes: int, *, tenant_id: str) -> bytes:
+        if not owns_media_key(object_key, tenant_id):
+            raise ValueError("Media does not belong to the store")
+        client = self._local_client or self._s3_client
+        if client is None:
+            raise OSError("Media storage unavailable")
+        return client.read_object(object_key, max_bytes)
+
     def delete_object(self, object_key: str) -> bool:
         """Удаляет объект"""
         if not owns_media_key(object_key, get_tenant_id()):

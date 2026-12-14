@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..repositories.tenants import maintenance_tenants
 from .agent_stock_cleanup import cleanup_agent_stock_once
+from .catalog_ai_drafts import cleanup_catalog_ai_once
 from .checkout_shipping import cleanup_shipping_quotes
 from . import payment_reconciliation
 
@@ -80,8 +81,22 @@ async def _payment_reconciliation_loop(stop_event: asyncio.Event) -> None:
 async def _run_schedulers(stop_event: asyncio.Event) -> None:
     async with asyncio.TaskGroup() as group:
         group.create_task(_cleanup_loop(stop_event))
+        group.create_task(_catalog_ai_cleanup_loop(stop_event))
         if payment_reconciliation.enabled():
             group.create_task(_payment_reconciliation_loop(stop_event))
+
+
+async def _catalog_ai_cleanup_loop(stop_event: asyncio.Event) -> None:
+    delay = min(60, INTERVAL_SECONDS)
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            try:
+                await asyncio.to_thread(cleanup_catalog_ai_once)
+            except Exception:
+                logger.warning("Catalog AI draft cleanup failed")
+            delay = INTERVAL_SECONDS
 
 
 def start_cleanup_scheduler(

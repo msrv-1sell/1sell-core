@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.43
+  version: 0.1.44
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -1927,6 +1927,92 @@ paths:
         '409':
           description: Текущее состояние заказа или оплаты не позволяет его отменить.
 
+  /seller/shops/{tenant_id}/catalog/assistant:
+    get:
+      operationId: getSellerCatalogAssistant
+      summary: Получить версию карточки и доступные действия помощника
+      description: Требуются catalog.read, catalog.write и разрешённый блок catalog.
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+        - name: external_id
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '200':
+          description: Состояние помощника для товара, без кэширования
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogAiState' }
+        '401': { description: Требуется сессия продавца }
+        '403': { description: Нет прав на карточку и блок каталога }
+        '404': { description: Товар не найден в магазине }
+        '422': { description: Некорректный идентификатор }
+  /seller/shops/{tenant_id}/catalog/assistant/drafts:
+    post:
+      operationId: createSellerCatalogAiDraft
+      summary: Подготовить приватный черновик карточки или изображения
+      description: >-
+        Запрос не меняет карточку. Точный повтор request_id возвращает тот же результат
+        без второго вызова модели. Доступны только фотографии товара из управляемого хранилища.
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateCatalogAiDraft' }
+      responses:
+        '200':
+          description: Приватный черновик, без кэширования
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CatalogAiDraft' }
+        '401': { description: Требуется сессия продавца }
+        '403': { description: Недоступен блок, действие или модель }
+        '404': { description: Товар не найден в магазине }
+        '409': { description: Карточка изменилась, запрос ещё выполняется или ID повторно использован для других условий }
+        '422': { description: Некорректные данные или недоступное фото }
+        '429': { description: Недостаточно токенов для резерва }
+        '502': { description: Не удалось получить корректный результат }
+        '503': { description: Хранилище временно недоступно }
+  /seller/shops/{tenant_id}/catalog/assistant/drafts/{draft_id}/apply:
+    post:
+      operationId: applySellerCatalogAiDraft
+      summary: Применить выбранные правки из собственного черновика
+      description: >-
+        Применяет только переданные поля. При add_image берутся серверные байты черновика.
+        Точный повтор не добавляет фотографию ещё раз. Вызов модели не выполняется.
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+        - name: draft_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ApplyCatalogAiDraft' }
+      responses:
+        '200':
+          description: Правки применены или подтверждён точный повтор
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [applied]
+                properties:
+                  applied: { type: boolean, enum: [true] }
+        '401': { description: Требуется сессия продавца }
+        '403': { description: Нет прав на карточку и блок каталога }
+        '404': { description: Карточка или доступный черновик отсутствует }
+        '409': { description: Карточка изменилась или этот черновик уже применён с другими полями }
+        '422': { description: Недопустимые поля или фото недоступно }
+        '503': { description: Хранилище временно недоступно }
   /seller/shops/{tenant_id}/appearance/storefronts:
     get:
       operationId: listSellerStorefronts
@@ -2801,6 +2887,96 @@ components:
           type: string
           nullable: true
           pattern: '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+    CatalogAiAction:
+      type: string
+      enum: [content, analyze, edit, generate]
+    CatalogAiField:
+      type: string
+      enum: [description, specifications, alt]
+    CatalogAiVersion:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+      description: Непрозрачная версия исходной карточки.
+    CatalogAiPhotoId:
+      type: string
+      pattern: '^[0-9a-f]{64}$'
+    CatalogAiSpecification:
+      type: object
+      additionalProperties: false
+      required: [name, value]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        value: { type: string, minLength: 1, maxLength: 500 }
+    CatalogAiState:
+      type: object
+      additionalProperties: false
+      required: [version, enabled, actions, photo_ids, reservations]
+      properties:
+        version: { $ref: '#/components/schemas/CatalogAiVersion' }
+        enabled: { type: boolean }
+        actions:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/CatalogAiAction' }
+        photo_ids:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/CatalogAiPhotoId' }
+        reservations:
+          type: object
+          additionalProperties: { type: string, pattern: '^[1-9][0-9]*$' }
+          description: Число резервируемых токенов для каждого доступного действия.
+    CreateCatalogAiDraft:
+      type: object
+      additionalProperties: false
+      required: [external_id, expected_version, request_id, action, instruction]
+      properties:
+        external_id: { type: string, minLength: 1, maxLength: 128 }
+        expected_version: { $ref: '#/components/schemas/CatalogAiVersion' }
+        request_id: { type: string, format: uuid }
+        action: { $ref: '#/components/schemas/CatalogAiAction' }
+        instruction:
+          type: string
+          maxLength: 500
+          description: Непустая инструкция обязательна для generate и edit.
+        photo_id: { type: string, nullable: true, pattern: '^[0-9a-f]{64}$' }
+        fields:
+          type: array
+          maxItems: 3
+          uniqueItems: true
+          description: Пустой список использует все поля для content и analyze. Для edit и generate список пуст.
+          items: { $ref: '#/components/schemas/CatalogAiField' }
+    CatalogAiDraft:
+      type: object
+      additionalProperties: false
+      required: [draft_id, external_id, version, action, description, specifications, photo_id, alt, image_base64, tokens]
+      properties:
+        draft_id: { type: string, format: uuid }
+        external_id: { type: string }
+        version: { $ref: '#/components/schemas/CatalogAiVersion' }
+        action: { $ref: '#/components/schemas/CatalogAiAction' }
+        description: { type: string, maxLength: 2000, nullable: true }
+        specifications:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/CatalogAiSpecification' }
+        photo_id: { type: string, nullable: true, pattern: '^[0-9a-f]{64}$' }
+        alt: { type: string, maxLength: 300, nullable: true }
+        image_base64: { type: string, format: byte, nullable: true, description: WebP в base64 без префикса }
+        tokens: { type: string, pattern: '^[0-9]+$' }
+    ApplyCatalogAiDraft:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: { $ref: '#/components/schemas/CatalogAiVersion' }
+        description: { type: string, maxLength: 2000 }
+        specifications:
+          type: array
+          maxItems: 20
+          items: { $ref: '#/components/schemas/CatalogAiSpecification' }
+        alt: { type: string, maxLength: 300 }
+        add_image: { type: boolean, default: false }
     StorefrontCatalog:
       type: object
       additionalProperties: false

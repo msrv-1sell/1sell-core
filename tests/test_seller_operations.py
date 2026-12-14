@@ -517,7 +517,8 @@ def test_seller_operations_are_shop_and_role_scoped(seller_shops, monkeypatch):
         role = session.scalar(text("SELECT current_user"))
     with db._engine.begin() as conn:
         conn.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON products, orders, order_deliveries TO {role}")
-        conn.exec_driver_sql(f"GRANT SELECT ON hosting_invoices, ai_usage_events, tenant_hosting_plans, offers, prices, categories TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON hosting_invoices, ai_pack_invoices, ai_usage_events, "
+                             f"tenant_hosting_plans, offers, prices, categories TO {role}")
         conn.exec_driver_sql(f"GRANT SELECT ON checkout_provider_profiles TO {role}")
     monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps({
         "shop-a.example.test": shop_a, "shop-b.example.test": shop_b,
@@ -615,7 +616,8 @@ def test_seller_reads_only_own_hosting_invoices_without_bank_details(seller_shop
         (other, "foreign", now - timedelta(days=1), now + timedelta(days=8), True),
     )
     with db._engine.begin() as conn:
-        conn.exec_driver_sql(f"GRANT SELECT ON hosting_invoices, ai_usage_events, tenant_hosting_plans, offers, products, orders TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON hosting_invoices, ai_pack_invoices, ai_usage_events, "
+                             f"tenant_hosting_plans, offers, products, orders TO {role}")
         conn.execute(text("""
             INSERT INTO seller_memberships (tenant_id, user_id, role)
             VALUES (:tenant, :user, :role)

@@ -18,7 +18,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, S
 from sqlalchemy import and_, func, select, text
 
 from ..catalog_attributes import catalog_attributes, display_attribute, edited_attribute
-from ..catalog_media import VIDEO_LIMIT, catalog_media_kind, catalog_media_urls, validate_clip
+from ..catalog_media import VIDEO_LIMIT, catalog_media_kind, catalog_media_urls, catalog_photo_id, validate_clip
 from ..db import session_scope
 from ..media_client import get_media_client
 from ..media_config import media_config
@@ -213,6 +213,7 @@ class CatalogGalleryItem(BaseModel):
     id: PhotoId
     preview_url: str | None
     kind: Literal["image", "video"]
+    alt: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class CatalogGallery(BaseModel):
@@ -321,19 +322,22 @@ def preview_catalog_photo(url, tenant_id):
 
 
 def gallery_sources(images):
-    return {sha256(url.encode()).hexdigest(): url for url in catalog_media_urls(images)}
+    return {catalog_photo_id(url): url for url in catalog_media_urls(images)}
 
 
 def gallery_version(sources):
     return sha256("".join(sources).encode()).hexdigest()
 
 
-def catalog_gallery(images, tenant_id):
+def catalog_gallery(images, tenant_id, alts=None):
     sources = gallery_sources(images)
-    items = [
-        CatalogGalleryItem(id=item_id, preview_url=preview_catalog_photo(url, tenant_id), kind=catalog_media_kind(url))
-        for item_id, url in sources.items()
-    ]
+    alts = catalog_attributes(alts)
+    items = []
+    for item_id, url in sources.items():
+        kind = catalog_media_kind(url)
+        preview = preview_catalog_photo(url, tenant_id)
+        alt = alts.get(item_id) if kind == "image" and preview is not None else None
+        items.append(CatalogGalleryItem(id=item_id, preview_url=preview, kind=kind, alt=alt))
     return CatalogGallery(
         version=gallery_version(sources), photos=[item for item in items if item.kind == "image"], items=items,
     )
@@ -385,7 +389,8 @@ def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: Extern
         shop_product = (products.c.tenant_id == tenant_id, products.c.external_id == external_id)
         product = session.execute(
             select(products.c.external_id, products.c.title, products.c.description_md, products.c.images,
-                   products.c.attributes, products.c.seller_attribute_overrides, products.c.attribute_import_snapshot)
+                   products.c.attributes, products.c.seller_attribute_overrides, products.c.attribute_import_snapshot,
+                   products.c.gallery_alts)
             .where(*shop_product),
         ).mappings().one_or_none()
         if product is None:
@@ -416,7 +421,7 @@ def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: Extern
                 gallery=gallery,
             ))
     product_details = dict(product)
-    gallery = catalog_gallery(product_details.pop("images"), tenant_id)
+    gallery = catalog_gallery(product_details.pop("images"), tenant_id, product_details.pop("gallery_alts"))
     specifications = seller_specifications(
         catalog_attributes(product_details.pop("attributes")), product_details.pop("seller_attribute_overrides"),
         product_details.pop("attribute_import_snapshot"),
@@ -619,7 +624,7 @@ def catalog_photo_folder(tenant_id, entity: Literal["products", "variants"], ent
 def lock_catalog_product(session, products, tenant_id, external_id):
     product = session.execute(select(
         products.c.id, products.c.images, products.c.attributes, products.c.seller_attribute_overrides,
-        products.c.attribute_import_snapshot,
+        products.c.attribute_import_snapshot, products.c.gallery_alts,
     ).where(
         products.c.tenant_id == tenant_id, products.c.external_id == external_id,
     ).with_for_update()).one_or_none()
@@ -629,10 +634,13 @@ def lock_catalog_product(session, products, tenant_id, external_id):
 
 
 def save_product_gallery(session, products, tenant_id, product, photos):
+    kept = gallery_sources(photos)
+    alts = {key: value for key, value in catalog_attributes(product.gallery_alts).items() if key in kept}
     if photos != parse_catalog_json(product.images):
         session.execute(products.update().where(
             products.c.tenant_id == tenant_id, products.c.id == product.id,
-        ).values(images=photos, updated_at=func.clock_timestamp()))
+        ).values(images=photos, gallery_alts=alts, updated_at=func.clock_timestamp()))
+    return alts
 
 
 def replace_catalog_cover(url, images):
@@ -707,8 +715,8 @@ def append_product_gallery_photo(tenant_id: TenantId, user_id: SellerUser, exter
         folder = catalog_photo_folder(tenant_id, "products", product.id) + "gallery/"
         url = store_catalog_photo(session, tenant_id, folder, photo)
         photos = append_gallery_item(product.images, url)
-        save_product_gallery(session, products, tenant_id, product, photos)
-    return catalog_gallery(photos, tenant_id)
+        alts = save_product_gallery(session, products, tenant_id, product, photos)
+    return catalog_gallery(photos, tenant_id, alts)
 
 
 @router.post("/{tenant_id}/catalog/gallery/videos")
@@ -720,8 +728,8 @@ def append_product_gallery_video(tenant_id: TenantId, user_id: SellerUser, exter
         folder = catalog_photo_folder(tenant_id, "products", product.id) + "gallery/"
         url = store_gallery_video(session, tenant_id, folder, video)
         items = append_gallery_item(product.images, url)
-        save_product_gallery(session, products, tenant_id, product, items)
-    return catalog_gallery(items, tenant_id)
+        alts = save_product_gallery(session, products, tenant_id, product, items)
+    return catalog_gallery(items, tenant_id, alts)
 
 
 @router.patch("/{tenant_id}/catalog/gallery")
@@ -732,10 +740,10 @@ def edit_product_gallery(tenant_id: TenantId, user_id: SellerUser, external_id: 
         product = lock_catalog_product(session, products, tenant_id, external_id)
         photos = gallery_edit(product.images, change, "seller_product_gallery")
         if photos is None:
-            return catalog_gallery(product.images, tenant_id)
+            return catalog_gallery(product.images, tenant_id, product.gallery_alts)
         lock_media_store(session, tenant_id)
-        save_product_gallery(session, products, tenant_id, product, photos)
-    return catalog_gallery(photos, tenant_id)
+        alts = save_product_gallery(session, products, tenant_id, product, photos)
+    return catalog_gallery(photos, tenant_id, alts)
 
 
 def save_variant_gallery(session, variant, photos):

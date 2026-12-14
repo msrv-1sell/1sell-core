@@ -102,6 +102,26 @@ def test_saas_tariffs_and_ai_pack_contract(contract):
     assert schemas["AiPackReceiptConfirmation"]["properties"]["amount_kopecks"]["type"] == "string"
 
 
+def test_catalog_assistant_contract_keeps_preview_private_and_legacy_gallery(contract):
+    actual = create_app().openapi()["paths"]
+    endpoint = SHOP + "/catalog/assistant"
+    for path, verb, op_id in (
+        (endpoint, "get", "getSellerCatalogAssistant"),
+        (endpoint + "/drafts", "post", "createSellerCatalogAiDraft"),
+        (endpoint + "/drafts/{draft_id}/apply", "post", "applySellerCatalogAiDraft"),
+    ):
+        handler = operation(contract, path, verb)
+        assert handler["operationId"] == actual["/api/v1" + path][verb]["operationId"] == op_id
+        assert handler["security"] == [{"buyerBearer": []}]
+    schemas = contract["components"]["schemas"]
+    assert set(schemas["CatalogAiState"]["required"]) == {"version", "enabled", "actions", "photo_ids", "reservations"}
+    assert schemas["CatalogAiDraft"]["properties"]["image_base64"]["nullable"]
+    assert schemas["CatalogAiDraft"]["properties"]["tokens"]["type"] == "string"
+    assert "429" in operation(contract, endpoint + "/drafts", "post")["responses"]
+    gallery = yaml.safe_load((CONTRACTS / "schemas/dto/gallery_media.yaml").read_text())
+    assert gallery["required"] == ["kind", "url"] and gallery["properties"]["alt"]["maxLength"] == 300
+
+
 def test_bundled_storefront_snapshot(tmp_path):
     snapshot = storefront_catalog.snapshot()
     assert snapshot["schema_version"] == 1
