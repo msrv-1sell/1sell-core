@@ -1,4 +1,6 @@
 from pathlib import Path
+from copy import deepcopy
+import json
 import re
 
 import pytest
@@ -9,6 +11,7 @@ from src.core.api.cart import Cart
 from src.core.api.orders_statuses_batch import BatchError, OrderStatusUpdate
 from src.core.app import create_app
 from src.core.repositories.connector_jobs import MARKETPLACE_CHANNELS
+from src.core.services import storefront_catalog
 
 
 SHOP = "/seller/shops/{tenant_id}"
@@ -46,6 +49,59 @@ def response_schema(op, status="200"):
 
 def schema_ref(name):
     return {"$ref": f"#/components/schemas/{name}"}
+
+
+def test_storefront_catalog_openapi(contract):
+    api = create_app().openapi()["paths"]
+    path = SHOP + "/appearance/storefronts"
+    listing = operation(contract, path, "get")
+    assert listing["operationId"] == api["/api/v1" + path]["get"]["operationId"] == "listSellerStorefronts"
+    assert listing["security"] == [{"buyerBearer": []}]
+    assert set(listing["responses"]) == {"200", "401", "403", "422", "503"}
+    assert response_schema(listing) == schema_ref("StorefrontCatalog")
+    public = operation(contract, "/meta/appearance", "get")
+    assert public["security"] == []
+    assert public["operationId"] == api["/api/v1/meta/appearance"]["get"]["operationId"] == "getStorefrontAppearance"
+    schema = response_schema(public)
+    assert schema["required"] == ["version", "settings", "layout"]
+    assert schema["properties"]["layout"]["enum"] == ["standard", "editorial"]
+    assert schema["properties"]["settings"] == schema_ref("Appearance")
+    appearance = contract["components"]["schemas"]["Appearance"]["properties"]
+    assert appearance["storefront_id"]["nullable"] and appearance["storefront_version"]["nullable"]
+    assert "layout" not in appearance
+
+
+def test_bundled_storefront_snapshot(tmp_path):
+    snapshot = storefront_catalog.snapshot()
+    assert snapshot["schema_version"] == 1
+    assert [(card["id"], card["distribution"], card["kind"]) for card in snapshot["items"]] == [
+        ("starter-basic", "builtin", "template"), ("atelier-paper", "community", "template"),
+        ("studio-pro", "commercial", "template"), ("independent-demo", "community", "standalone"),
+    ]
+    assert storefront_catalog.selectable_preset("atelier-paper", "1.0.0") == {
+        "accent": "#9A3412", "theme": "soft", "layout": "editorial",
+    }
+    for storefront_id in ("studio-pro", "independent-demo", "unknown-theme"):
+        assert storefront_catalog.selectable_preset(storefront_id, "1.0.0") is None
+    assert storefront_catalog.selectable_preset("atelier-paper", "9.9.9") is None
+
+    bad = tmp_path / "storefronts.json"
+    for changes in ({"script": "run"}, {"publisher": "ab.example.org"}, {"publisher": "<img>"},
+                    {"license": "API key example"}, {"countries": ["ZZ"]}, {"languages": ["en", "en"]},
+                    {"preset": None}, {"version": "1.0.0\n"}, {"distribution": "unknown"}):
+        broken = deepcopy(snapshot)
+        broken["items"][0].update(changes)
+        bad.write_text(json.dumps(broken), encoding="utf-8")
+        with pytest.raises(storefront_catalog.CatalogUnavailable):
+            storefront_catalog.load_snapshot(bad)
+    duplicate = deepcopy(snapshot)
+    duplicate["items"][1]["id"] = duplicate["items"][0]["id"]
+    bad.write_text(json.dumps(duplicate), encoding="utf-8")
+    with pytest.raises(storefront_catalog.CatalogUnavailable, match="Duplicate storefront catalog ID"):
+        storefront_catalog.load_snapshot(bad)
+    bad.write_text('{"schema_version":1,"schema_version":1,"items":[]}', encoding="utf-8")
+    with pytest.raises(storefront_catalog.CatalogUnavailable, match="Duplicate member"):
+        storefront_catalog.load_snapshot(bad)
 
 
 def test_erp_delta_contract_and_legacy_export_path(contract):

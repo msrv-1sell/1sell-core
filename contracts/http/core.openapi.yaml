@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.41
+  version: 0.1.42
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -275,49 +275,18 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [version, settings]
+                required: [version, settings, layout]
                 properties:
                   version:
                     type: string
                     format: uuid
                     nullable: true
                   settings:
-                    type: object
-                    nullable: true
-                    description: Null indicates the standard storefront appearance.
-                    properties:
-                      theme:
-                        type: string
-                        enum: [classic, soft]
-                      accent:
-                        type: string
-                        pattern: '^#[0-9a-f]{6}$'
-                      brand:
-                        type: string
-                        nullable: true
-                      headline:
-                        type: string
-                        nullable: true
-                      description:
-                        type: string
-                        nullable: true
-                      logo_url:
-                        type: string
-                        nullable: true
-                      cover_url:
-                        type: string
-                        nullable: true
-                      navigation:
-                        type: array
-                        items:
-                          type: object
-                          required: [target, label]
-                          properties:
-                            target:
-                              type: string
-                              enum: [home, catalog, account]
-                            label:
-                              type: string
+                    $ref: '#/components/schemas/Appearance'
+                  layout:
+                    type: string
+                    enum: [standard, editorial]
+                    description: Core derives the layout from the published template. Unknown or unavailable templates use standard.
   /meta/auth-config:
     get:
       operationId: getAuthConfig
@@ -1958,6 +1927,27 @@ paths:
         '409':
           description: Текущее состояние заказа или оплаты не позволяет его отменить.
 
+  /seller/shops/{tenant_id}/appearance/storefronts:
+    get:
+      operationId: listSellerStorefronts
+      summary: Получить каталог витрин для редактора оформления
+      description: >-
+        Требуется сессия продавца с правом appearance.read для указанного магазина.
+        Допустим выбор встроенных и общественных шаблонов appearance-v1.
+        Коммерческие карточки и отдельные приложения доступны для просмотра.
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      responses:
+        '200':
+          description: Проверенный снимок каталога в поставке Core
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StorefrontCatalog' }
+        '401': { description: Требуется авторизация продавца }
+        '403': { description: Нет права чтения оформления магазина }
+        '422': { description: Некорректный идентификатор магазина }
+        '503': { description: Снимок каталога недоступен }
   /seller/shops/{tenant_id}/synchronizations/detail:
     get:
       operationId: getSellerSynchronizationDetail
@@ -2689,6 +2679,104 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/SellerCheckoutProviderSettings' }
   schemas:
+    Appearance:
+      type: object
+      nullable: true
+      description: >-
+        Оформление витрины. Поля storefront_id и storefront_version передаются вместе,
+        обеими строками или обеими null. Старые записи могут не содержать этих полей.
+      properties:
+        theme:
+          type: string
+          enum: [classic, soft]
+        accent:
+          type: string
+          pattern: '^#[0-9a-f]{6}$'
+        brand:
+          type: string
+          nullable: true
+        headline:
+          type: string
+          nullable: true
+        description:
+          type: string
+          nullable: true
+        logo_url:
+          type: string
+          nullable: true
+        cover_url:
+          type: string
+          nullable: true
+        navigation:
+          type: array
+          items:
+            type: object
+            required: [target, label]
+            properties:
+              target:
+                type: string
+                enum: [home, catalog, account]
+              label:
+                type: string
+        storefront_id:
+          type: string
+          nullable: true
+          pattern: '^[a-z][a-z0-9-]{2,63}$'
+        storefront_version:
+          type: string
+          nullable: true
+          pattern: '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$'
+    StorefrontCatalog:
+      type: object
+      additionalProperties: false
+      required: [schema_version, items]
+      properties:
+        schema_version: { type: integer, enum: [1] }
+        items:
+          type: array
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/StorefrontCard' }
+    StorefrontCard:
+      type: object
+      additionalProperties: false
+      required: [id, version, publisher, name, description, countries, languages, license, kind, distribution, compatibility, preset]
+      properties:
+        id: { type: string, pattern: '^[a-z][a-z0-9-]{2,63}$' }
+        version: { type: string, pattern: '^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$' }
+        publisher: { type: string, minLength: 1 }
+        name: { $ref: '#/components/schemas/StorefrontTranslations' }
+        description: { $ref: '#/components/schemas/StorefrontTranslations' }
+        countries:
+          type: array
+          uniqueItems: true
+          description: Коды ISO 3166-1 alpha-2. Пустой список означает все страны.
+          items: { type: string, pattern: '^[A-Z]{2}$' }
+        languages:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { type: string, pattern: '^[a-z]{2}$' }
+        license: { type: string, minLength: 1 }
+        kind: { type: string, enum: [template, standalone] }
+        distribution: { type: string, enum: [builtin, community, commercial] }
+        compatibility: { type: string, example: appearance-v1 }
+        preset:
+          type: object
+          nullable: true
+          additionalProperties: false
+          description: Для шаблона задано, для самостоятельного приложения равно null.
+          required: [theme, accent, layout]
+          properties:
+            theme: { type: string, enum: [classic, soft] }
+            accent: { type: string, pattern: '^#[a-fA-F0-9]{6}$' }
+            layout: { type: string, enum: [standard, editorial] }
+    StorefrontTranslations:
+      type: object
+      additionalProperties: false
+      required: [ru, en]
+      properties:
+        ru: { type: string, minLength: 1 }
+        en: { type: string, minLength: 1 }
     AiUsageTotals:
       type: object
       required: [tokens, cost_microrubles, gitsell_credits, unpriced_events]

@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "id": "starter-basic",
+      "version": "1.0.0",
+      "publisher": "1sell",
+      "name": {"ru": "Базовая витрина", "en": "Starter Basic"},
+      "description": {
+        "ru": "Классический каталог с синим акцентом и стандартной сеткой товаров.",
+        "en": "A classic catalog with a blue accent and a standard product grid."
+      },
+      "countries": [],
+      "languages": ["ru", "en"],
+      "license": "MIT",
+      "kind": "template",
+      "distribution": "builtin",
+      "compatibility": "appearance-v1",
+      "preset": {"theme": "classic", "accent": "#2563eb", "layout": "standard"}
+    },
+    {
+      "id": "atelier-paper",
+      "version": "1.0.0",
+      "publisher": "Atelier Demo",
+      "name": {"ru": "Бумажное ателье", "en": "Atelier Paper"},
+      "description": {
+        "ru": "Мягкая тема с терракотовым акцентом и журнальной компоновкой каталога.",
+        "en": "A soft theme with a terracotta accent and an editorial catalog layout."
+      },
+      "countries": [],
+      "languages": ["ru", "en"],
+      "license": "MIT",
+      "kind": "template",
+      "distribution": "community",
+      "compatibility": "appearance-v1",
+      "preset": {"theme": "soft", "accent": "#9A3412", "layout": "editorial"}
+    },
+    {
+      "id": "studio-pro",
+      "version": "1.0.0",
+      "publisher": "Studio Demo",
+      "name": {"ru": "Студия Про", "en": "Studio Pro"},
+      "description": {
+        "ru": "Журнальная компоновка с акцентом индиго. Платный шаблон доступен только для просмотра.",
+        "en": "An editorial layout with an indigo accent. This paid template is available for preview only."
+      },
+      "countries": [],
+      "languages": ["ru", "en"],
+      "license": "Commercial",
+      "kind": "template",
+      "distribution": "commercial",
+      "compatibility": "appearance-v1",
+      "preset": {"theme": "classic", "accent": "#4338CA", "layout": "editorial"}
+    },
+    {
+      "id": "independent-demo",
+      "version": "1.0.0",
+      "publisher": "Independent Demo",
+      "name": {"ru": "Независимая витрина", "en": "Independent Demo"},
+      "description": {
+        "ru": "Пример отдельного приложения. В кабинете можно ознакомиться с его описанием.",
+        "en": "An example of a standalone application. Its listing is available for preview in the seller dashboard."
+      },
+      "countries": [],
+      "languages": ["ru", "en"],
+      "license": "MIT",
+      "kind": "standalone",
+      "distribution": "community",
+      "compatibility": "appearance-v1",
+      "preset": null
+    }
+  ]
+}

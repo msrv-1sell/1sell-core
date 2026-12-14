@@ -570,6 +570,7 @@ def test_fragment_matches_router(case):
     from pathlib import Path
 
     import yaml
+    from scripts.validate_openapi import CONTRACT_VERSION
 
     key, remote = case()
     client, _, _ = _http(key, remote)
@@ -577,7 +578,7 @@ def test_fragment_matches_router(case):
         (Path(__file__).parents[1] / "contracts/http/core.openapi.yaml").read_text()
     )
     actual = client.app.openapi()
-    assert spec["info"]["version"] == "0.1.41"
+    assert spec["info"]["version"] == CONTRACT_VERSION
     spec["paths"] = {p: v for p, v in spec["paths"].items() if "/orders/shipment" in p}
     assert set(actual["paths"]) == {"/api/v1" + p for p in spec["paths"]}
     for path, actions in spec["paths"].items():

@@ -12,6 +12,7 @@ from src.core.db import session_scope
 from src.core.media_config import media_config
 from src.core.services import assistant_model
 from src.core.services.order_channels import BUILTIN_ORDER_CHANNELS, additional_order_read_channels
+from src.core.services import storefront_catalog
 from src.core.tasks.cleanup import cleanup_orphaned_media
 import test_saas_self_service
 from test_saas_self_service import account, shop
@@ -583,7 +584,7 @@ def test_appearance_versions_isolate_drafts_and_keep_media_on_restore(seller_sto
 
     assert client.get(root, headers=staff).status_code == 403
     assert client.get(root, headers=owner_b).status_code == 403
-    assert client.get(public, headers=host_a).json() == {"version": None, "settings": None}
+    assert client.get(public, headers=host_a).json() == {"version": None, "settings": None, "layout": "standard"}
     settings = {"brand": "Shop A", "theme": "soft", "headline": "New collection",
                 "navigation": [{"label": "Shop", "target": "catalog"}]}
     draft = client.put(root + "/draft", headers=owner_a, json={
@@ -629,6 +630,143 @@ def test_appearance_versions_isolate_drafts_and_keep_media_on_restore(seller_sto
     assert client.get(public, headers=host_a).json()["settings"] == first.json()["settings"]
 
 
+def test_storefront_catalog_selection_permissions_and_restore(seller_stores, monkeypatch, tmp_path):
+    client, a, b, owner_a, owner_b, staff, one_c = seller_stores
+    monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps({"a.example.test": a, "b.example.test": b}))
+    monkeypatch.setattr(media_config, "local_path", str(tmp_path))
+    root = f"/api/v1/seller/shops/{a}/appearance"
+    other = f"/api/v1/seller/shops/{b}/appearance"
+    public = "/api/v1/meta/appearance"
+    host_a, host_b = {"Host": "a.example.test"}, {"Host": "b.example.test"}
+    catalog = client.get(root + "/storefronts", headers=owner_a)
+    assert catalog.status_code == 200 and catalog.headers["Cache-Control"] == "no-store"
+    assert client.get(other + "/storefronts", headers=owner_b).json() == catalog.json() == storefront_catalog.snapshot()
+    for headers, status in (({}, 401), ({"Authorization": f"Bearer {one_c}"}, 401), (staff, 403), (owner_b, 403)):
+        assert client.get(root + "/storefronts", headers=headers).status_code == status
+
+    def save(version, settings, *, status=200, headers=owner_a):
+        response = client.put(root + "/draft", headers=headers,
+                              json={"expected_draft_version": version, "settings": settings})
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def publish(draft, current, *, status=200):
+        response = client.post(root + "/publish", headers=owner_a, json={
+            "draft_version": draft, "expected_published_version": current, "confirmed": True,
+        })
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def restore(current, target, *, status=200):
+        response = client.post(root + "/restore", headers=owner_a, json={
+            "expected_published_version": current, "target_version": target, "confirmed": True,
+        })
+        assert response.status_code == status, response.text
+        return response.json()
+
+    def photo(version):
+        image = BytesIO()
+        Image.new("RGB", (4, 4), "blue").save(image, format="PNG")
+        return client.post(root + "/draft/image", headers=owner_a, data={
+            "kind": "cover_url", "expected_draft_version": version,
+        }, files={"photo": ("cover.png", image.getvalue(), "image/png")})
+
+    legacy = {"brand": "Shop A", "description": "Our collection",
+              "navigation": [{"label": "Browse", "target": "catalog"}]}
+    initial = save(None, legacy)
+    upload = photo(initial["draft_version"])
+    assert upload.status_code == 200, upload.text
+    draft = upload.json()["draft_version"]
+    first = publish(draft, None)["published_version"]
+    first_public = client.get(public, headers=host_a).json()
+    assert first_public["layout"] == "standard" and "storefront_id" not in first_public["settings"]
+
+    pair = {"storefront_id": "atelier-paper", "storefront_version": "1.0.0"}
+    for forbidden in ({"storefront_id": "starter-basic"}, {"storefront_id": None},
+                      {**pair, "storefront_version": None}, {**pair, "layout": "editorial"},
+                      {**pair, "storefront_version": "9.9.9"},
+                      {**pair, "storefront_id": "studio-pro"}, {**pair, "storefront_id": "independent-demo"},
+                      {**pair, "storefront_id": "unknown-theme"}):
+        save(draft, forbidden, status=422)
+    save(draft, pair, status=403, headers=owner_b)
+    assert client.get(root, headers=owner_a).json()["draft_version"] == draft
+
+    selected = save(draft, pair)
+    for name in (*legacy, "cover_url"):
+        assert selected["draft"][name] == first_public["settings"][name]
+    assert selected["draft"]["theme"] == "soft" and selected["draft"]["accent"] == "#9a3412"
+    save(draft, pair, status=409)
+    assert save(selected["draft_version"], pair)["draft_version"] == selected["draft_version"]
+    assert client.get(public, headers=host_a).json() == first_public
+
+    explicit = {**pair, "storefront_id": "starter-basic", "theme": "soft", "accent": "#01AB23"}
+    overridden = save(selected["draft_version"], explicit)
+    assert overridden["draft"]["theme"] == "soft" and overridden["draft"]["accent"] == "#01ab23"
+    assert save(overridden["draft_version"], explicit)["draft_version"] == overridden["draft_version"]
+    chosen = save(overridden["draft_version"], pair)
+    uploaded = photo(chosen["draft_version"])
+    assert uploaded.status_code == 200 and uploaded.json()["draft"]["storefront_id"] == pair["storefront_id"]
+    draft = uploaded.json()["draft_version"]
+    second = publish(draft, first)["published_version"]
+    editorial = client.get(public, headers=host_a).json()
+    assert editorial["layout"] == "editorial" and editorial["settings"]["storefront_version"] == "1.0.0"
+    assert client.get(public, headers=host_b).json() == {"version": None, "settings": None, "layout": "standard"}
+    assert client.get("/api/v1/catalog/products", headers=host_a).status_code == 200
+    other_draft = client.put(other + "/draft", headers=owner_b, json={
+        "expected_draft_version": None, "settings": {"brand": "Shop B"},
+    })
+    assert other_draft.status_code == 200
+    other_published = client.post(other + "/publish", headers=owner_b, json={
+        "draft_version": other_draft.json()["draft_version"], "expected_published_version": None, "confirmed": True,
+    })
+    assert other_published.status_code == 200
+    assert client.post(other + "/restore", headers=owner_b, json={
+        "expected_published_version": other_published.json()["published_version"],
+        "target_version": first, "confirmed": True,
+    }).status_code == 404
+    assert client.get(public, headers=host_b).json()["settings"]["brand"] == "Shop B"
+
+    with session_scope(tenant_id=a) as session:
+        legacy_json = session.execute(text("""
+            SELECT a.draft, p.settings FROM storefront_appearance AS a
+            JOIN storefront_appearance_publications AS p ON a.tenant_id = p.tenant_id
+            WHERE a.tenant_id = :tenant AND p.version = :version
+        """), {"tenant": a, "version": second}).one()
+        assert all(not ({"storefront_id", "storefront_version", "layout"} & entry.keys()) for entry in legacy_json)
+    with session_scope(tenant_id=b) as session:
+        assert not session.scalars(text("SELECT version FROM storefront_appearance_templates")).all()
+
+    third = restore(second, first)["published_version"]
+    assert client.get(public, headers=host_a).json() == {**first_public, "version": third}
+    fourth = restore(third, second)["published_version"]
+    assert client.get(public, headers=host_a).json() == {**editorial, "version": fourth}
+
+    snapshot = catalog.json()
+    monkeypatch.setattr(storefront_catalog, "snapshot", lambda: snapshot)
+    atelier = next(card for card in snapshot["items"] if card["id"] == "atelier-paper")
+    atelier["version"] = "1.1.0"
+    assert client.get(public, headers=host_a).json() == {**editorial, "version": fourth, "layout": "standard"}
+    atelier.update(version="1.0.0", compatibility="appearance-v2")
+    assert client.get(public, headers=host_a).json() == {**editorial, "version": fourth, "layout": "standard"}
+    assert publish(draft, fourth, status=422)["error"]["code"] == "appearance_storefront_unavailable"
+    restore(fourth, second, status=422)
+    before = set(tmp_path.rglob("*"))
+    assert photo(draft).status_code == 422
+    assert set(tmp_path.rglob("*")) == before
+    assert client.get(root, headers=owner_a).json()["draft_version"] == draft
+    assert client.get(public, headers=host_a).json()["version"] == fourth
+
+    replacement = save(draft, {**pair, "storefront_id": "starter-basic"})
+    new_public = publish(replacement["draft_version"], fourth)["published_version"]
+    assert client.get(public, headers=host_a).json()["layout"] == "standard"
+    assert client.get(public, headers=host_a).json()["settings"]["cover_url"] == editorial["settings"]["cover_url"]
+    old_editor = save(replacement["draft_version"], {**legacy, "headline": "Legacy edit"})
+    assert old_editor["draft"]["storefront_id"] == "starter-basic"
+    cleared = save(old_editor["draft_version"], dict.fromkeys(pair))
+    assert "storefront_id" not in cleared["draft"] and cleared["draft"]["brand"] == legacy["brand"]
+    publish(cleared["draft_version"], new_public)
+
+
 def test_appearance_agent_draft_permissions_and_model_preview(seller_stores, monkeypatch):
     client, a, b, owner_a, owner_b, staff, _ = seller_stores
     a_shop = f"/api/v1/seller/shops/{a}"
@@ -649,6 +787,14 @@ def test_appearance_agent_draft_permissions_and_model_preview(seller_stores, mon
     assert result["draft"]["brand"] == "MCP draft" and result["published"] is None
     assert mcp(client, writer, "tools/call", {"name": edit, "arguments": change})["isError"]
     assert client.get(f"/api/v1/seller/shops/{b}/appearance", headers=owner_b).json()["draft"] is None
+    assert mcp(client, writer, "tools/call", {"name": edit, "arguments": {
+        "expected_draft_version": result["draft_version"],
+        "settings": {"storefront_id": "studio-pro", "storefront_version": "1.0.0"},
+    }})["isError"]
+    result = mcp(client, writer, "tools/call", {"name": edit, "arguments": {
+        "expected_draft_version": result["draft_version"],
+        "settings": {"storefront_id": "atelier-paper", "storefront_version": "1.0.0"},
+    }})["structuredContent"]
 
     monkeypatch.setenv("AI_ASSISTANT_PROVIDER_KEY", "fixture-no-egress")
     monkeypatch.setenv("AI_ASSISTANT_MODEL", "test-model")
@@ -665,6 +811,7 @@ def test_appearance_agent_draft_permissions_and_model_preview(seller_stores, mon
     assert response.status_code == 200, response.text
     assert response.json()["draft"]["headline"] == "AI draft"
     assert response.json()["draft"]["brand"] == "MCP draft"
+    assert response.json()["draft"]["storefront_id"] == "atelier-paper"
     assert response.json()["published"] is None
     assert client.put(agent, headers=owner_a, json={"blocks": ["appearance"]}).status_code == 200
     assert mcp(client, writer, "tools/call", {"name": edit, "arguments": {
