@@ -14,6 +14,7 @@ from ..mw.tenant import get_tenant_id
 from ..media_scope import validate_managed_media
 from ..repositories.products_batch import ProductBatchRepository
 from ..utils.slug import normalize_slug
+from .validation_errors import public_batch_replay, public_validation_errors
 
 
 class ProductModel(BaseModel):
@@ -104,7 +105,7 @@ def products_batch(
             if replay is not None:
                 if replay.body_hash != body_hash:
                     raise HTTPException(status_code=409, detail="Idempotency key conflict: different request body")
-                return json.loads(bytes(replay.content))
+                return public_batch_replay(json.loads(bytes(replay.content)), ProductModel)
 
         for idx, raw in enumerate(items):
             try:
@@ -116,7 +117,7 @@ def products_batch(
                     index=idx,
                     code="validation_error",
                     message="Invalid product",
-                    details={"errors": exc.errors()},
+                    details={"errors": public_validation_errors(exc.errors(), ProductModel)},
                 ))
             except (DataError, IntegrityError, ValueError):
                 errors.append(BatchError(

@@ -67,8 +67,7 @@ def get_upload_url(
                 status_code=422, 
                 detail={
                     "code": "invalid_file", 
-                    "message": "Некорректный файл", 
-                    "errors": validation['errors']
+                    "message": "Некорректный файл",
                 }
             )
         
@@ -86,14 +85,16 @@ def get_upload_url(
             content_type=upload_data.get('content_type')
         )
         
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(
             status_code=500,
             detail={
                 "code": "media_service_error",
-                "message": f"Ошибка медиа сервиса: {str(e)}"
+                "message": "Ошибка медиа сервиса",
             }
-        )
+        ) from None
 
 
 @router.get(

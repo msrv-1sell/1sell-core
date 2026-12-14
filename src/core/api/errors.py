@@ -4,7 +4,7 @@ import logging
 from typing import Any, Dict
 
 from fastapi import FastAPI, Request
-from fastapi.encoders import jsonable_encoder
+from fastapi.dependencies.utils import get_flat_params
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -15,6 +15,7 @@ from starlette.status import (
 
 from ..logging import get_trace_id, request_path_template
 from ..mw.tenant import is_sensitive_checkout_profile_path
+from .validation_errors import public_validation_errors
 
 
 def _error_response(
@@ -35,6 +36,23 @@ def _error_response(
     if details is not None:
         payload["error"]["details"] = details
     return JSONResponse(status_code=status_code, content=payload)
+
+
+def _request_schema(request: Request) -> dict:
+    route = request.scope.get("route")
+    schema: dict = {"body": None, "path": {}, "query": {}, "header": {}, "cookie": {}}
+    body = getattr(route, "body_field", None)
+    if body is not None:
+        schema["body"] = body.field_info.annotation
+    dependant = getattr(route, "dependant", None)
+    if dependant is not None:
+        for field in get_flat_params(dependant):
+            # Fields flattened from a parameter model may lose the original location.
+            location = getattr(field.field_info, "in_", None)
+            groups = (location.value,) if location is not None else ("query", "header", "cookie")
+            for group in groups:
+                schema[group][field.alias] = field.field_info.annotation
+    return schema
 
 
 def register_error_handlers(app: FastAPI) -> None:
@@ -93,7 +111,7 @@ def register_error_handlers(app: FastAPI) -> None:
         ):
             return _error_response(status_code=422, code="validation_error",
                                    message="Invalid order data", trace_id=trace_id)
-        errors = jsonable_encoder(exc.errors())
+        errors = public_validation_errors(exc.errors(), _request_schema(request))
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE_ENTITY,
             content={

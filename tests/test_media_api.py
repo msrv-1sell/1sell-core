@@ -61,8 +61,9 @@ def test_media_upload_url_validation():
         }
     )
     
-    # В текущей реализации валидация может не работать, поэтому проверяем любой статус ошибки
-    assert response.status_code in [400, 422, 500]
+    assert response.status_code == 422
+    assert response.json()["error"]["code"] == "invalid_file"
+    assert "test-file.exe" not in response.text
     
     # Тест с пустым именем файла
     response = client.post(
@@ -73,7 +74,7 @@ def test_media_upload_url_validation():
         }
     )
     
-    assert response.status_code in [400, 422, 500]
+    assert response.status_code == 422
 
 
 def test_media_info():

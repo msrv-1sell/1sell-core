@@ -95,15 +95,12 @@ def _validate_offers_and_prices(session, items: List[OrderItemIn]) -> Dict[str, 
     )
     existing_offers = set(session.scalars(offers_query))
 
-    missing_offers = [
-        offer_id for offer_id in offer_ids if offer_id not in existing_offers
-    ]
-    if missing_offers:
+    if any(offer_id not in existing_offers for offer_id in offer_ids):
         raise HTTPException(
             status_code=422,
             detail={
                 "code": "invalid_offers",
-                "message": f"Offers not found: {', '.join(missing_offers)}",
+                "message": "One or more offers were not found",
             },
         )
 
@@ -145,7 +142,7 @@ def _validate_offers_and_prices(session, items: List[OrderItemIn]) -> Dict[str, 
                     status_code=422,
                     detail={
                         "code": "no_price",
-                        "message": f"No price found for offer {offer_id}",
+                        "message": "An offer has no price",
                     },
                 )
 
@@ -156,7 +153,7 @@ def _validate_offers_and_prices(session, items: List[OrderItemIn]) -> Dict[str, 
                 status_code=422,
                 detail={
                     "code": "insufficient_stock",
-                    "message": f"Insufficient stock for offer {offer_id}: requested {item.qty}, available {available_qty}",
+                    "message": "Insufficient stock for an offer",
                 },
             )
 

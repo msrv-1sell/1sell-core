@@ -165,6 +165,7 @@ def test_create_order_validation_errors():
     assert response.status_code == 422
     data = response.json()
     assert data["error"]["code"] == "invalid_offers"
+    assert "non-existent-offer" not in response.text
 
     # Тест с недостаточным остатком
     with session_scope() as s:

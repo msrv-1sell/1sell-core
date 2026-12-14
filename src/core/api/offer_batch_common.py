@@ -10,6 +10,7 @@ from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from ..repositories.offer_batch import OfferBatchRepository
 from ..services.hosting import HostingSkuLimitReached
+from .validation_errors import public_batch_replay, public_validation_errors
 
 
 class BatchError(BaseModel):
@@ -38,7 +39,7 @@ def persist_batch(items, idempotency_key, model, item_name, write):
             if replay is not None:
                 if replay.body_hash != body_hash:
                     raise HTTPException(status_code=409, detail="Idempotency key conflict: different request body")
-                return json.loads(bytes(replay.content))
+                return public_batch_replay(json.loads(bytes(replay.content)), model)
 
         errors = []
         for index, raw in enumerate(items):
@@ -49,7 +50,7 @@ def persist_batch(items, idempotency_key, model, item_name, write):
             except ValidationError as exc:
                 errors.append(BatchError(
                     index=index, code="validation_error", message=f"Invalid {item_name}",
-                    details={"errors": exc.errors()},
+                    details={"errors": public_validation_errors(exc.errors(), model)},
                 ))
             except HostingSkuLimitReached:
                 errors.append(BatchError(
