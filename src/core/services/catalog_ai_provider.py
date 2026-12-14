@@ -13,6 +13,8 @@ from uuid import UUID
 import httpx
 from PIL import Image, ImageEnhance, ImageOps
 
+from .assistant_model import provider_text_screening
+
 _PREVIEW_LIMIT = 900 * 1024
 _FRAME_LIMIT = 12 * 1024 * 1024
 _IMAGE_MODEL = "gemini-2.5-flash-image"
@@ -374,8 +376,8 @@ async def recover_generation(event_id: UUID, max_tokens: int) -> ProviderResult:
     return await _image_result(status, reply, key, max_tokens)
 
 
-async def _local_vision(url, key, action, fields, masked, source, preview):
-    body = _chat_payload(action, fields, masked)
+async def _local_vision(url, key, action, fields, query, source, preview):
+    body = _chat_payload(action, fields, query)
     body["messages"][1]["content"].append({
         "type": "image_url", "image_url": {
             "url": "data:image/webp;base64," + base64.b64encode(preview).decode("ascii"),
@@ -422,29 +424,30 @@ async def request_draft(*, action: str, instruction: str, context: dict, fields:
         fields = fields or _ACTION_FIELDS.get(action, [])
         source = await asyncio.to_thread(_photo, photo) if photo is not None else None
         preview = await asyncio.to_thread(_webp, source, 512) if source is not None else None
-        code = "catalog_ai_screening_unavailable"
         async with httpx.AsyncClient(trust_env=False, follow_redirects=False,
                                     headers={"Accept-Encoding": "identity"}) as client:
-            status, screened, _ = await _json(
-                client, "POST", base.removesuffix("/api/v1") + "/api/ai-proxy/privacy/check-text",
-                json={"text": query}, seconds=6,
-            )
-            _check(status == 200 and screened.get("foreign_transfer") is False
-                   and screened.get("original_stored", False) is False)
-            masked = _text(screened["masked_text"], 5000)
-            _check(_fits(action, fields, masked))
+            if not provider_text_screening():
+                code = "catalog_ai_screening_unavailable"
+                status, screened, _ = await _json(
+                    client, "POST", base.removesuffix("/api/v1") + "/api/ai-proxy/privacy/check-text",
+                    json={"text": query}, seconds=6,
+                )
+                _check(status == 200 and screened.get("foreign_transfer") is False
+                       and screened.get("original_stored", False) is False)
+                query = _text(screened["masked_text"], 5000)
+                _check(_fits(action, fields, query))
 
             code = "catalog_ai_provider_unavailable"
             if local_url:
-                return await _local_vision(local_url, key, action, fields, masked, source, preview)
+                return await _local_vision(local_url, key, action, fields, query, source, preview)
             headers = {"Authorization": "Bearer " + os.environ["AI_ASSISTANT_PROVIDER_KEY"]}
             if action == "generate":
                 tokens = credits = None
-                status, reply = await _image_receipt(client, base, headers, masked, key)
+                status, reply = await _image_receipt(client, base, headers, query, key)
                 # GitSell Images reports a billed GT equivalent, independently of text model tokens.
                 return await _image_result(status, reply, key, reservation_tokens(action))
 
-            body = _payload(action, fields, masked)
+            body = _payload(action, fields, query)
             if preview is not None:
                 body["input"][0]["content"].append({
                     "type": "input_image", "detail": "low",

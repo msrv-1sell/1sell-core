@@ -442,3 +442,103 @@ def test_gitsell_response_metering_uses_its_own_headers_and_frozen_price(saas, m
         metered = client.get(f"/internal/v1/billing/tenants/{tenant}/ai-usage", headers=operator)
         assert metered.status_code == 200
         assert {k: v for k, v in metered.json().items() if k != "period"} == expected
+
+
+@pytest.mark.parametrize("mode", [None, "Provider", "provider"])
+def test_assistant_text_screening_mode_for_buyer_and_seller(saas, monkeypatch, caplog, mode):
+    client, _, _, _ = saas
+    owner = account(saas, "owner")
+    store = shop(saas, "shop", owner)
+    tenant_id = store["tenant_id"]
+    seller = f"/api/v1/seller/shops/{tenant_id}"
+    monkeypatch.setenv("AI_ASSISTANT_PROVIDER_KEY", "synthetic-screening-key")
+    monkeypatch.setenv("AI_ASSISTANT_PROVIDER_URL", "https://synthetic.invalid/api/v1")
+    monkeypatch.setenv("AI_ASSISTANT_MODEL", "synthetic-model")
+    monkeypatch.setenv("AI_ASSISTANT_DEMO_TENANT", tenant_id)
+    monkeypatch.setenv("AI_ASSISTANT_DEMO_TOKENS_PER_MONTH", "20000")
+    monkeypatch.setenv("AI_ASSISTANT_GITSELL_MICRORUBLES_PER_CREDIT", "2500")
+    if mode is None:
+        monkeypatch.delenv("AI_ASSISTANT_TEXT_SCREENING", raising=False)
+    else:
+        monkeypatch.setenv("AI_ASSISTANT_TEXT_SCREENING", mode)
+    assert client.put(seller + "/assistant", headers=owner, json={"blocks": ["catalog"]}).status_code == 200
+
+    calls = []
+    controls = {"target": "seller", "refuse": False}
+    privacy_path = "/api/ai-proxy/privacy/check-text"
+    model_path = "/api/v1/responses"
+    provider_mode = mode == "provider"
+
+    def handle(request):
+        calls.append(request.url.path)
+        assert request.url.host == "synthetic.invalid" and request.method == "POST"
+        target = controls["target"]
+        raw = f"unmasked-fixture-{target}"
+        masked = f"masked-by-check-{target}"
+        if request.url.path == privacy_path:
+            assert not provider_mode
+            assert json.loads(request.content) == {"text": raw}
+            assert "Authorization" not in request.headers
+            return httpx.Response(200, json={"masked_text": masked, "foreign_transfer": controls["refuse"]})
+
+        assert request.url.path == model_path
+        assert request.headers["Authorization"] == "Bearer synthetic-screening-key"
+        assert UUID(request.headers["X-Request-ID"])
+        body = json.loads(request.content)
+        assert body["store"] is False
+        model_input = json.dumps(body["input"])
+        assert (raw if provider_mode else masked) in model_input
+        assert (masked if provider_mode else raw) not in model_input
+        if controls["refuse"]:
+            return httpx.Response(422, json={"error": {"code": "provider_privacy_blocked", "message": raw}})
+        output = {"block": "catalog", "query": None, "channel": None} if target == "seller" else {
+            "shopping": False, "query": None, "color": None, "size": None, "total_kopecks": None, "quantity": 1,
+        }
+        return httpx.Response(200, headers={"X-Gitsell-Tokens-Spent": "7"}, json={
+            "id": "resp_synthetic", "object": "response", "created_at": 1760000000,
+            "model": "synthetic-model", "status": "completed", "parallel_tool_calls": False,
+            "tools": [], "tool_choice": "auto",
+            "output": [{"id": "msg_synthetic", "type": "message", "role": "assistant", "status": "completed",
+                        "content": [{"type": "output_text", "annotations": [], "text": json.dumps(output)}]}],
+            "usage": {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 0},
+                      "output_tokens": 23, "output_tokens_details": {"reasoning_tokens": 0}, "total_tokens": 123},
+        })
+
+    class MockClient(httpx.AsyncClient):
+        def __init__(self, **kwargs):
+            super().__init__(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(assistant_model.httpx, "AsyncClient", MockClient)
+
+    def request(target):
+        controls["target"] = target
+        path, field, headers = (seller + "/assistant/ask", "text", owner) if target == "seller" else (
+            "/api/v1/assistant/search", "query", {"Host": store["hostname"]},
+        )
+        spoofed_mode = "check-text" if provider_mode else "provider"
+        return client.post(path, headers={**headers, "X-AI-Assistant-Text-Screening": spoofed_mode},
+                           params={"screening": spoofed_mode}, json={field: f"unmasked-fixture-{target}"})
+
+    assert request("seller").json()["block"] == "catalog"
+    assert request("buyer").json() == {"shopping": False, "items": []}
+    expected_paths = [model_path] if provider_mode else [privacy_path, model_path]
+    assert calls == expected_paths * 2
+    report = client.get(seller + "/hosting", headers=owner).json()
+    assert report["ai_usage"] == usage_totals(246, 35000, 14)
+    assert report["assistant_budget"]["reserved"] == "0"
+
+    controls["refuse"] = True
+    refused = request("seller")
+    assert refused.status_code == 502 and "unmasked-fixture" not in refused.text
+    assert refused.json()["error"]["code"] == (
+        "assistant_model_unavailable" if provider_mode else "assistant_screening_unavailable"
+    )
+    assert calls == expected_paths * 2 + [model_path if provider_mode else privacy_path]
+    report = client.get(seller + "/hosting", headers=owner).json()
+    assert report["ai_usage"] == usage_totals(246, 35000, 14)
+    assert report["assistant_budget"]["reserved"] == ("3000" if provider_mode else "0")
+    assert "unmasked-fixture" not in caplog.text and "masked-by-check" not in caplog.text
+    monkeypatch.setenv("AI_ASSISTANT_DEMO_TOKENS_PER_MONTH", "100")
+    previous_calls = list(calls)
+    assert request("buyer").status_code == 429
+    assert calls == previous_calls

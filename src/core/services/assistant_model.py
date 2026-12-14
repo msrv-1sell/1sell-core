@@ -27,6 +27,10 @@ def configured_model() -> str | None:
     return os.getenv("AI_ASSISTANT_MODEL") if os.getenv("AI_ASSISTANT_PROVIDER_KEY") else None
 
 
+def provider_text_screening() -> bool:
+    return os.getenv("AI_ASSISTANT_TEXT_SCREENING") == "provider"
+
+
 def _gitsell_integer(value: str) -> int | None:
     if not re.fullmatch(r"[0-9]+", value):
         return None
@@ -76,12 +80,15 @@ async def run_model(tenant_id: str, model_name: str, input_text: str, instructio
     try:
         responses_url = httpx.URL(base_url.rstrip("/") + "/responses")
         async with httpx.AsyncClient(timeout=20, event_hooks={"response": [record_usage]}) as transport:
-            privacy = await transport.post(urljoin(base_url, "/api/ai-proxy/privacy/check-text"),
-                                           json={"text": input_text}, timeout=6)
-            privacy.raise_for_status()
-            screened = privacy.json()
-            query = screened.get("masked_text") if isinstance(screened, dict) else None
-            if not isinstance(query, str) or not query.strip() or len(query) > 360 or screened.get("foreign_transfer") is not False:
+            query = input_text
+            if not provider_text_screening():
+                privacy = await transport.post(urljoin(base_url, "/api/ai-proxy/privacy/check-text"),
+                                               json={"text": input_text}, timeout=6)
+                privacy.raise_for_status()
+                screened = privacy.json()
+                query = (screened.get("masked_text") if isinstance(screened, dict)
+                         and screened.get("foreign_transfer") is False else None)
+            if not isinstance(query, str) or not query.strip() or len(query) > 360:
                 raise HTTPException(502, detail={"code": "assistant_screening_unavailable"})
             client = AsyncOpenAI(
                 api_key=os.environ["AI_ASSISTANT_PROVIDER_KEY"],

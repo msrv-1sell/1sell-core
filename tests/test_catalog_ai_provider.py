@@ -45,6 +45,7 @@ def receipt(key, raw=None):
 
 @pytest.fixture
 def proxy(monkeypatch):
+    monkeypatch.delenv("AI_ASSISTANT_TEXT_SCREENING", raising=False)
     monkeypatch.delenv("AI_CATALOG_VISION_BACKEND", raising=False)
     monkeypatch.delenv("AI_CATALOG_LOCAL_VISION_PORT", raising=False)
     for name, value in {
@@ -309,13 +310,16 @@ async def test_image_uncertain_post_get_pending_never_reposts(proxy):
     assert [r.method for r in calls] == ["POST", "POST", "GET"]
 
 
+@pytest.mark.parametrize("mode", [None, "provider"])
 @pytest.mark.parametrize("change,expected", [
     ({}, 0), ({"upstream_called": True}, None), ({"upstream_called": 0}, None),
     ({"request_id": "unmatched"}, None), ({"code": "invalid_request_error"}, None),
     ({"stage": "egress"}, None),
 ])
-async def test_confirmed_privacy_media_refusal_releases_only_unused_reservation(proxy, change, expected):
+async def test_confirmed_privacy_media_refusal_releases_only_unused_reservation(proxy, monkeypatch, mode, change, expected):
     calls, replies, kwargs = proxy
+    if mode is not None:
+        monkeypatch.setenv("AI_ASSISTANT_TEXT_SCREENING", mode)
     kwargs.update(action="analyze", photo=photo())
     receipt = {"request_id": uuid4().hex, "code": "provider_privacy_blocked",
                "stage": "media_policy", "upstream_called": False}
@@ -324,7 +328,7 @@ async def test_confirmed_privacy_media_refusal_releases_only_unused_reservation(
     with pytest.raises(provider.ProviderError) as error:
         await provider.request_draft(**kwargs)
     assert error.value.tokens == expected and error.value.credits == expected
-    assert len(calls) == 2
+    assert len(calls) == (1 if mode == "provider" else 2)
 
 
 def local_vision(monkeypatch):
@@ -428,3 +432,47 @@ async def test_local_vision_requires_explicit_privacy_endpoint(proxy, monkeypatc
     with pytest.raises(provider.ProviderError) as error:
         await provider.request_draft(**{**kwargs, "action": "analyze", "photo": photo()})
     assert error.value.code == "catalog_ai_disabled" and not calls
+
+
+@pytest.mark.parametrize("mode", [None, "provider"])
+@pytest.mark.parametrize("action,local", [
+    ("content", False), ("analyze", False), ("edit", False), ("generate", False),
+    ("analyze", True), ("edit", True),
+])
+async def test_catalog_text_screening_mode_for_every_action(proxy, monkeypatch, caplog, mode, action, local):
+    calls, replies, kwargs = proxy
+    if mode is not None:
+        monkeypatch.setenv("AI_ASSISTANT_TEXT_SCREENING", mode)
+    if local:
+        local_vision(monkeypatch)
+        monkeypatch.delenv("AI_ASSISTANT_PROVIDER_KEY")
+    kwargs.update(action=action, instruction="hidden-synthetic-marker")
+    if action in {"analyze", "edit"}:
+        kwargs["photo"] = photo()
+    if action == "content":
+        data = {"description": "Описание", "specifications": []}
+    elif action == "analyze":
+        kwargs["fields"] = ["alt"]
+        data = {"alt": "Подпись"}
+    elif action == "edit":
+        data = {"alt": "Подпись", "crop": [0, 0, 100, 100], "brightness": 100, "contrast": 100, "max_side": 128}
+    else:
+        data = receipt(str(kwargs["event_id"]))
+    replies.append(httpx.Response(200, json=data) if action == "generate" else (
+        chat_reply(data) if local else response(data)
+    ))
+
+    result = await provider.request_draft(**kwargs)
+    expected_paths = [] if mode == "provider" else ["/api/ai-proxy/privacy/check-text"]
+    model_path = {"generate": "/api/v1/bounded/images/generations"}.get(action, "/api/v1/responses")
+    if local:
+        model_path = "/v1/chat/completions"
+    assert [str(call.url.path) for call in calls] == [*expected_paths, model_path]
+    assert all(call.method == "POST" for call in calls)
+    model_payload = calls[-1].content.decode()
+    sent, skipped = ("hidden", "filtered") if mode == "provider" else ("filtered", "hidden")
+    assert f"{sent}-synthetic-marker" in model_payload and f"{skipped}-synthetic-marker" not in model_payload
+    assert "private-metadata" not in model_payload
+    assert "-synthetic-marker" not in caplog.text
+    assert (result.tokens, result.credits) == ((380, 0) if local else (320, 320) if action == "generate" else (480, 17))
+    assert result.local_inference is local
