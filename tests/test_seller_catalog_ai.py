@@ -320,18 +320,22 @@ def test_catalog_ai_unpriced_local_usage_keeps_zero_gitsell_credits(catalog_assi
         assert event == (False, 0, 74, None)
 
 
-def test_catalog_ai_paid_invalid_output_and_apply_version_conflict(catalog_assistant, proxy):
+@pytest.mark.parametrize("invalid_description", [24, "Bag\nDescription: []\nSpecifications: []"])
+def test_catalog_ai_paid_invalid_output_and_apply_version_conflict(catalog_assistant, proxy, invalid_description):
     client, a, _, owner, _, _, _ = catalog_assistant
     calls, replies, _ = proxy
     shop, endpoint, params = paths(a)
     enable(client, a, owner)
     latest = state(client, a, owner)
     req = draft_body(latest, params, fields=["description"])
-    replies.append(response({"description": 24}, tokens=72, credits=0))
+    replies.append(response({"description": invalid_description}, tokens=72, credits=2))
     invalid = client.post(endpoint + "/drafts", headers=owner, json=req)
     assert invalid.status_code == 502 and invalid.json()["error"]["code"] == "catalog_ai_invalid_output"
-    assert consumed(a)[0]["unpriced_events"] == "0" and consumed(a)[0]["tokens"] == "72"
+    usage, budget = consumed(a)
+    assert usage == {"tokens": "72", "cost_microrubles": "5000", "gitsell_credits": "2", "unpriced_events": "0"}
+    assert budget.reserved == 0
     assert client.post(endpoint + "/drafts", headers=owner, json=req).status_code == 502
+    assert consumed(a)[0] == usage and len(calls) == 2
     replies.append(response({"description": "Описание"}, tokens=26, credits=1))
     reply = client.post(endpoint + "/drafts", headers=owner, json={**req, "request_id": str(uuid4())})
     assert reply.status_code == 200, reply.text

@@ -237,8 +237,12 @@ async def test_image_receipt_max_units_no_repeat_post(proxy, lost):
     draft = await provider.request_draft(**kwargs)
     assert calls[1].url.path == "/api/v1/bounded/images/generations"
     assert calls[1].headers["X-Correlation-Id"] == key
+    prompt = json.loads(calls[1].content)["prompt"]
+    rules, data = prompt.split("\n", 1)
+    assert "Never invent emblems, logos, text, brands or watermarks" in rules
+    assert json.loads(data) == {"instruction": "filtered", "name": "Товар"}
     assert json.loads(calls[1].content) == {
-        "model": "gemini-2.5-flash-image", "prompt": '{"instruction":"filtered","name":"Товар"}',
+        "model": "gemini-2.5-flash-image", "prompt": prompt,
         "n": 1, "response_format": "b64_json", "max_units": 6000,
     }
     assert len(calls) == (3 if lost else 2)
@@ -280,12 +284,34 @@ async def test_long_cyrillic_instruction_and_context_stay_within_request_bound(p
     calls, replies, kwargs = proxy
     kwargs.update(instruction="П" * 500, context={
         "name": "Пальто", "description": "Импортированное описание " * 400,
-        "specifications": [{"name": f"Размер {i}", "value": "В" * 500} for i in range(20)],
+        "specifications": [{"name": "Цвет", "value": "Синий"}, {"name": "Размер", "value": "42"}]
+        + [{"name": f"Размер {i}", "value": "В" * 500} for i in range(18)],
     })
     replies.append(response({"description": "Пальто", "specifications": []}))
     await provider.request_draft(**kwargs)
-    assert ("П" * 500).encode() in calls[1].content
+    body = json.loads(calls[1].content)
+    sent = json.loads(body["input"][0]["content"][0]["text"])
+    assert sent["instruction"] == kwargs["instruction"]
+    assert sent["specifications"] == kwargs["context"]["specifications"][:2]
     assert len(calls[1].content) + 500 + 192 <= 3000
+
+
+async def test_image_prompt_keeps_instructions_and_specs_within_3000_bytes(proxy):
+    calls, replies, kwargs = proxy
+    kwargs.update(action="generate", instruction="П" * 500, context={
+        "name": "Сумка", "description": "Текст карточки " * 100,
+        "specifications": [{"name": f"Размер {i}", "value": "В" * 500} for i in range(20)],
+    })
+    replies.append(httpx.Response(200, json=receipt(str(kwargs["event_id"]))))
+    await provider.request_draft(**kwargs)
+    prompt = json.loads(calls[-1].content)["prompt"]
+    assert len(prompt.encode()) <= 3000
+    rules, data = prompt.split("\n", 1)
+    assert "emblems, logos, text, brands or watermarks" in rules
+    data = json.loads(data)
+    assert data["instruction"] == kwargs["instruction"] and data["name"] == kwargs["context"]["name"]
+    assert data["specifications"] == kwargs["context"]["specifications"][:1]
+    assert data["description"]
 
 
 async def test_moving_images_never_sent(proxy):
@@ -341,6 +367,47 @@ def chat_reply(content, *, tokens=380, finish="stop"):
         "usage": {"total_tokens": tokens},
         "choices": [{"finish_reason": finish, "message": {"role": "assistant", "content": json.dumps(content)}}],
     }, headers={"X-Gitsell-Tokens-Spent": "999"})
+
+
+@pytest.mark.parametrize("action,local,bad", [
+    ("content", False, {"description": "Bag\nDescription: []\nSpecifications: []", "specifications": []}),
+    ("content", False, {"description": "Сумка", "specifications": [{"name": "Цвет", "value": "[ ]"}]}),
+    ("analyze", False, {"alt": "Alt: Blauva laukku, jossa on kantokahva ja etutasku."}),
+    ("analyze", True, {"alt": "```text\nСиняя сумка\n```"}),
+    ("edit", False, {"alt": "[ ]"}),
+    ("edit", True, {"alt": "**Подпись:** Сумка"}),
+])
+async def test_rejects_text_artifacts_with_paid_usage(proxy, monkeypatch, action, local, bad):
+    calls, replies, kwargs = proxy
+    if local:
+        local_vision(monkeypatch)
+    kwargs.update(action=action, instruction="Brief", context={"name": "Bag"})
+    if action in ("analyze", "edit"):
+        kwargs["photo"] = photo()
+    if action == "analyze":
+        kwargs["fields"] = ["alt"]
+    if action == "edit":
+        bad = {**bad, "crop": [0, 0, 100, 100], "brightness": 100, "contrast": 100, "max_side": 128}
+    replies.append(chat_reply(bad) if local else response(bad))
+    with pytest.raises(provider.ProviderError) as error:
+        await provider.request_draft(**kwargs)
+    assert error.value.code == "catalog_ai_invalid_output"
+    assert (error.value.tokens, error.value.credits, error.value.local_inference) == (
+        (380, 0, True) if local else (480, 17, False)
+    )
+    body = json.loads(calls[-1].content)
+    rules = body["messages"][0]["content"] if local else body["instructions"]
+    assert "language of the seller's instruction if clear, else the card's if clear, else Russian" in rules
+    assert "Invent no facts" in rules and "natural prose" in rules
+
+
+async def test_keeps_natural_text_and_real_specifications(proxy):
+    _, replies, kwargs = proxy
+    kwargs.update(instruction="Write the description in English.", context={"name": "Bag"})
+    proposed = {"description": "Blue **bag** (size [M]).", "specifications": [{"name": "Colour", "value": "Blue"}]}
+    replies.append(response(proposed))
+    draft = await provider.request_draft(**kwargs)
+    assert draft.description == proposed["description"] and draft.specifications == proposed["specifications"]
 
 
 @pytest.mark.parametrize("backend,port", [
