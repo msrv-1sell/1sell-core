@@ -15,6 +15,11 @@ from starlette.responses import JSONResponse, Response
 tenant_var: ContextVar[str] = ContextVar("tenant_id", default="default")
 STOREFRONT_MCP_PATH = "/mcp/storefront"
 PUBLIC_CHECKOUT_PATHS = ("/api/v1/checkout/providers", "/api/v1/checkout/shipping/quote")
+_SELLER_CHECKOUT_PROFILE_PATH = re.compile(r"/api/v1/seller/shops/[^/]+/checkout-providers/[^/]+(?:/(?:check|disable))?/?")
+
+
+def is_sensitive_checkout_profile_path(path: str) -> bool:
+    return _SELLER_CHECKOUT_PROFILE_PATH.fullmatch(path) is not None
 
 
 def get_tenant_id() -> str:

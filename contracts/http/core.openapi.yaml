@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.39
+  version: 0.1.40
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -2325,6 +2325,84 @@ paths:
               schema: { $ref: '#/components/schemas/SellerCheckoutProviders' }
         '401': { description: Требуется сессия продавца. }
         '403': { description: Нет права integrations.manage для магазина. }
+  /seller/shops/{tenant_id}/checkout-providers/{provider}:
+    parameters:
+      - $ref: '#/components/parameters/SellerCheckoutProviderTenant'
+      - $ref: '#/components/parameters/SellerCheckoutProviderId'
+    get:
+      operationId: getSellerCheckoutProviderSettings
+      summary: Получить настройки тестового провайдера без секретов
+      description: Требуется integrations.manage. Провайдер не вызывается.
+      security: [{ buyerBearer: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/SellerCheckoutProviderSettings' }
+        '401': { description: Требуется сессия продавца. }
+        '403': { description: Нет права integrations.manage для магазина. }
+        '422': { description: Некорректный идентификатор провайдера. }
+    put:
+      operationId: putSellerCheckoutProviderSettings
+      summary: Подключить или обновить тестового провайдера
+      description: Требуется integrations.manage и допуск оператора. При первом изменении expected_version равна null. Перед сохранением Core проверяет данные у тестового провайдера без создания платежа или отправления.
+      security: [{ buyerBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SellerCheckoutProviderWrite' }
+      responses:
+        '200': { $ref: '#/components/responses/SellerCheckoutProviderSettings' }
+        '401': { description: Требуется сессия продавца. }
+        '403': { description: Нет полномочия магазина или допуска оператора. }
+        '409': { description: Профиль был изменён. Получите текущие настройки перед повтором. }
+        '422': { description: Некорректные данные или тестовый провайдер отклонил проверку. }
+        '503': { description: Проверка или защищённое хранилище недоступны. Профиль не перезаписан. }
+  /seller/shops/{tenant_id}/checkout-providers/{provider}/check:
+    parameters:
+      - $ref: '#/components/parameters/SellerCheckoutProviderTenant'
+      - $ref: '#/components/parameters/SellerCheckoutProviderId'
+    post:
+      operationId: checkSellerCheckoutProviderSettings
+      summary: Проверить тестовый профиль без сохранения
+      description: Тело можно опустить для проверки действующего профиля. Проверка не создаёт платежа или отправления. Результат проверки переданных данных не меняет сохранённые настройки.
+      security: [{ buyerBearer: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SellerCheckoutProviderWrite' }
+      responses:
+        '200':
+          description: Текущие настройки и результат проверки.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerCheckoutProviderChecked' }
+        '401': { description: Требуется сессия продавца. }
+        '403': { description: Нет полномочия магазина или допуска оператора. }
+        '409': { description: Профиль изменился или нет сохранённого профиля для проверки. }
+        '422': { description: Некорректные данные. }
+        '503': { description: Защищённое хранилище недоступно. }
+  /seller/shops/{tenant_id}/checkout-providers/{provider}/disable:
+    parameters:
+      - $ref: '#/components/parameters/SellerCheckoutProviderTenant'
+      - $ref: '#/components/parameters/SellerCheckoutProviderId'
+    post:
+      operationId: disableSellerCheckoutProvider
+      summary: Отключить новые операции у тестового провайдера
+      description: Возвраты и сверка ранее начатых операций используют привязанный профиль. Отключение не восстанавливает профиль оператора.
+      security: [{ buyerBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SellerCheckoutProviderVersion' }
+      responses:
+        '200': { $ref: '#/components/responses/SellerCheckoutProviderSettings' }
+        '401': { description: Требуется сессия продавца. }
+        '403': { description: Нет полномочия магазина или допуска оператора. }
+        '409': { description: Профиль изменился. Получите текущие настройки перед повтором. }
+        '422': { description: Некорректные данные. }
+        '503': { description: Защищённое хранилище недоступно. }
   /seller/shops/{tenant_id}/orders/detail:
     get:
       operationId: getSellerOrderDetail
@@ -2434,6 +2512,16 @@ components:
       description: Seconds until the rate limit window resets
       schema: { type: integer }
   parameters:
+    SellerCheckoutProviderTenant:
+      in: path
+      name: tenant_id
+      required: true
+      schema: { type: string }
+    SellerCheckoutProviderId:
+      in: path
+      name: provider
+      required: true
+      schema: { type: string, enum: [yookassa, cdek] }
     SellerTenantId:
       name: tenant_id
       in: path
@@ -2478,6 +2566,14 @@ components:
       description: >-
         Явный идентификатор корзины. Если не указан — сервер определяет корзину
         по cookie гостя/пользователя (обратная совместимость).
+  responses:
+    SellerCheckoutProviderSettings:
+      description: Текущий режим и настройки провайдера без данных аутентификации.
+      headers:
+        Cache-Control: { schema: { type: string, enum: [no-store] } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/SellerCheckoutProviderSettings' }
   schemas:
     AiUsageTotals:
       type: object
@@ -2790,6 +2886,122 @@ components:
             properties:
               id: { type: string, enum: [yookassa, cdek] }
               status: { type: string, enum: [disabled, test, misconfigured] }
+    SellerCheckoutProviderVersion:
+      type: object
+      additionalProperties: false
+      required: [expected_version]
+      properties:
+        expected_version: { type: string, nullable: true, format: uuid }
+    SellerCheckoutProviderWrite:
+      oneOf:
+        - $ref: '#/components/schemas/SellerYookassaProviderWrite'
+        - $ref: '#/components/schemas/SellerCdekProviderWrite'
+    SellerYookassaProviderWrite:
+      type: object
+      additionalProperties: false
+      required: [expected_version, settings, credentials]
+      properties:
+        expected_version: { type: string, nullable: true, format: uuid }
+        settings: { $ref: '#/components/schemas/SellerYookassaProviderSettings' }
+        credentials:
+          type: object
+          additionalProperties: false
+          required: [secret_key]
+          properties:
+            secret_key: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
+    SellerYookassaProviderSettings:
+      type: object
+      additionalProperties: false
+      required: [shop_id]
+      properties:
+        shop_id: { type: string, pattern: '^[1-9][0-9]{0,31}$' }
+        receipt:
+          type: object
+          additionalProperties: false
+          required: [mode, vat_code, payment_subject, payment_mode]
+          properties:
+            mode: { type: string, enum: [with_payment] }
+            vat_code: { type: integer, minimum: 1, maximum: 12 }
+            payment_subject: { type: string, enum: [commodity, excise] }
+            payment_mode: { type: string, enum: [full_payment, full_prepayment] }
+            delivery_vat_code: { type: integer, minimum: 1, maximum: 12 }
+    SellerCdekProviderWrite:
+      type: object
+      additionalProperties: false
+      required: [expected_version, settings, credentials]
+      properties:
+        expected_version: { type: string, nullable: true, format: uuid }
+        settings: { $ref: '#/components/schemas/SellerCdekProviderSettings' }
+        credentials:
+          type: object
+          additionalProperties: false
+          required: [client_id, client_secret]
+          properties:
+            client_id: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
+            client_secret: { type: string, minLength: 1, maxLength: 512, writeOnly: true }
+    SellerCdekProviderSettings:
+      type: object
+      additionalProperties: false
+      required: [origin_city_code, tariff_code, cities, packages]
+      properties:
+        origin_city_code: { type: integer, minimum: 1, maximum: 2147483647 }
+        tariff_code: { type: integer, enum: [136, 138] }
+        cities:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, name]
+            properties:
+              code: { type: integer, minimum: 1, maximum: 2147483647 }
+              name: { type: string, minLength: 1, maxLength: 512 }
+        packages:
+          type: object
+          description: Упаковка одной единицы товара по offer_id. Вес в граммах, габариты в сантиметрах.
+          minProperties: 1
+          maxProperties: 4000
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [weight, length, width, height]
+            properties:
+              weight: { type: integer, minimum: 1, maximum: 2147483647 }
+              length: { type: integer, minimum: 1, maximum: 2147483647 }
+              width: { type: integer, minimum: 1, maximum: 2147483647 }
+              height: { type: integer, minimum: 1, maximum: 2147483647 }
+    SellerCheckoutProviderSettings:
+      type: object
+      required: [provider, status, source, version, can_manage, settings]
+      properties:
+        provider: { type: string, enum: [yookassa, cdek] }
+        status: { type: string, enum: [disabled, test, misconfigured] }
+        source: { type: string, enum: [none, operator, seller] }
+        version: { type: string, nullable: true, format: uuid }
+        can_manage: { type: boolean }
+        settings:
+          nullable: true
+          type: object
+          anyOf:
+            - $ref: '#/components/schemas/SellerYookassaProviderSettings'
+            - $ref: '#/components/schemas/SellerCdekProviderSettings'
+            - { type: string, nullable: true, enum: [null] }
+    SellerCheckoutProviderChecked:
+      allOf:
+        - $ref: '#/components/schemas/SellerCheckoutProviderSettings'
+        - type: object
+          required: [check]
+          properties:
+            check:
+              type: object
+              additionalProperties: false
+              required: [status]
+              properties:
+                status:
+                  type: string
+                  enum: [verified, format_only, rejected, unavailable]
+                  description: Подтверждение тестовым провайдером, только локальная проверка, отказ провайдера или недоступность соответственно.
     OrderCreateRequest:
       type: object
       required: [items]
@@ -3205,6 +3417,12 @@ components:
           pattern: '^-?[0-9]+\.[0-9]{2}$'
           description: Сохранённый итог заказа. Может включать доставку. Null, если итог не сохранён.
           example: '350.50'
+        shipping_fee:
+          type: string
+          nullable: true
+          pattern: '^[0-9]+\.[0-9]{2}$'
+          description: Сохранённая стоимость доставки в валюте заказа. Она уже включена в total. Для отсутствующего снимка поле может отсутствовать или быть null.
+          example: '345.50'
         currency:
           type: string
           nullable: true

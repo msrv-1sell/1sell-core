@@ -10,7 +10,6 @@ from sqlalchemy import text
 from src.core import db
 from src.core.app import create_app
 from src.core.media_config import media_config
-from src.core.payments.checkout_config import CheckoutPaymentConfig
 from src.core.services.hosting import HostingPlan, SKU_LIMITS
 from src.core.services.seller_memberships import ROLE_OPERATIONS
 from src.core.tasks.cleanup import cleanup_orphaned_media
@@ -519,13 +518,13 @@ def test_seller_operations_are_shop_and_role_scoped(seller_shops, monkeypatch):
     with db._engine.begin() as conn:
         conn.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE, DELETE ON products, orders, order_deliveries TO {role}")
         conn.exec_driver_sql(f"GRANT SELECT ON hosting_invoices, ai_usage_events, tenant_hosting_plans, offers, prices, categories TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON checkout_provider_profiles TO {role}")
     monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps({
         "shop-a.example.test": shop_a, "shop-b.example.test": shop_b,
     }))
-    monkeypatch.setattr(
-        "src.core.api.seller_operations.resolve_checkout_payment",
-        lambda tenant_id, *, currency: CheckoutPaymentConfig("yookassa-test", "1", secret_ref="PRIVATE"),
-    )
+    monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", "{}")
+    monkeypatch.setenv("YOOKASSA_TEST_ENABLED", "1")
+    monkeypatch.setenv("SELLER_OPERATIONS_TEST_PAYMENT_KEY", "synthetic-payment-key")
     a = f"/api/v1/seller/shops/{shop_a}"
     b = f"/api/v1/seller/shops/{shop_b}"
     owner = accounts["owner_a"][2]
@@ -584,7 +583,16 @@ def test_seller_operations_are_shop_and_role_scoped(seller_shops, monkeypatch):
         assert summary.json()["invoices"] == []
         profile = f"{a}/payment-profile/check"
         assert client.post(profile, headers=staff).status_code == 403
-        assert client.post(profile, headers=owner).json() == {"provider": "yookassa-test"}
+        missing = client.post(profile, headers=owner)
+        assert missing.status_code == 409 and missing.json()["error"]["code"] == "seller_test_payment_profile_unavailable"
+        monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop_a: {
+            "provider": "yookassa-test", "shop_id": "123", "secret_ref": "SELLER_OPERATIONS_TEST_PAYMENT_KEY",
+            "return_url": "https://shop-a.example.test/checkout/return", "receipt": {
+                "mode": "with_payment", "vat_code": 1, "payment_subject": "commodity", "payment_mode": "full_payment",
+            },
+        }}))
+        configured = client.post(profile, headers=owner)
+        assert configured.status_code == 200 and configured.json() == {"provider": "yookassa-test"}
 
         assert client.delete(f"{a}/staff/{accounts['active'][1]}", headers=owner).status_code == 204
         assert client.get(f"{a}/orders", headers=staff).status_code == 403

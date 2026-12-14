@@ -169,6 +169,8 @@ def create_app() -> FastAPI:
     app.include_router(seller_router)
     app.include_router(seller_onboarding_router)
     app.include_router(seller_operations_router)
+    from .api.seller_checkout_providers import router as seller_checkout_providers_router
+    app.include_router(seller_checkout_providers_router)
     from .api.seller_agent import router as seller_agent_router
     app.include_router(seller_agent_router)
     from .api.seller_appearance import public_router as public_appearance_router, router as seller_appearance_router

@@ -14,6 +14,7 @@ from starlette.status import (
 )
 
 from ..logging import get_trace_id, request_path_template
+from ..mw.tenant import is_sensitive_checkout_profile_path
 
 
 def _error_response(
@@ -79,6 +80,9 @@ def register_error_handlers(app: FastAPI) -> None:
             },
         )
         trace_id = get_trace_id()
+        if is_sensitive_checkout_profile_path(request.url.path):
+            return _error_response(status_code=422, code="checkout_provider_invalid_input",
+                                   message="Invalid checkout profile", trace_id=trace_id)
         errors = jsonable_encoder(exc.errors())
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE_ENTITY,

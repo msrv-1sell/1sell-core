@@ -14,51 +14,25 @@ from typing import Annotated, Literal, Protocol
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints, ValidationError, model_validator
+from pydantic import BaseModel, Field, StrictInt, StringConstraints, ValidationError, model_validator
 from sqlalchemy import delete, func, insert, select, text
 
 from ..mw.tenant import integration_access_mode
 from ..table_metadata import reflected_tables
+from .checkout_provider_profiles import decrypt_credentials, profile_lock, seller_profile, seller_provider_allowed
+from .checkout_provider_schemas import CdekSettings, Display, ProviderStatus
 
 QUOTE_TTL = timedelta(minutes=10)
 MAX_PACKAGES = 100
 QUOTES_PER_MINUTE = 20
-ProviderStatus = Literal["disabled", "test", "misconfigured"]
-PositiveInt = Annotated[StrictInt, Field(ge=1, le=2_147_483_647)]
 EnvRef = Annotated[str, StringConstraints(pattern=r"^[A-Z_][A-Z0-9_]*$")]
 PointCode = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
-Display = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
 _TOKEN = re.compile(r"([0-9a-f]{32})\.([0-9a-f]{64})")
 
 
-class ShippingCity(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    code: PositiveInt
-    name: Display
-
-
-class Package(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    weight: PositiveInt
-    length: PositiveInt
-    width: PositiveInt
-    height: PositiveInt
-
-
-class CdekProfile(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+class CdekProfile(CdekSettings):
     client_id_ref: EnvRef
     client_secret_ref: EnvRef
-    origin_city_code: PositiveInt
-    tariff_code: Literal[136, 138]
-    cities: list[ShippingCity] = Field(min_length=1)
-    packages: dict[str, Package] = Field(min_length=1)
-
-    @model_validator(mode="after")
-    def unique_cities(self):
-        if len({city.code for city in self.cities}) != len(self.cities):
-            raise ValueError("Duplicate destination city")
-        return self
 
 
 class PickupPoint(BaseModel):
@@ -87,7 +61,7 @@ class CdekQuoter(Protocol):
 
 @dataclass(frozen=True, repr=False)
 class CdekConfiguration:
-    profile: CdekProfile
+    profile: CdekSettings
     client: CdekQuoter
     error: type[ValueError]
     signing_key: bytes
@@ -106,7 +80,26 @@ def _cdek_package():
     return CdekClient, CdekError
 
 
-def cdek_configuration(tenant_id: str) -> tuple[ProviderStatus, CdekConfiguration | None]:
+def cdek_signing_key() -> bytes:
+    signing_key = os.getenv("CHECKOUT_SHIPPING_QUOTE_SECRET", "").encode()
+    if len(signing_key) < 32 or not signing_key.strip():
+        raise ValueError("shipping_provider_unavailable")
+    return signing_key
+
+
+def build_cdek(tenant_id: str, profile: CdekSettings, client_id: str, client_secret: str,
+               *, version=None) -> CdekConfiguration:
+    signing_key = cdek_signing_key()
+    client_class, error_class = _cdek_package()
+    client = client_class(client_id, client_secret)
+    parts = [tenant_id, json.dumps(profile.model_dump(), sort_keys=True), client_id, client_secret]
+    if version is not None:
+        parts.append(str(version))
+    fingerprint = _sign(signing_key, "cdek-profile-v1", *parts)
+    return CdekConfiguration(profile, client, error_class, signing_key, fingerprint)
+
+
+def operator_cdek_configuration(tenant_id: str) -> tuple[ProviderStatus, CdekConfiguration | None]:
     if integration_access_mode() != "saas" or os.getenv("CDEK_TEST_ENABLED") != "1":
         return "disabled", None
     try:
@@ -116,18 +109,26 @@ def cdek_configuration(tenant_id: str) -> tuple[ProviderStatus, CdekConfiguratio
         if tenant_id not in profiles:
             return "disabled", None
         profile = CdekProfile.model_validate(profiles[tenant_id])
-        signing_key = os.getenv("CHECKOUT_SHIPPING_QUOTE_SECRET", "").encode()
-        if len(signing_key) < 32 or not signing_key.strip():
-            return "misconfigured", None
-        client_id = os.getenv(profile.client_id_ref, "")
-        client_secret = os.getenv(profile.client_secret_ref, "")
-        client_class, error_class = _cdek_package()
-        client = client_class(client_id, client_secret)
-        fingerprint = _sign(signing_key, "cdek-profile-v1", tenant_id,
-                            json.dumps(profile.model_dump(), sort_keys=True), client_id, client_secret)
+        return "test", build_cdek(tenant_id, profile, os.getenv(profile.client_id_ref, ""),
+                                  os.getenv(profile.client_secret_ref, ""))
     except (ImportError, ValueError, RecursionError):
         return "misconfigured", None
-    return "test", CdekConfiguration(profile, client, error_class, signing_key, fingerprint)
+
+
+def cdek_configuration(tenant_id: str, *, session=None) -> tuple[ProviderStatus, CdekConfiguration | None]:
+    if integration_access_mode() != "saas" or os.getenv("CDEK_TEST_ENABLED") != "1":
+        return "disabled", None
+    row = seller_profile(session, tenant_id, "cdek") if session is not None else None
+    if row is None:
+        return operator_cdek_configuration(tenant_id)
+    if row.settings is None or not seller_provider_allowed(tenant_id, "cdek"):
+        return "disabled", None
+    try:
+        profile = CdekSettings.model_validate(row.settings)
+        credentials = decrypt_credentials(row)
+        return "test", build_cdek(tenant_id, profile, **credentials, version=row.version)
+    except (ImportError, ValueError, RecursionError):
+        return "misconfigured", None
 
 
 def shipping_error(status: int, code: str) -> HTTPException:
@@ -194,7 +195,8 @@ def save_quote(session, tenant_id: str, terms_version: str, config: CdekConfigur
 def shipping_for_order(session, tenant_id: str, terms, quantities,
                        token: str | None, pickup_point: str | None) -> tuple[dict, Decimal]:
     invalid = shipping_error(409, "shipping_quote_invalid")
-    _, config = cdek_configuration(tenant_id)
+    profile_lock(session, tenant_id, "cdek")
+    _, config = cdek_configuration(tenant_id, session=session)
     identity = _TOKEN.fullmatch(token or "")
     if terms is None or terms.settings is None or config is None or identity is None:
         raise invalid

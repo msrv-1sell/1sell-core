@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id, integration_access_mode
-from ..payments.checkout_config import reserved_yookassa, resolve_storefront_payment
+from ..payments.checkout_config import require_new_yookassa_dispatch, reserved_yookassa, resolve_storefront_payment
 from ..payments.connectors.yookassa import IDEMPOTENCY_WINDOW, YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundSummary
@@ -73,14 +73,15 @@ def _owned_order(service, stock, order_id, request, credentials, guest_session, 
     return order, hold
 
 
-def _dispatch(service, stock, order, hold):
+def _dispatch(service, stock, order, hold, *, preferred_host):
     order_id = order["id"]
     if hold.payment_id is None:
         if order["total"] <= 0:
             return "unavailable"
         payment_id = f"pi_{uuid4().hex}"
         try:
-            config = resolve_storefront_payment(stock.tenant_id, order_id=order_id, currency=hold.currency)
+            config = resolve_storefront_payment(stock.tenant_id, order_id=order_id, currency=hold.currency,
+                                                session=service.session, preferred_host=preferred_host)
             reserve_receipt(
                 service.session, config.receipt, tenant_id=stock.tenant_id, order_id=order_id,
                 payment_id=payment_id, total=order["total"], currency=hold.currency,
@@ -102,7 +103,8 @@ def _dispatch(service, stock, order, hold):
             return "reconciliation_required" if hold.dispatch_started else "unavailable"
         if not hold.dispatch_started:
             try:
-                reserved_yookassa(hold).verify_shop()
+                require_new_yookassa_dispatch(service.session, hold)
+                reserved_yookassa(hold, session=service.session).verify_shop()
             except ValueError:
                 return "unavailable"
             stock.mark_dispatch(order_id)
@@ -135,7 +137,7 @@ def _payment(order_id, request, credentials, guest_session, *, start):
         payment_id = service.repo.latest_id_for_order(order_id)
         status = None
         if start and payment_id is None and hold.state == "held" and (not hold.due or hold.dispatch_started):
-            status = _dispatch(service, stock, order, hold)
+            status = _dispatch(service, stock, order, hold, preferred_host=request.url.hostname)
             payment_id = service.repo.latest_id_for_order(order_id)
             session.commit()  # Release the order lock before acquiring a payment lock.
         elif start:

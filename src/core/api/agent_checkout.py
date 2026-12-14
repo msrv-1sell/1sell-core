@@ -11,7 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..db import session_scope
-from ..payments.checkout_config import resolve_checkout_payment
+from ..payments.checkout_config import require_new_yookassa_dispatch, resolve_checkout_payment
 from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import NextAction, PaymentIntentCreateSchema, PaymentStatus, RefundSummary
@@ -473,7 +473,7 @@ def purchase_quote(
             if not Decimal("0") < terms.total <= Decimal("9999999999.99"):
                 fail(422, "invalid_payment_amount", "Quote total is outside the supported payment range")
             try:
-                config = resolve_checkout_payment(tenant_id, currency=terms.currency)
+                config = resolve_checkout_payment(tenant_id, currency=terms.currency, session=session, quote_id=quote.id)
             except ValueError as exc:
                 if str(exc) == "invalid_payment_currency":
                     fail(422, "invalid_payment_currency", "YooKassa checkout requires RUB")
@@ -520,8 +520,15 @@ def purchase_quote(
         with session_scope() as session:
             repository = AgentCheckoutRepository(session, tenant_id)
             require_grant(repository, credentials, lock=True)
-            repository.find_quote(quote_id, buyer_id, grant_id=grant_id, lock=True)
-            AgentStockRepository(session, tenant_id).mark_dispatch(order_id)
+            reserved = repository.find_quote(quote_id, buyer_id, grant_id=grant_id, lock=True)
+            stock = AgentStockRepository(session, tenant_id)
+            hold = stock.get(order_id)
+            if hold is not None and not hold.dispatch_started and hold.state == "held" and not hold.due:
+                try:
+                    require_new_yookassa_dispatch(session, reserved)
+                except ValueError:
+                    fail(503, "payment_provider_unavailable", "No agent checkout provider available")
+                stock.mark_dispatch(order_id)
 
     # Commit the order and provider idempotency identifier before dispatch.
     # Lock the grant again across dispatch so revocation can win between transactions.

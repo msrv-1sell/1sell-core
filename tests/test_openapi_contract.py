@@ -295,3 +295,30 @@ def test_checkout_provider_contract_uses_public_storefront_and_existing_order_id
     assert schema["CheckoutProviders"]["properties"]["payment"]["enum"] == ["yookassa-test", None]
     assert schema["CheckoutShippingQuote"]["properties"]["currency"]["enum"] == ["RUB"]
     assert {"provider", "pickup_point_code"} <= schema["SellerOrderDetail"]["properties"]["shipping"]["properties"].keys()
+
+
+def test_checkout_provider_management_contract_and_optional_erp_shipping(contract):
+    runtime = create_app().openapi()["paths"]
+    base = SHOP + "/checkout-providers/{provider}"
+    for path, method, operation_id in (
+        (base, "get", "getSellerCheckoutProviderSettings"),
+        (base, "put", "putSellerCheckoutProviderSettings"),
+        (base + "/check", "post", "checkSellerCheckoutProviderSettings"),
+        (base + "/disable", "post", "disableSellerCheckoutProvider"),
+    ):
+        spec = operation(contract, path, method)
+        assert spec["operationId"] == runtime["/api/v1" + path][method]["operationId"] == operation_id
+        assert spec["security"] == [{"buyerBearer": []}]
+        assert set(spec["responses"]) >= {"200", "401", "403", "422"}
+    check = operation(contract, base + "/check", "post")
+    assert not check["requestBody"].get("required", False)
+    models = contract["components"]["schemas"]
+    settings = models["SellerCheckoutProviderSettings"]["properties"]["settings"]
+    assert settings["anyOf"] == [schema_ref("SellerYookassaProviderSettings"), schema_ref("SellerCdekProviderSettings"),
+                                 {"type": "string", "nullable": True, "enum": [None]}]
+    for model in ("SellerYookassaProviderWrite", "SellerCdekProviderWrite"):
+        properties = models[model]["properties"]["credentials"]["properties"]
+        assert all(schema["writeOnly"] is True for schema in properties.values())
+    assert "credentials" not in models["SellerCheckoutProviderSettings"]["properties"]
+    assert "shipping_fee" not in models["IntegrationOrder"]["required"]
+    assert models["IntegrationOrder"]["properties"]["shipping_fee"]["nullable"]

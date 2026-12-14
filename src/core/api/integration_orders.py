@@ -8,6 +8,7 @@ import os
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
@@ -20,6 +21,7 @@ router = APIRouter(tags=["integrations"])
 _UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
 _SIGNED_CURSOR = re.compile(r"([A-Za-z0-9_-]+)\.([a-f0-9]{64})")
 _MAX_CURSOR_LENGTH = 1024
+_SAVED_FEE = re.compile(r"[0-9]{1,10}(?:\.[0-9]{1,2})?")
 
 # Read order versions, their lines and the upper bound in one PostgreSQL statement.
 # First choose orders, then attach lines so pagination never splits an order.
@@ -40,6 +42,8 @@ _ORDER_PAGE = text("""
     SELECT b.watermark, (SELECT count(*) FROM candidates) > :limit AS has_more,
            p.id, p.updated_at, p.status, p.channel, p.total,
            COALESCE(reservation.currency, quote.terms->>'currency') AS currency,
+           CASE WHEN delivery.shipping->>'method' IN ('delivery', 'carrier')
+                THEN delivery.shipping->>'fee' END AS shipping_fee,
            item.offer_id, item.qty, item.price
     FROM boundary b
     LEFT JOIN page p ON true
@@ -47,6 +51,7 @@ _ORDER_PAGE = text("""
         ON reservation.tenant_id = :tenant AND reservation.order_id = p.id
     LEFT JOIN agent_checkout_quotes quote
         ON quote.tenant_id = :tenant AND quote.order_id = p.id
+    LEFT JOIN order_deliveries delivery ON delivery.tenant_id = :tenant AND delivery.order_id = p.id
     LEFT JOIN order_items item ON item.tenant_id = :tenant AND item.order_id = p.id
     ORDER BY p.updated_at, p.id, item.id
 """)
@@ -65,6 +70,7 @@ class IntegrationOrder(BaseModel):
     channel: str | None
     total: str | None
     currency: str | None
+    shipping_fee: str | None = None
     items: list[IntegrationOrderItem]
 
 
@@ -133,6 +139,7 @@ def _read_cursor(secret: bytes, tenant_id: str, cursor: str) -> OrderCursor:
     operation_id="listIntegrationOrders",
     summary="Read order changes for a registered integration",
     response_model=IntegrationOrdersPage,
+    response_model_exclude_unset=True,
 )
 def list_integration_orders(
     request: Request,
@@ -174,12 +181,14 @@ def list_integration_orders(
         if row.id is None:
             continue
         if row.id not in orders:
+            delivery = ({"shipping_fee": format(Decimal(row.shipping_fee), ".2f")}
+                        if _SAVED_FEE.fullmatch(row.shipping_fee or "") else {})
             orders[row.id] = IntegrationOrder(
                 id=row.id, updated_at=row.updated_at.astimezone(UTC),
                 status=row.status, channel=row.channel,
                 total=format(row.total, ".2f") if row.total is not None else None,
                 currency=row.currency if re.fullmatch(r"[A-Z]{3}", row.currency or "") else None,
-                items=[],
+                items=[], **delivery,
             )
         if row.offer_id is not None:
             orders[row.id].items.append(IntegrationOrderItem(

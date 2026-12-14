@@ -96,7 +96,7 @@ class PaymentService:
         if is_yookassa:
             if reservation is None or reservation.tenant_id != order_row["tenant_id"]:
                 raise ValueError("agent_order_requires_checkout")
-            connector = reserved_yookassa(reservation)
+            connector = reserved_yookassa(reservation, session=self.session)
             if reservation.payment_reserved_at is None or reservation.payment_return_url is None:
                 raise ValueError("payment_provider_unavailable")
             deadline = reservation.payment_reserved_at + IDEMPOTENCY_WINDOW
@@ -184,7 +184,7 @@ class PaymentService:
             return
 
         try:
-            connector = read_only_connector or reserved_yookassa(quote)
+            connector = read_only_connector or reserved_yookassa(quote, session=self.session)
             result = connector.fetch_payment(
                 provider_intent_id=row["provider_intent_id"],
                 payment_id=quote.payment_id,
@@ -384,7 +384,7 @@ class PaymentService:
             raise ValueError("payment_provider_unavailable") from None
         if not expected_amount.is_finite() or expected_amount != payment["amount"]:
             raise ValueError("payment_provider_unavailable")
-        return reserved_yookassa(reservation)
+        return reserved_yookassa(reservation, session=self.session)
 
     @staticmethod
     def _test_payment_terms(payment: dict[str, Any]) -> dict[str, Any]:

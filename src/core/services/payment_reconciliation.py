@@ -18,6 +18,7 @@ from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.service import PaymentService
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.tenants import maintenance_tenants
+from .checkout_provider_profiles import provider_encryption_key
 
 
 logger = logging.getLogger(__name__)
@@ -123,7 +124,7 @@ def _reconcile(tenant: str, work, deadline: float) -> None:
             return
 
         connector = reconciliation_yookassa(
-            reservation, deadline=min(deadline, monotonic() + OPERATION_SECONDS),
+            reservation, deadline=min(deadline, monotonic() + OPERATION_SECONDS), session=session,
         )
         if work.kind == "payment":
             service.refresh_checkout_payment(reservation, skip_locked=True, read_only_connector=connector)
@@ -136,7 +137,9 @@ def _reconcile(tenant: str, work, deadline: float) -> None:
 def _scan(deadline: float) -> int:
     global _last_tenant
     configured = reconciliation_tenants()
-    tenants = [tenant for tenant in maintenance_tenants() if tenant in configured] if configured else []
+    managed_enabled = provider_encryption_key() is not None and os.getenv("YOOKASSA_TEST_ENABLED") == "1"
+    tenants = ([tenant for tenant in maintenance_tenants() if managed_enabled or tenant in configured]
+               if managed_enabled or configured else [])
     if not tenants:
         _sweeps.clear()
         return 0

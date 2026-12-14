@@ -4,14 +4,15 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 from starlette.requests import Request
 from starlette.responses import Response
 
-from .tenant import PUBLIC_CHECKOUT_PATHS, integration_access_mode, is_storefront_checkout, is_storefront_payment
+from .tenant import PUBLIC_CHECKOUT_PATHS, integration_access_mode, is_sensitive_checkout_profile_path, is_storefront_checkout, is_storefront_payment
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
         if (getattr(request.state, "operator_panel", False) or getattr(request.state, "seller_private", False)
-                or request.url.path.rstrip("/") in PUBLIC_CHECKOUT_PATHS):
+                or request.url.path.rstrip("/") in PUBLIC_CHECKOUT_PATHS
+                or is_sensitive_checkout_profile_path(request.url.path)):
             response.headers["Cache-Control"] = "no-store"
         if integration_access_mode() == "saas" and (is_storefront_checkout(request) or is_storefront_payment(request)):
             response.headers["Cache-Control"] = "private, no-store"

@@ -1070,10 +1070,10 @@ class SellerCheckoutProviders(BaseModel):
 @router.get("/{tenant_id}/checkout-providers", operation_id="getSellerCheckoutProviders",
             response_model=SellerCheckoutProviders)
 def seller_checkout_providers(tenant_id: TenantId, user_id: SellerUser):
-    with seller_session(tenant_id, user_id, "integrations.manage"):
-        cdek_status, _ = cdek_configuration(tenant_id)
+    with seller_session(tenant_id, user_id, "integrations.manage") as session:
+        cdek_status, _ = cdek_configuration(tenant_id, session=session)
         return SellerCheckoutProviders(providers=[
-            SellerCheckoutProvider(id="yookassa", status=storefront_yookassa_status(tenant_id)),
+            SellerCheckoutProvider(id="yookassa", status=storefront_yookassa_status(tenant_id, session=session)),
             SellerCheckoutProvider(id="cdek", status=cdek_status),
         ])
 
@@ -1232,9 +1232,9 @@ def create_pro_invoice(tenant_id: TenantId, user_id: SellerUser, quote: ProQuote
 
 @router.post("/{tenant_id}/payment-profile/check")
 def check_payment_profile(tenant_id: TenantId, user_id: SellerUser):
-    with seller_session(tenant_id, user_id, "integrations.manage"):
+    with seller_session(tenant_id, user_id, "integrations.manage") as session:
         try:
-            profile = resolve_checkout_payment(tenant_id, currency="RUB")
+            profile = resolve_checkout_payment(tenant_id, currency="RUB", session=session)
         except ValueError as exc:
             raise seller_error(409, "seller_test_payment_profile_unavailable") from exc
         return {"provider": profile.provider}

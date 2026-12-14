@@ -39,6 +39,7 @@ def shops(monkeypatch, setup_test_database):
             GRANT SELECT ON tenants, api_keys, orders, order_items, agent_stock_reservations,
             agent_checkout_quotes TO {role}
         """)
+        conn.exec_driver_sql(f"GRANT SELECT (tenant_id, order_id, shipping) ON order_deliveries TO {role}")
         conn.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE ON one_c_exchange_status TO {role}")
         for tenant_id, offer_id in ((shop_a, offer), (shop_b, foreign_offer)):
             params = {"tenant": tenant_id, "offer": offer_id}
