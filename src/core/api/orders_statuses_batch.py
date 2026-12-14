@@ -9,6 +9,7 @@ from sqlalchemy import MetaData, Table, case, func, text, update
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS
+from ..services.order_channels import BUILTIN_ORDER_CHANNELS
 
 
 class OrderStatusUpdate(BaseModel):
@@ -139,7 +140,11 @@ def orders_statuses_batch(items: List[OrderStatusUpdate]) -> Dict[str, Any]:
         t_orders = Table("orders", md, autoload_with=s.connection())
         for idx, it in enumerate(items):
             res = s.execute(
-                update(t_orders).where(t_orders.c.id == it.id, t_orders.c.tenant_id == tenant_id).values(
+                update(t_orders).where(
+                    t_orders.c.id == it.id,
+                    t_orders.c.tenant_id == tenant_id,
+                    t_orders.c.channel.is_(None) | t_orders.c.channel.in_(BUILTIN_ORDER_CHANNELS),
+                ).values(
                     status=it.status,
                     updated_at=case(
                         (t_orders.c.status.is_distinct_from(it.status), func.clock_timestamp()),

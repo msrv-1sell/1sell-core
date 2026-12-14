@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse, Response
 
 tenant_var: ContextVar[str] = ContextVar("tenant_id", default="default")
 STOREFRONT_MCP_PATH = "/mcp/storefront"
+PUBLIC_CHECKOUT_PATHS = ("/api/v1/checkout/providers", "/api/v1/checkout/shipping/quote")
 
 
 def get_tenant_id() -> str:
@@ -123,6 +124,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
             if (
                 path == STOREFRONT_MCP_PATH or path.startswith(STOREFRONT_PREFIXES) or is_buyer_order_request(request)
                 or is_storefront_checkout(request) or is_storefront_payment(request)
+                or path.rstrip("/") in PUBLIC_CHECKOUT_PATHS
             ):
                 tenant_id = await run_in_threadpool(storefront_tenant, request)
                 if tenant_id is None:

@@ -12,12 +12,13 @@ from ..admin import OPERATOR_PATHS
 from ..db import session_scope
 from ..repositories.api_keys import ApiKeysRepository
 from ..services.one_c_exchange import OPERATIONS, record_exchange
-from .tenant import STOREFRONT_MCP_PATH, integration_access_mode, is_storefront_checkout, is_storefront_payment
+from .tenant import PUBLIC_CHECKOUT_PATHS, STOREFRONT_MCP_PATH, integration_access_mode, is_storefront_checkout, is_storefront_payment
 
 
 SELLER_PREFIX = "/api/v1/seller"
 BILLING_PREFIX = "/internal/v1/billing"
 JOBS_PREFIX = "/internal/v1/jobs"
+INTEGRATION_ORDERS_PATH = "/api/v1/integrations/orders"
 
 
 def _load_keys() -> dict[str, str]:
@@ -67,12 +68,13 @@ def _active_binding(token: str):
 
 class AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+        path = request.url.path
+        bound_only = path.rstrip("/") == INTEGRATION_ORDERS_PATH
         mode = integration_access_mode()
         keys = _load_keys() if mode == "on-prem" else {}
-        if mode == "on-prem" and not keys:
+        if mode == "on-prem" and not keys and not bound_only:
             return await call_next(request)
 
-        path = request.url.path
         if (
             path.rstrip("/") in ("/healthz", "/readyz", "/metrics", "/docs", "/redoc", "/openapi.json", "/favicon.ico", "/mcp")
             or path.rstrip("/") in OPERATOR_PATHS
@@ -86,6 +88,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             or (mode == "saas" and is_storefront_payment(request))
             or path.startswith("/api/v1/cart")
             or path.startswith("/api/v1/meta/")
+            or path.rstrip("/") in PUBLIC_CHECKOUT_PATHS
             or path.startswith("/api/v1/utils/address/")
             or path.startswith("/internal/")
         ):
@@ -100,7 +103,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "missing_bearer"}})
         token = auth[7:]
         binding = None
-        if mode == "saas":
+        if mode == "saas" or bound_only:
             binding = await run_in_threadpool(_active_binding, token)
             if checkout and binding is None:
                 return await call_next(request)
@@ -109,7 +112,7 @@ class AuthMiddleware(BaseHTTPMiddleware):
             role = keys.get(token)
         if not role:
             return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "invalid_token"}})
-        if (mode == "saas" or required == "write") and role not in (required, "readwrite"):
+        if (mode == "saas" or bound_only or required == "write") and role not in (required, "readwrite"):
             return JSONResponse(status_code=403, content={"error": {"code": "forbidden", "message": "insufficient_role"}})
         request.state.integration_authorized = True
         if binding:

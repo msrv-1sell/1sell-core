@@ -161,8 +161,8 @@ def report(tenant_id: str, block: ReadBlock, query: SyncQuery, *, user_id: int |
             return ToolReport(block=block, records=rows)
         if block == "orders":
             rows = seller_operations.orders(tenant_id, user_id, limit=query.limit, channel=query.channel)
-            return ToolReport(block=block, records=[{key: row[key] for key in ("id", "status", "total", "channel", "created_at")}
-                                                   for row in rows])
+            fields = ("id", "status", "total", "channel", "created_at", "currency")
+            return ToolReport(block=block, records=[{key: row[key] for key in fields if key in row} for row in rows])
         if query.channel is not None and query.channel not in seller_sync.SYNC_CHANNELS:
             raise sellers.seller_error(422, "seller_sync_channel_invalid")
         return seller_sync.report(session, tenant_id, channel=query.channel)

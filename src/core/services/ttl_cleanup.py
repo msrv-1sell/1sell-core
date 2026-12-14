@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..repositories.tenants import maintenance_tenants
 from .agent_stock_cleanup import cleanup_agent_stock_once
+from .checkout_shipping import cleanup_shipping_quotes
 from . import payment_reconciliation
 
 
@@ -42,6 +43,12 @@ async def _cleanup_loop(stop_event: asyncio.Event) -> None:
                 for tenant_id in maintenance_tenants():
                     with session_scope(tenant_id=tenant_id) as s:
                         cleanup_carts_once(s, TTL_DAYS)
+                    if tenant_id is not None:
+                        try:
+                            with session_scope(tenant_id=tenant_id) as s:
+                                cleanup_shipping_quotes(s, tenant_id)
+                        except Exception:
+                            logger.warning("Shipping quote cleanup failed")
             except Exception:
                 pass
             next_cart_cleanup = monotonic() + INTERVAL_SECONDS

@@ -14,6 +14,7 @@ OPERATIONS = {
     ("POST", "/api/v1/prices:batch"): "prices",
     ("POST", "/api/v1/stocks:batch"): "stocks",
     ("GET", "/api/v1/orders"): "orders",
+    ("GET", "/api/v1/integrations/orders"): "orders",
     ("GET", "/api/v1/orders/export"): "orders_export",
     ("PATCH", "/api/v1/orders/statuses:batch"): "order_statuses",
 }

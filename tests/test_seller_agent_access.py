@@ -11,6 +11,7 @@ from src.core.api.seller_agent import SelectedTool, SuggestedAppearance
 from src.core.db import session_scope
 from src.core.media_config import media_config
 from src.core.services import assistant_model
+from src.core.services.order_channels import BUILTIN_ORDER_CHANNELS, additional_order_read_channels
 from src.core.tasks.cleanup import cleanup_orphaned_media
 import test_saas_self_service
 from test_saas_self_service import account, shop
@@ -149,6 +150,203 @@ def test_natural_language_cannot_override_allowed_tools(seller_stores, monkeypat
     assert client.post(root + "/ask", headers=staff, json={"text": "Покажи синхронизации"}).status_code == 403
     result = client.post(root + "/ask", headers=staff, json={"text": "Покажи товары"})
     assert result.status_code == 200 and result.json()["records"][0]["title"] == "SKU A"
+
+
+@pytest.fixture
+def external_orders(seller_stores):
+    _, a, b, *_ = seller_stores
+    tag = uuid4().hex[:12]
+    second = f"regional-{tag}"
+    ids = {channel: f"ext-{tag}-{channel}" for channel in ("example", second, *BUILTIN_ORDER_CHANNELS)}
+    foreign_id = f"ext-{tag}-foreign"
+    payment = f"ext-{tag}-payment"
+    now = datetime.now(timezone.utc)
+    with session_scope(tenant_id=a) as session:
+        rows = [
+            {"id": order_id, "tenant": a, "channel": channel, "created": now + timedelta(seconds=index),
+             "status": "packed" if channel == second else "paid"}
+            for index, (channel, order_id) in enumerate(ids.items())
+        ]
+        session.execute(text("""
+            INSERT INTO orders (tenant_id, id, status, channel, total, created_at, updated_at, guest_email)
+            VALUES (:tenant, :id, :status, :channel, 100.25, :created, :created, 'synthetic@example.test')
+        """), rows)
+        session.execute(text("""
+            INSERT INTO payments (id, tenant_id, order_id, amount, currency, provider, status)
+            VALUES (:id, :tenant, :order, 100.25, 'EUR', 'dev', 'succeeded')
+        """), {"id": payment, "tenant": a, "order": ids["example"]})
+    with session_scope(tenant_id=b) as session:
+        session.execute(text("""
+            INSERT INTO orders (tenant_id, id, status, channel, total, created_at)
+            VALUES (:tenant, :id, 'paid', 'example', 98, :created)
+        """), {"tenant": b, "id": foreign_id, "created": now})
+    try:
+        yield second, ids, foreign_id
+    finally:
+        with session_scope(tenant_id=a) as session:
+            session.execute(text("DELETE FROM payments WHERE id=:id AND tenant_id=:tenant"), {"id": payment, "tenant": a})
+
+
+def test_order_read_profile_validates_channels_and_cannot_reuse_deleted_grants(monkeypatch):
+    env = "SELLER_ORDER_READ_CHANNELS"
+    monkeypatch.setenv(env, '{"a":["example","acme-eu","example"],"b":["other"]}')
+    assert additional_order_read_channels("a") == ["acme-eu", "example"]
+    assert additional_order_read_channels("b") == ["other"]
+    assert additional_order_read_channels("missing") == []
+    for bad in ("not JSON", '["example"]', '{"a":"example"}', '{"a":["example",42]}',
+                '{"a":["example","web"]}', '{"a":["example","ozon-sandbox"]}',
+                '{"a":["example","Example"]}', '{"a":["example","name_with_underscore"]}',
+                '{"a":["example","z12345678901234567890123456789012"]}',
+                '{"a":["example"],"a":[]}'):
+        monkeypatch.setenv(env, bad)
+        assert additional_order_read_channels("a") == []
+    monkeypatch.setenv(env, '{"b":["other"]}')
+    assert additional_order_read_channels("a") == []
+    monkeypatch.delenv(env)
+    assert additional_order_read_channels("b") == []
+
+
+def test_extra_order_channels_are_scoped_across_cabinet_assistant_mcp_and_revocation(
+    seller_stores, external_orders, monkeypatch,
+):
+    client, a, b, owner_a, owner_b, staff, _ = seller_stores
+    second, ids, foreign_id = external_orders
+    shop_a, shop_b = [f"/api/v1/seller/shops/{tenant}" for tenant in (a, b)]
+    assistant = shop_a + "/assistant"
+    env = "SELLER_ORDER_READ_CHANNELS"
+    monkeypatch.delenv(env, raising=False)
+    forged = {**owner_a, "X-Tenant-Id": b, "X-Order-Read-Channels": "example",
+              "X-Connector-Permissions": "connector:example,orders.import"}
+    assert "order_read_channels" not in client.get(shop_a + "/access", headers=forged).json()
+    assert client.get(shop_a + "/orders", headers=forged, params={"channel": "example"}).status_code == 403
+    assert client.get(shop_a + "/orders/detail", headers=forged, params={"order_id": ids["example"]}).status_code == 404
+
+    monkeypatch.setenv(env, json.dumps({a: ["example", second]}))
+    for identity in (owner_a, staff):
+        response = client.get(shop_a + "/access", headers=identity, params={"operation": "orders.read"})
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        assert response.json()["order_read_channels"] == ["example", second]
+    assert client.get(shop_a + "/access", headers=owner_a).json()["order_read_channels"] == ["example", second]
+    assert "order_read_channels" not in client.get(shop_a + "/access", headers=owner_a,
+                                                    params={"operation": "integrations.manage"}).json()
+    assert "order_read_channels" not in client.get(shop_b + "/access", headers=owner_b).json()
+    assert client.get(shop_a + "/access", headers=owner_b).status_code == 403
+
+    def list_orders(shop, identity, **params):
+        response = client.get(shop + "/orders", headers=identity, params=params)
+        assert response.status_code == 200, response.text
+        return {row["id"]: row for row in response.json()}
+
+    def report(identity, **body):
+        return client.post(assistant + "/report/orders", headers=identity, json=body)
+
+    def direct(token, **arguments):
+        return mcp(client, token, "tools/call", {"name": "list_orders", "arguments": arguments})
+
+    orders = list_orders(shop_a, staff)
+    assert set(ids.values()) <= orders.keys()
+    assert orders[ids["example"]]["currency"] == "EUR"
+    assert orders[ids[second]]["currency"] is None
+    assert all("currency" not in orders[ids[channel]] for channel in BUILTIN_ORDER_CHANNELS)
+    assert foreign_id not in list_orders(shop_b, owner_b)
+    assert client.get(shop_a + "/orders", headers=owner_b, params={"channel": "example"}).status_code == 403
+    assert list_orders(shop_a, owner_a, channel=second) == {ids[second]: orders[ids[second]]}
+    for channel, currency in (("example", "EUR"), (second, None)):
+        detail = client.get(shop_a + "/orders/detail", headers=staff, params={"order_id": ids[channel]})
+        assert detail.status_code == 200 and detail.json()["currency"] == currency
+        exported = client.get(shop_a + "/orders/export", headers=owner_a,
+                              params={"channel": channel, "include_items": "true"})
+        assert exported.status_code == 200 and exported.json()["orders"][0]["currency"] == currency
+    assert client.get(shop_a + "/orders/export", headers=staff, params={"channel": "example"}).status_code == 403
+    assert client.get(shop_a + "/orders/detail", headers=owner_a, params={"order_id": foreign_id}).status_code == 404
+    assert report(owner_a, channel="example").status_code == 403
+    assert report(owner_a, channel="example", manifest={"permissions": ["orders.import"]}).status_code == 422
+    assert client.put(assistant, headers=owner_a, json={"blocks": ["orders", "sync", "sync_retry"]}).status_code == 200
+    issue = client.post(assistant + "/mcp-grants", headers=owner_a, json={"blocks": ["orders", "sync", "sync_retry"]})
+    assert issue.status_code == 201
+    token = issue.json()["token"]
+    assert client.post(assistant + "/mcp-grants", headers=owner_a, json={"blocks": ["connector:example"]}).status_code == 422
+    for channel, currency in (("example", "EUR"), (second, None)):
+        response = report(staff, channel=channel)
+        assert response.status_code == 200
+        row, = response.json()["records"]
+        assert row["id"] == ids[channel] and row["currency"] == currency
+        assert set(row) == {"id", "status", "total", "channel", "created_at", "currency"}
+        assert direct(token, channel=channel)["structuredContent"] == response.json()
+
+    monkeypatch.setenv("AI_ASSISTANT_PROVIDER_KEY", "synthetic-model-unused")
+    monkeypatch.setenv("AI_ASSISTANT_MODEL", "synthetic-model")
+    monkeypatch.setenv("SAAS_AI_FREE_TOKENS_PER_MONTH", "10000")
+
+    async def omitted_channel(_tenant, _model, _text, _instructions, _output):
+        return SelectedTool(block="orders", query=None, channel=None)
+
+    monkeypatch.setattr(assistant_model, "run_model", omitted_channel)
+    question = {"text": "Заказы channel=example"}
+    asked = client.post(assistant + "/ask", headers=owner_a, json=question)
+    assert asked.status_code == 200 and asked.json() == report(owner_a, channel="example").json()
+    assert mcp(client, token, "tools/call", {"name": "get_sync_status", "arguments": {"channel": "example"}})["isError"]
+    assert client.post(assistant + "/sync-retries/preview", headers=owner_a, json={"channel": "example"}).status_code == 422
+    assert client.get(shop_a + "/synchronizations/detail", headers=owner_a,
+                      params={"order_id": ids["example"], "channel": "example"}).status_code == 422
+
+    monkeypatch.setenv(env, json.dumps({a: [second]}))
+    assert client.post(assistant + "/ask", headers=owner_a, json=question).status_code == 403
+    assert client.get(shop_a + "/access", headers=owner_a).json()["order_read_channels"] == [second]
+    assert client.get(shop_a + "/orders", headers=owner_a, params={"channel": "example"}).status_code == 403
+    assert client.get(shop_a + "/orders/detail", headers=owner_a, params={"order_id": ids["example"]}).status_code == 404
+    assert client.get(shop_a + "/orders/export", headers=owner_a, params={"channel": "example"}).status_code == 403
+    assert report(owner_a, channel="example").status_code == 403 and direct(token, channel="example")["isError"]
+    unfiltered = list_orders(shop_a, owner_a)
+    assert ids["example"] not in unfiltered and ids[second] in unfiltered
+    unfiltered_export = client.get(shop_a + "/orders/export", headers=owner_a).json()["orders"]
+    assert {row["id"] for row in unfiltered_export} == unfiltered.keys()
+    unfiltered_report = report(owner_a, channel=None).json()
+    assert {row["id"] for row in unfiltered_report["records"]} == unfiltered.keys()
+    assert direct(token)["structuredContent"] == unfiltered_report
+    monkeypatch.delenv(env)
+    assert "order_read_channels" not in client.get(shop_a + "/access", headers=owner_a).json()
+    assert {ids[channel] for channel in BUILTIN_ORDER_CHANNELS} <= list_orders(shop_a, owner_a).keys()
+    assert ids[second] not in list_orders(shop_a, owner_a)
+    assert direct(token, channel=second)["isError"]
+
+
+def test_extra_order_channels_remain_read_only_in_both_patches(seller_stores, external_orders, monkeypatch):
+    client, a, _, owner, _, staff, one_c = seller_stores
+    second, ids, _ = external_orders
+    base = f"/api/v1/seller/shops/{a}/orders"
+    integration = {"Authorization": f"Bearer {one_c}"}
+    env = "SELLER_ORDER_READ_CHANNELS"
+    monkeypatch.setenv(env, json.dumps({a: ["example", second]}))
+
+    def timestamps():
+        with session_scope(tenant_id=a) as session:
+            return session.execute(text("""
+                SELECT id, status, updated_at FROM orders WHERE tenant_id=:tenant AND id=ANY(:ids) ORDER BY id
+            """), {"tenant": a, "ids": [ids["example"], ids[second]]}).all()
+
+    original = timestamps()
+    updates = [{"id": ids["example"], "status": "packed"}, {"id": ids[second], "status": "packed"}]
+    for active in (True, False):
+        if not active:
+            monkeypatch.delenv(env)
+        for item in updates:
+            assert client.patch(f"{base}/{item['id']}/fulfillment", headers=owner,
+                                json={"status": "packed"}).status_code == 404
+        response = client.patch("/api/v1/orders/statuses:batch", headers=integration, json=updates)
+        assert response.status_code == 200 and response.json() == {
+            "succeeded": 0, "failed": 2, "errors": [
+                {"index": i, "code": "not_found", "message": "order_not_found", "details": None} for i in range(2)
+            ],
+        }
+        assert timestamps() == original
+    assert client.patch("/api/v1/orders/marketplace-statuses:batch", headers=integration,
+                        json={"channel": "example", "items": updates[:1]}).status_code == 422
+    assert client.patch(f"{base}/{ids['ozon-sandbox']}/fulfillment", headers=staff,
+                        json={"status": "packed"}).status_code == 200
+    response = client.patch("/api/v1/orders/statuses:batch", headers=integration,
+                            json=[{"id": ids["web"], "status": "packed"}])
+    assert response.status_code == 200 and response.json()["succeeded"] == 1
 
 
 def test_sync_report_preserves_last_success_and_scopes_all_operations(seller_stores):

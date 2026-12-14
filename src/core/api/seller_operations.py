@@ -1,6 +1,7 @@
 """Tenant-scoped operations for the seller cabinet."""
 
 import json
+import re
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -24,7 +25,7 @@ from ..media_config import media_config
 from ..media_scope import lock_media_store, media_prefix, media_public_url, owns_media_key
 from ..mw.auth import SELLER_PREFIX
 from ..mw.tenant import integration_access_mode, managed_storefront_hostname, verified_domains
-from ..payments.checkout_config import resolve_checkout_payment
+from ..payments.checkout_config import resolve_checkout_payment, storefront_yookassa_status
 from ..payments.schemas import RefundSummary
 from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS, ConnectorJobsRepository
@@ -33,6 +34,8 @@ from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscre
 from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
 from ..services import hosting, seller_sync
+from ..services.checkout_shipping import ProviderStatus, cdek_configuration
+from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
     ROLE_OPERATIONS,
     lock_active_shop,
@@ -788,18 +791,51 @@ def edit_variant_gallery(tenant_id: TenantId, user_id: SellerUser, external_id: 
     return catalog_gallery(photos, tenant_id)
 
 
+def saved_currency(value: str | None) -> str | None:
+    return value if value and re.fullmatch(r"[A-Z]{3}", value) else None
+
+
+def add_external_order_currencies(session, tenant_id, rows):
+    external = [row for row in rows if row["channel"] is not None and row["channel"] not in BUILTIN_ORDER_CHANNELS]
+    if not external:
+        return
+    records = session.execute(text("""
+        SELECT o.id, COALESCE(reservation.currency, payment.currency)
+        FROM orders o
+        LEFT JOIN agent_stock_reservations reservation
+            ON reservation.tenant_id = o.tenant_id AND reservation.order_id = o.id
+        LEFT JOIN LATERAL (
+            SELECT currency FROM payments WHERE tenant_id = o.tenant_id AND order_id = o.id
+            ORDER BY created_at DESC, id DESC LIMIT 1
+        ) payment ON true
+        WHERE o.tenant_id = :tenant AND o.id = ANY(:ids)
+    """), {"tenant": tenant_id, "ids": [row["id"] for row in external]})
+    currencies = {order_id: currency for order_id, currency in records}
+    for row in external:
+        row["currency"] = saved_currency(currencies.get(row["id"]))
+
+
 @router.get("/{tenant_id}/orders")
 def orders(tenant_id: TenantId, user_id: SellerUser, limit: Page = 50, offset: Offset = 0,
            channel: OrderChannel | None = None):
     with seller_session(tenant_id, user_id, "orders.read") as session:
+        channels = allowed_order_read_channels(tenant_id, channel)
         rows = session.execute(text("""
             SELECT o.id, o.status, o.total, o.channel, o.created_at, d.shipping
             FROM orders AS o
             LEFT JOIN order_deliveries AS d ON d.tenant_id = o.tenant_id AND d.order_id = o.id
-            WHERE o.tenant_id = :tenant AND (CAST(:channel AS text) IS NULL OR o.channel = :channel)
+            WHERE o.tenant_id = :tenant AND (o.channel IS NULL OR o.channel = ANY(:channels))
+              AND (CAST(:channel AS text) IS NULL OR o.channel = :channel)
             ORDER BY o.created_at DESC, o.id DESC LIMIT :limit OFFSET :offset
-        """), {"tenant": tenant_id, "limit": limit, "offset": offset, "channel": channel}).mappings().all()
-        return [dict(row) for row in rows]
+        """), {"tenant": tenant_id, "limit": limit, "offset": offset,
+               "channel": channel, "channels": channels}).mappings().all()
+        orders = [dict(row) for row in rows]
+        for order in orders:
+            delivery = order["shipping"]
+            if isinstance(delivery, dict) and delivery.get("method") == "carrier":
+                order["shipping"] = carrier_shipping_details(delivery)
+        add_external_order_currencies(session, tenant_id, orders)
+        return orders
 
 
 class FulfillmentUpdate(BaseModel):
@@ -811,10 +847,12 @@ FULFILLMENT_PREDECESSOR = {"packed": "paid", "shipped": "packed", "delivered": "
 
 @router.patch("/{tenant_id}/orders/{order_id}/fulfillment")
 def update_fulfillment(tenant_id: TenantId, order_id: str, user_id: SellerUser, change: FulfillmentUpdate):
-    params = {"tenant": tenant_id, "id": order_id}
+    params = {"tenant": tenant_id, "id": order_id, "channels": list(BUILTIN_ORDER_CHANNELS)}
     with seller_session(tenant_id, user_id, "orders.write", write=True) as session:
         order = session.execute(text("""
-            SELECT status, channel FROM orders WHERE tenant_id = :tenant AND id = :id FOR UPDATE
+            SELECT status, channel FROM orders WHERE tenant_id = :tenant AND id = :id
+                AND (channel IS NULL OR channel = ANY(:channels))
+            FOR UPDATE
         """), params).one_or_none()
         if order is None:
             raise seller_error(404, "seller_order_not_found")
@@ -864,6 +902,27 @@ class SellerOrderShipping(BaseModel):
     fee: Decimal | None
 
 
+class SellerCarrierAddress(BaseModel):
+    display: str
+
+
+class SellerCarrierShipping(BaseModel):
+    method: Literal["carrier"]
+    address: SellerCarrierAddress
+    fee: Decimal
+    provider: Literal["cdek"]
+    pickup_point_code: str
+
+
+def carrier_shipping_details(delivery):
+    snapshot = {key: delivery.get(key) for key in ("method", "address", "fee", "provider", "pickup_point_code")}
+    address = snapshot["address"]
+    snapshot["address"] = {"display": address.get("display")} if isinstance(address, dict) else None
+    if not all(value is not None for value in snapshot.values()):
+        return None
+    return snapshot
+
+
 class SellerOrderDetail(BaseModel):
     id: str
     status: str
@@ -875,7 +934,7 @@ class SellerOrderDetail(BaseModel):
     payment_status: str | None
     guest_email: str | None
     guest_phone: str | None
-    shipping: SellerOrderShipping | None
+    shipping: SellerOrderShipping | SellerCarrierShipping | None
     items: list[SellerOrderItem]
     refund_summary: RefundSummary | None = None
 
@@ -883,6 +942,7 @@ class SellerOrderDetail(BaseModel):
 @router.get("/{tenant_id}/orders/detail", response_model=SellerOrderDetail)
 def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
     with seller_session(tenant_id, user_id, "orders.read") as session:
+        channels = allowed_order_read_channels(tenant_id)
         row = session.execute(text("""
             SELECT o.id, o.status, o.channel, o.total, o.created_at, o.updated_at,
                    o.guest_email, o.guest_phone, d.shipping, payment.status AS payment_status,
@@ -897,13 +957,15 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
                 WHERE tenant_id = o.tenant_id AND order_id = o.id
                 ORDER BY created_at DESC, id DESC LIMIT 1
             ) payment ON true
-            WHERE o.tenant_id = :tenant AND o.id = :id
-        """), {"tenant": tenant_id, "id": order_id}).mappings().one_or_none()
+            WHERE o.tenant_id = :tenant AND o.id = :id AND (o.channel IS NULL OR o.channel = ANY(:channels))
+        """), {"tenant": tenant_id, "id": order_id, "channels": channels}).mappings().one_or_none()
         if row is None:
             raise seller_error(404, "seller_order_not_found")
         delivery = row["shipping"]
         shipping = None
-        if isinstance(delivery, dict):
+        if isinstance(delivery, dict) and delivery.get("method") == "carrier":
+            shipping = carrier_shipping_details(delivery)
+        elif isinstance(delivery, dict):
             method, address, fee = delivery.get("method"), delivery.get("address"), delivery.get("fee")
             address = address.get("display") if isinstance(address, dict) else None
             try:
@@ -915,7 +977,7 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
                 "address": address if isinstance(address, str) else None,
                 "fee": amount if amount is not None and amount.is_finite() and amount >= 0 else None,
             }
-        currency = row["currency"] or ("RUB" if row["channel"] in MARKETPLACE_CHANNELS else None)
+        currency = saved_currency(row["currency"]) or ("RUB" if row["channel"] in MARKETPLACE_CHANNELS else None)
         refund_summary = get_refund_summary(
             session, tenant_id=tenant_id, order_id=order_id, payment_id=row["payment_id"],
         )
@@ -927,12 +989,17 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
 def export_orders(tenant_id: TenantId, user_id: SellerUser, limit: Page = 100, offset: Offset = 0,
                   channel: OrderChannel | None = None, include_items: bool = False):
     with seller_session(tenant_id, user_id, "data.export") as session:
+        require_membership(session, tenant_id, user_id, "orders.read")
+        channels = allowed_order_read_channels(tenant_id, channel)
         rows = session.execute(text("""
             SELECT id, status, total, channel, created_at, updated_at
-            FROM orders WHERE tenant_id = :tenant AND (CAST(:channel AS text) IS NULL OR channel = :channel)
+            FROM orders WHERE tenant_id = :tenant AND (channel IS NULL OR channel = ANY(:channels))
+                AND (CAST(:channel AS text) IS NULL OR channel = :channel)
             ORDER BY created_at DESC, id DESC LIMIT :limit OFFSET :offset
-        """), {"tenant": tenant_id, "limit": limit + 1, "offset": offset, "channel": channel}).mappings().all()
+        """), {"tenant": tenant_id, "limit": limit + 1, "offset": offset,
+               "channel": channel, "channels": channels}).mappings().all()
         orders = [dict(row) for row in rows[:limit]]
+        add_external_order_currencies(session, tenant_id, orders)
         if include_items:
             items = order_items(session, tenant_id, [row["id"] for row in orders])
             for row in orders:
@@ -989,6 +1056,26 @@ def domains(tenant_id: TenantId, user_id: SellerUser):
         if managed:
             domains.add(managed)
         return sorted(domains)
+
+
+class SellerCheckoutProvider(BaseModel):
+    id: Literal["yookassa", "cdek"]
+    status: ProviderStatus
+
+
+class SellerCheckoutProviders(BaseModel):
+    providers: list[SellerCheckoutProvider]
+
+
+@router.get("/{tenant_id}/checkout-providers", operation_id="getSellerCheckoutProviders",
+            response_model=SellerCheckoutProviders)
+def seller_checkout_providers(tenant_id: TenantId, user_id: SellerUser):
+    with seller_session(tenant_id, user_id, "integrations.manage"):
+        cdek_status, _ = cdek_configuration(tenant_id)
+        return SellerCheckoutProviders(providers=[
+            SellerCheckoutProvider(id="yookassa", status=storefront_yookassa_status(tenant_id)),
+            SellerCheckoutProvider(id="cdek", status=cdek_status),
+        ])
 
 
 class SalePublication(BaseModel):

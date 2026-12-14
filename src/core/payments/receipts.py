@@ -87,7 +87,7 @@ def reserve_receipt(session, config, *, tenant_id, order_id, payment_id, total, 
         })
     delivery_fee = session.scalar(text("""
         SELECT (shipping->>'fee')::numeric FROM order_deliveries
-        WHERE order_id = :order AND tenant_id = :tenant AND shipping->>'method' = 'delivery'
+        WHERE order_id = :order AND tenant_id = :tenant AND shipping->>'method' IN ('delivery', 'carrier')
     """), scope)
     if delivery_fee:
         if config.delivery_vat_code is None or len(items) == 80 or not delivery_fee.is_finite() or delivery_fee < 0:

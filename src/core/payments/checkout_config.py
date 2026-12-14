@@ -4,12 +4,15 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from typing import Literal
 
 import httpx
 
+from ..mw.tenant import integration_access_mode
 from .connectors import dev_payments_enabled, get_connector
 from .connectors.dev import DEV_PROVIDER_NAME
 from .connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME, YooKassaTestConnector
+from .connectors.yookassa_backend import yookassa_connector_type
 from .receipts import ReceiptConfig
 
 
@@ -45,7 +48,7 @@ def _configured_yookassa(
         or not isinstance(config.return_url, str)
     ):
         raise ValueError("payment_provider_unavailable")
-    return YooKassaTestConnector(
+    return yookassa_connector_type()(
         config.shop_id, os.getenv(config.secret_ref, ""), config.return_url, read_deadline=read_deadline,
     )
 
@@ -73,6 +76,23 @@ def _shop_profile(raw: str, tenant_id: str) -> CheckoutPaymentConfig:
     if "receipt" in profile:
         profile["receipt"] = ReceiptConfig.from_profile(profile["receipt"])
     return CheckoutPaymentConfig(**profile)
+
+
+def storefront_yookassa_status(tenant_id: str) -> Literal["disabled", "test", "misconfigured"]:
+    if integration_access_mode() != "saas":
+        return "disabled"
+    try:
+        raw = os.getenv("AGENT_TENANT_PAYMENT_CONFIG", "{}") or "{}"
+        profiles = json.loads(raw)
+        if not isinstance(profiles, dict):
+            return "misconfigured"
+        if tenant_id not in profiles or profiles[tenant_id] == {"provider": DEV_PROVIDER_NAME}:
+            return "disabled"
+        config = _shop_profile(raw, tenant_id)
+        _configured_yookassa(config)
+    except (ValueError, RecursionError):
+        return "misconfigured"
+    return "test"
 
 
 def resolve_storefront_payment(tenant_id: str, *, order_id: str, currency: str) -> CheckoutPaymentConfig:

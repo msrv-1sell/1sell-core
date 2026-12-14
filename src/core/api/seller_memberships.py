@@ -11,6 +11,7 @@ from ..db import session_scope
 from ..mw.auth import SELLER_PREFIX
 from ..repositories.access_tokens import AccessTokensRepository
 from ..services import seller_memberships as sellers
+from ..services.order_channels import additional_order_read_channels
 
 router = APIRouter(prefix=SELLER_PREFIX, tags=["seller"])
 seller_bearer = HTTPBearer(scheme_name="sellerLoginBearer", auto_error=False)
@@ -26,6 +27,7 @@ class Shop(BaseModel):
 
 class ShopAccess(Shop):
     operations: tuple[sellers.Operation, ...]
+    order_read_channels: list[str] | None = None
 
 
 class InvitationRequest(BaseModel):
@@ -62,11 +64,15 @@ def list_shops(user_id: SellerUser):
         return sellers.list_shops(session, user_id)
 
 
-@router.get("/shops/{tenant_id}/access", response_model=ShopAccess)
+@router.get("/shops/{tenant_id}/access", response_model=ShopAccess, response_model_exclude_none=True)
 def check_access(tenant_id: TenantId, user_id: SellerUser, operation: sellers.Operation | None = None):
     with session_scope(tenant_id=tenant_id) as session:
         shop = sellers.require_membership(session, tenant_id, user_id, operation)
-        return {**shop, "operations": sellers.ROLE_OPERATIONS[shop["role"]]}
+        operations = sellers.ROLE_OPERATIONS[shop["role"]]
+        channels = None
+        if operation in (None, "orders.read") and "orders.read" in operations:
+            channels = additional_order_read_channels(tenant_id) or None
+        return ShopAccess(**shop, operations=operations, order_read_channels=channels)
 
 
 @router.post("/shops/{tenant_id}/invitations", response_model=InvitationIssued, status_code=201)

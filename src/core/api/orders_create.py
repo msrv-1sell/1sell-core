@@ -24,6 +24,7 @@ from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
 from ..repositories.idempotency import IdempotencyRepository
 from ..repositories.user_addresses import UserAddressesRepository
 from ..mw.tenant import get_tenant_id, integration_access_mode
+from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
 
@@ -54,7 +55,9 @@ class OrderIn(BaseModel):
     guest_phone: str | None = Field(None, max_length=20)
     shipping_address_id: int | None = Field(default=None, ge=1)
     shipping: OrderShipping | None = None
-    fulfillment_method: Literal["delivery", "pickup"] | None = None
+    fulfillment_method: Literal["delivery", "pickup", "carrier"] | None = None
+    shipping_quote_id: str | None = Field(default=None, max_length=128)
+    pickup_point_code: str | None = Field(default=None, max_length=64)
     sale_terms_acceptance: SaleTermsAcceptance | None = None
 
 
@@ -193,14 +196,17 @@ def configured_shipping(terms, method, shipping, address_id, currency):
     return {**shipping, "method": "delivery", "fee": format(fee, ".2f")}, fee
 
 
-def _storefront_terms(session, tenant_id, items):
+def _storefront_quantities(items):
     quantities = {}
     for item in items:
         qty = Decimal(str(item.qty))
         if qty != qty.quantize(Decimal("0.001")):
             raise HTTPException(422, detail={"code": "invalid_quantity"})
         quantities[item.offer_id] = quantities.get(item.offer_id, Decimal(0)) + qty
+    return quantities
 
+
+def _storefront_terms(session, tenant_id, items, quantities):
     catalog = AgentCheckoutRepository(session, tenant_id)
     rows = {row.id: row for row in catalog.catalog_rows(quantities.keys(), [], lock=True)}
     currencies = set()
@@ -226,7 +232,7 @@ def _storefront_terms(session, tenant_id, items):
     total = sum(line["total"] for line in lines)
     if total > Decimal("9999999999.99"):
         raise HTTPException(422, detail={"code": "invalid_order_total"})
-    return lines, total, currencies.pop(), quantities
+    return lines, total, currencies.pop()
 
 
 def _storefront_user(session, request):
@@ -359,6 +365,14 @@ def create_order(
         integration_access_mode() == "saas"
         and getattr(request.state, "integration_tenant_id", None) is None
     )
+    carrier = payload.fulfillment_method == "carrier"
+    quote_fields = {"shipping_quote_id", "pickup_point_code"}
+    if carrier and not storefront:
+        raise HTTPException(422, detail={"code": "carrier_requires_storefront"})
+    if carrier and (payload.shipping is not None or payload.shipping_address_id is not None):
+        raise HTTPException(422, detail={"code": "carrier_has_shipping_address"})
+    if not carrier and (payload.shipping_quote_id is not None or payload.pickup_point_code is not None):
+        raise HTTPException(422, detail={"code": "unexpected_shipping_quote"})
     if storefront:
         response.headers["Cache-Control"] = "private, no-store"
     if idempotency_key and tenant_id != "default":
@@ -372,7 +386,7 @@ def create_order(
 
     request_hash = None
     if acceptance is not None and not storefront:
-        request_data = payload.model_dump(exclude={"sale_terms_acceptance", "fulfillment_method"})
+        request_data = payload.model_dump(exclude={"sale_terms_acceptance", "fulfillment_method", *quote_fields})
         request_data.update(version=acceptance.version, user_id=x_user_id)
         request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
 
@@ -385,7 +399,7 @@ def create_order(
                 if supplied_guest_session is not None and not re.fullmatch(r"[A-Za-z0-9_-]{43}", supplied_guest_session):
                     raise HTTPException(422, detail={"code": "guest_order_session_invalid", "message": "Invalid guest order session"})
             request_data = payload.model_dump(exclude={
-                "sale_terms_acceptance", "status", "channel", "total", "items", "fulfillment_method",
+                "sale_terms_acceptance", "status", "channel", "total", "items", "fulfillment_method", *quote_fields,
             })
             request_data.update(
                 version=acceptance.version if acceptance is not None else None,
@@ -394,6 +408,8 @@ def create_order(
             )
             if payload.fulfillment_method is not None:
                 request_data["fulfillment_method"] = payload.fulfillment_method
+            if carrier:
+                request_data.update(shipping_quote_id=payload.shipping_quote_id, pickup_point_code=payload.pickup_point_code)
             request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
         if idempotency_key:
             lock_key = json.dumps(["create_order", tenant_id, idempotency_key])
@@ -492,7 +508,12 @@ def create_order(
         if storefront:
             # Agent checkout takes the hosting lock before locking stock as well.
             lock_hosting(s, tenant_id)
-            items, final_total, currency, quantities = _storefront_terms(s, tenant_id, payload.items)
+            quantities = _storefront_quantities(payload.items)
+            if carrier:
+                carrier_delivery = shipping_for_order(
+                    s, tenant_id, terms, quantities, payload.shipping_quote_id, payload.pickup_point_code,
+                )
+            items, final_total, currency = _storefront_terms(s, tenant_id, payload.items, quantities)
         else:
             validation_result = _validate_offers_and_prices(s, payload.items)
             items = validation_result["items"]
@@ -526,9 +547,14 @@ def create_order(
                 }
 
         if storefront:
-            shipping, delivery_fee = configured_shipping(
-                terms, payload.fulfillment_method, shipping, payload.shipping_address_id, currency,
-            )
+            if carrier:
+                if currency != "RUB":
+                    raise HTTPException(422, detail={"code": "delivery_currency_mismatch"})
+                shipping, delivery_fee = carrier_delivery
+            else:
+                shipping, delivery_fee = configured_shipping(
+                    terms, payload.fulfillment_method, shipping, payload.shipping_address_id, currency,
+                )
             final_total += delivery_fee
             if final_total > Decimal("9999999999.99"):
                 raise HTTPException(422, detail={"code": "invalid_order_total"})

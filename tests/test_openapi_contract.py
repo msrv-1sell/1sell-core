@@ -48,6 +48,32 @@ def schema_ref(name):
     return {"$ref": f"#/components/schemas/{name}"}
 
 
+def test_erp_delta_contract_and_legacy_export_path(contract):
+    api = create_app().openapi()["paths"]
+    delta = operation(contract, "/integrations/orders", "get")
+    assert delta["operationId"] == api["/api/v1/integrations/orders"]["get"]["operationId"] == "listIntegrationOrders"
+    assert delta["security"] == [{"bearerAuth": []}]
+    assert delta["responses"].keys() == {"200", "400", "401", "403", "422", "503"}
+    params = {param["name"]: param["schema"] for param in delta["parameters"]}
+    assert set(params) == {"cursor", "updated_since", "limit"}
+    assert params["limit"] == {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}
+    assert response_schema(delta) == schema_ref("IntegrationOrdersPage")
+    schemas = contract["components"]["schemas"]
+    page = schemas["IntegrationOrdersPage"]
+    assert page["properties"]["next_cursor"]["nullable"]
+    assert set(page["required"]) == {"orders", "next_cursor", "watermark"}
+    order = schemas["IntegrationOrder"]
+    assert set(order["required"]) == {"id", "updated_at", "channel", "status", "items", "total", "currency"}
+    assert not order["additionalProperties"] and order["properties"]["currency"]["nullable"]
+    assert not schemas["IntegrationOrderItem"]["additionalProperties"]
+    assert set(schemas["IntegrationOrderItem"]["properties"]) == {"offer_id", "qty", "price"}
+
+    legacy = operation(contract, "/orders/export", "get")
+    assert legacy["operationId"] == "exportOrders"
+    assert "/api/v1/orders/export" in api and "/exports/orders" not in contract["paths"]
+    assert set(legacy["responses"]["200"]["headers"]) == {"X-Next-Cursor"}
+
+
 def test_order_contract_keeps_refund_summary_optional_and_payment_scoped(contract):
     schema = contract["components"]["schemas"]
     for path, methods, model in (
@@ -242,3 +268,30 @@ def test_validator_rejects_duplicate_operations(tmp_path):
     }))
     with pytest.raises(ContractError, match="Duplicate operationId"):
         validate_contract(source)
+
+
+def test_checkout_provider_contract_uses_public_storefront_and_existing_order_id(contract):
+    runtime = create_app().openapi()["paths"]
+    for path, method, operation_id, statuses, model in (
+        ("/checkout/providers", "get", "getCheckoutProviders", {"200", "404"}, "CheckoutProviders"),
+        ("/checkout/shipping/quote", "post", "quoteCheckoutShipping", {"200", "404", "422", "429", "503"},
+         "CheckoutShippingQuote"),
+        (SHOP + "/checkout-providers", "get", "getSellerCheckoutProviders", {"200", "401", "403"},
+         "SellerCheckoutProviders"),
+    ):
+        spec = operation(contract, path, method)
+        assert spec["operationId"] == runtime["/api/v1" + path][method]["operationId"] == operation_id
+        assert set(spec["responses"]) == statuses
+        assert response_schema(spec) == schema_ref(model)
+        assert spec["responses"]["200"]["headers"]["Cache-Control"]["schema"]["enum"] == ["no-store"]
+        assert spec["security"] == ([] if path.startswith("/checkout/") else [{"buyerBearer": []}])
+
+    create = operation(contract, "/orders", "post")
+    assert create["operationId"] == "createOrder" and "409" in create["responses"]
+    schema = contract["components"]["schemas"]
+    fields = schema["OrderCreateRequest"]["properties"]
+    assert fields["fulfillment_method"]["enum"] == ["delivery", "pickup", "carrier"]
+    assert {"shipping_quote_id", "pickup_point_code", "shipping", "shipping_address_id"} <= fields.keys()
+    assert schema["CheckoutProviders"]["properties"]["payment"]["enum"] == ["yookassa-test", None]
+    assert schema["CheckoutShippingQuote"]["properties"]["currency"]["enum"] == ["RUB"]
+    assert {"provider", "pickup_point_code"} <= schema["SellerOrderDetail"]["properties"]["shipping"]["properties"].keys()

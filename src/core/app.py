@@ -140,6 +140,9 @@ def create_app() -> FastAPI:
     except Exception as e:
         _handle_import_error("agent_checkout", e)
 
+    from .api.checkout_providers import router as checkout_providers_router
+    app.include_router(checkout_providers_router, prefix="/api/v1")
+
     # Заказы/экспорт
     try:
         from .api.orders_list import router as orders_router  # type: ignore
@@ -150,6 +153,8 @@ def create_app() -> FastAPI:
         app.include_router(orders_statuses_router, prefix="/api/v1")
         from .api.orders_export import router as orders_export_router  # type: ignore
         app.include_router(orders_export_router, prefix="/api/v1")
+        from .api.integration_orders import router as integration_orders_router
+        app.include_router(integration_orders_router, prefix="/api/v1")
         from .api.buyer_orders import router as buyer_orders_router
         app.include_router(buyer_orders_router, prefix="/api/v1")
         from .api.storefront_order_payment import router as storefront_order_payment_router

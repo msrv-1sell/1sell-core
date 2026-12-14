@@ -1,0 +1,116 @@
+"""Public test provider discovery and carrier estimate for a verified storefront."""
+
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated, Literal
+
+from fastapi import APIRouter
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from ..db import session_scope
+from ..mw.tenant import get_tenant_id
+from ..payments.checkout_config import storefront_yookassa_status
+from ..repositories.agent_checkout import AgentCheckoutRepository
+from ..services.checkout_shipping import (
+    MAX_PACKAGES,
+    CarrierQuote,
+    PositiveInt,
+    ShippingCity,
+    carrier_packages,
+    cdek_configuration,
+    claim_quote_attempt,
+    get_cdek_quote,
+    save_quote,
+    shipping_error,
+)
+from .sale_terms import SaleTermsRepository
+
+router = APIRouter(tags=["checkout"])
+
+
+class ShippingProvider(BaseModel):
+    id: Literal["cdek"] = "cdek"
+    cities: list[ShippingCity]
+
+
+class CheckoutProviders(BaseModel):
+    payment: Literal["yookassa-test"] | None
+    shipping: list[ShippingProvider]
+
+
+class ShippingItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    offer_id: Annotated[str, Field(min_length=1, max_length=64)]
+    qty: Annotated[Decimal, Field(ge=1, le=MAX_PACKAGES, multiple_of=1)]
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def require_number(cls, value):
+        if type(value) not in (int, float, Decimal):
+            raise ValueError("A numeric quantity is required")
+        return value
+
+
+class CheckoutShippingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["cdek"]
+    city_code: PositiveInt
+    items: list[ShippingItem] = Field(min_length=1, max_length=MAX_PACKAGES)
+
+
+class CheckoutShippingQuote(CarrierQuote):
+    provider: Literal["cdek"] = "cdek"
+    quote_id: str
+    expires_at: datetime
+
+
+@router.get("/checkout/providers", operation_id="getCheckoutProviders", response_model=CheckoutProviders)
+def checkout_providers() -> CheckoutProviders:
+    tenant_id = get_tenant_id()
+    payment = "yookassa-test" if storefront_yookassa_status(tenant_id) == "test" else None
+    _, config = cdek_configuration(tenant_id)
+    shipping = []
+    if config is not None:
+        with session_scope() as session:
+            terms = SaleTermsRepository(session, tenant_id).current(lock=False)
+        if terms is not None and terms.settings is not None:
+            shipping.append(ShippingProvider(cities=config.profile.cities))
+    return CheckoutProviders(payment=payment, shipping=shipping)
+
+
+@router.post("/checkout/shipping/quote", operation_id="quoteCheckoutShipping", response_model=CheckoutShippingQuote)
+def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
+    tenant_id = get_tenant_id()
+    status, config = cdek_configuration(tenant_id)
+    if config is None:
+        if status == "misconfigured":
+            raise shipping_error(503, "shipping_provider_unavailable")
+        raise shipping_error(422, "shipping_provider_disabled")
+    if payload.city_code not in {city.code for city in config.profile.cities}:
+        raise shipping_error(422, "shipping_city_unavailable")
+    quantities: dict[str, int] = {}
+    for item in payload.items:
+        quantities[item.offer_id] = quantities.get(item.offer_id, 0) + int(item.qty)
+    packages = carrier_packages(config, quantities)
+    with session_scope() as session:
+        terms = SaleTermsRepository(session, tenant_id).current(lock=False)
+        if terms is None or terms.settings is None:
+            raise shipping_error(422, "shipping_sale_terms_unavailable")
+        catalog = AgentCheckoutRepository(session, tenant_id)
+        rows = {row.id: row for row in catalog.catalog_rows(quantities.keys(), [])}
+        for offer_id, qty in quantities.items():
+            row = rows.get(offer_id)
+            if (row is None or row.currency != "RUB" or row.amount is None or not row.amount.is_finite()
+                    or row.amount < 0 or row.qty is None or not row.qty.is_finite() or row.qty < qty):
+                raise shipping_error(422, "shipping_item_unavailable")
+        claim_quote_attempt(session, tenant_id)
+
+    estimate = get_cdek_quote(config, payload.city_code, packages)
+    with session_scope() as session:
+        current = SaleTermsRepository(session, tenant_id).current()
+        _, current_config = cdek_configuration(tenant_id)
+        if (current is None or current.version != terms.version or current_config is None
+                or current_config.fingerprint != config.fingerprint):
+            raise shipping_error(422, "shipping_configuration_changed")
+        quote_id, expires_at = save_quote(session, tenant_id, current.version, config, payload.city_code, quantities, estimate)
+    return CheckoutShippingQuote(**estimate.model_dump(), quote_id=quote_id, expires_at=expires_at)

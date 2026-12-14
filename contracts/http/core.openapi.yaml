@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.37
+  version: 0.1.39
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -132,7 +132,9 @@ paths:
       operationId: createOrder
       summary: Создать заказ
       description: В режиме SaaS витрина использует проверенный домен и цены Core. Гостевой заказ допускается.
-        При активной оферте нужна её принятая версия. Один ключ идемпотентности возвращает исходный заказ.
+        При активной оферте нужна её принятая версия. Один ключ идемпотентности возвращает исходный заказ,
+        в том числе после истечения принятой котировки СДЭК. Для carrier передаются shipping_quote_id и pickup_point_code;
+        Core сверяет позиции, количество, условия магазина и пункт, рассчитывает итог по актуальным ценам и подписанной стоимости доставки.
       security:
         - {}
         - buyerBearer: []
@@ -158,7 +160,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/OrderCreated' }
         '409':
-          description: Конфликт версии оферты или ключа идемпотентности.
+          description: Конфликт оферты, ключа идемпотентности, котировки доставки или пункта выдачи.
         '422':
           description: Ошибка запроса или недоступный товар.
   /products:
@@ -217,6 +219,48 @@ paths:
                   sale_settings: { $ref: '#/components/schemas/ShopSaleSettings' }
         '404':
           description: Неизвестный домен витрины в режиме SaaS.
+  /checkout/providers:
+    get:
+      operationId: getCheckoutProviders
+      summary: Получить доступные тестовые способы оплаты и доставки магазина
+      security: []
+      responses:
+        '200':
+          description: Локальная конфигурация магазина. Без профилей payment равен null и shipping пуст.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckoutProviders' }
+        '404':
+          description: Неизвестный домен витрины в режиме SaaS.
+  /checkout/shipping/quote:
+    post:
+      operationId: quoteCheckoutShipping
+      summary: Рассчитать тестовую доставку СДЭК до пункта выдачи
+      description: Пункт выдачи, стоимость в RUB и срок относятся к этому магазину, составу заказа и текущей оферте. При истечении срока запросите новую котировку.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CheckoutShippingRequest' }
+      responses:
+        '200':
+          description: Краткосрочная подписанная котировка с доступными пунктами выдачи.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CheckoutShippingQuote' }
+        '404':
+          description: Неизвестный домен витрины в режиме SaaS.
+        '422':
+          description: Некорректные данные или недоступный тариф, город, товар либо пункт выдачи.
+        '429':
+          description: Исчерпан лимит расчётов для магазина.
+        '503':
+          description: Тестовый провайдер временно недоступен.
   /meta/appearance:
     get:
       operationId: getStorefrontAppearance
@@ -853,10 +897,62 @@ paths:
                 url: { type: string, format: uri }
       responses:
         '204': { description: Deleted }
-  /exports/orders:
+  /integrations/orders:
+    get:
+      operationId: listIntegrationOrders
+      summary: Дельта заказов для интеграций ERP
+      security:
+        - bearerAuth: []
+      description: >-
+        Требуется активный интеграционный Bearer-ключ read или readwrite,
+        привязанный к действующему магазину. Магазин определяется по ключу.
+        Выдача содержит только текущие версии заказов со временем обновления
+        и их сохранённые позиции, без сведений о покупателе. В начале прохода
+        Core фиксирует включительную верхнюю границу watermark в UTC.
+        Страницы идут по (updated_at, id) в порядке возрастания. Изменения
+        с updated_at позже watermark относятся к следующему проходу. Это
+        проход по текущим версиям, поэтому клиент сохраняет watermark только
+        после успешной последней страницы, начинает следующий проход с
+        перекрытием 2–5 минут и повторно применяет записи идемпотентно.
+      parameters:
+        - in: query
+          name: updated_since
+          schema: { type: string, format: date-time }
+          description: >-
+            Исключительная нижняя граница updated_at. RFC 3339 в UTC (Z или
+            +00:00), до шести знаков долей секунды. На первой странице можно
+            опустить для полного прохода. При передаче курсора можно опустить
+            или повторить неизменное значение.
+        - in: query
+          name: limit
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+        - in: query
+          name: cursor
+          schema: { type: string, maxLength: 1024 }
+          description: Непрозрачный next_cursor предыдущей страницы того же прохода и магазина.
+      responses:
+        '200':
+          description: Страница заказов, включая пустую
+          headers:
+            Cache-Control:
+              schema: { type: string }
+              description: Обслуживается с private, no-store.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/IntegrationOrdersPage' }
+        '400':
+          description: Неверная нижняя граница или неверный, изменённый либо чужой курсор
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '401': { description: Требуется действующий интеграционный ключ с привязкой к магазину }
+        '403': { description: До чтения заказов допускаются только роли read и readwrite }
+        '422': { description: Неверный limit }
+        '503': { description: Подписание курсоров не настроено на сервере }
+  /orders/export:
     get:
       operationId: exportOrders
-      summary: Export orders with cursor pagination
+      summary: Legacy order export in JSON or CSV
       parameters:
         - in: query
           name: format
@@ -866,16 +962,22 @@ paths:
           schema: { type: string }
         - in: query
           name: limit
-          schema: { type: integer, minimum: 1, maximum: 5000, default: 1000 }
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+        - in: query
+          name: updated_since
+          schema: { type: string, format: date-time }
+          description: Исключительная нижняя граница времени обновления.
+        - in: query
+          name: order_id
+          schema: { type: string, minLength: 1, maxLength: 64 }
+          description: Точное совпадение ID заказа.
       responses:
         '200':
           description: Exported data
           headers:
-            Content-Disposition:
+            X-Next-Cursor:
               schema: { type: string }
-              description: attachment filename for csv
-            X-Next-Updated-Since:
-              schema: { type: string, format: date-time }
+              description: Курсор следующей страницы в JSON при наличии следующих записей.
           content:
             application/json:
               schema:
@@ -2201,6 +2303,28 @@ paths:
         '401': { description: Требуется авторизация продавца }
         '403': { description: Нет права на чтение журнала }
         '422': { description: Некорректный фильтр }
+  /seller/shops/{tenant_id}/checkout-providers:
+    get:
+      operationId: getSellerCheckoutProviders
+      summary: Получить состояние настроек тестовых провайдеров магазина
+      description: Требуется integrations.manage. Проверяется локальная конфигурация магазина.
+      security:
+        - buyerBearer: []
+      parameters:
+        - in: path
+          name: tenant_id
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Состояние настроек ЮKassa и СДЭК.
+          headers:
+            Cache-Control: { schema: { type: string, enum: [no-store] } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerCheckoutProviders' }
+        '401': { description: Требуется сессия продавца. }
+        '403': { description: Нет права integrations.manage для магазина. }
   /seller/shops/{tenant_id}/orders/detail:
     get:
       operationId: getSellerOrderDetail
@@ -2590,6 +2714,82 @@ components:
                 fee: { type: string, description: Фиксированная стоимость в рублях }
                 description: { type: string, nullable: true }
             pickup: { type: string, nullable: true, description: Адрес самовывоза }
+    CheckoutProviders:
+      type: object
+      additionalProperties: false
+      required: [payment, shipping]
+      properties:
+        payment: { type: string, nullable: true, enum: [yookassa-test, null] }
+        shipping:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, cities]
+            properties:
+              id: { type: string, enum: [cdek] }
+              cities:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: false
+                  required: [code, name]
+                  properties:
+                    code: { type: integer, minimum: 1 }
+                    name: { type: string }
+    CheckoutShippingRequest:
+      type: object
+      additionalProperties: false
+      required: [provider, city_code, items]
+      properties:
+        provider: { type: string, enum: [cdek] }
+        city_code: { type: integer, minimum: 1 }
+        items:
+          type: array
+          minItems: 1
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [offer_id, qty]
+            properties:
+              offer_id: { type: string, minLength: 1, maxLength: 64 }
+              qty: { type: number, minimum: 1, maximum: 100, multipleOf: 1 }
+    CheckoutShippingQuote:
+      type: object
+      additionalProperties: false
+      required: [provider, quote_id, expires_at, fee, currency, min_days, max_days, points]
+      properties:
+        provider: { type: string, enum: [cdek] }
+        quote_id: { type: string, description: Непрозрачная котировка Core. }
+        expires_at: { type: string, format: date-time }
+        fee: { type: string, pattern: '^[0-9]+\.[0-9]{2}$' }
+        currency: { type: string, enum: [RUB] }
+        min_days: { type: integer, minimum: 0 }
+        max_days: { type: integer, minimum: 0 }
+        points:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [code, address]
+            properties:
+              code: { type: string, minLength: 1, maxLength: 64 }
+              address: { type: string, minLength: 1, maxLength: 512 }
+    SellerCheckoutProviders:
+      type: object
+      additionalProperties: false
+      required: [providers]
+      properties:
+        providers:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, status]
+            properties:
+              id: { type: string, enum: [yookassa, cdek] }
+              status: { type: string, enum: [disabled, test, misconfigured] }
     OrderCreateRequest:
       type: object
       required: [items]
@@ -2602,8 +2802,10 @@ components:
         guest_phone: { type: string, maxLength: 20 }
         fulfillment_method:
           type: string
-          enum: [delivery, pickup]
+          enum: [delivery, pickup, carrier]
           description: Обязателен на SaaS-витрине с опубликованными способами получения.
+        shipping_quote_id: { type: string, minLength: 1, description: Обязателен для carrier. }
+        pickup_point_code: { type: string, minLength: 1, maxLength: 64, description: Обязателен для carrier. }
         shipping_address_id: { type: integer, minimum: 1 }
         shipping:
           type: object
@@ -2832,9 +3034,18 @@ components:
           nullable: true
           required: [method, address, fee]
           properties:
-            method: { type: string, enum: [delivery, pickup, null], nullable: true }
-            address: { type: string, nullable: true }
+            method: { type: string, enum: [delivery, pickup, carrier, null], nullable: true }
+            address:
+              description: Объект пункта выдачи для carrier и прежняя строка для других способов.
+              oneOf:
+                - { type: string, nullable: true }
+                - type: object
+                  required: [display]
+                  properties:
+                    display: { type: string }
             fee: { type: string, nullable: true }
+            provider: { type: string, enum: [cdek] }
+            pickup_point_code: { type: string }
         items:
           type: array
           items:
@@ -2962,6 +3173,66 @@ components:
       $ref: '../schemas/dto/stock.yaml'
     OrderItem:
       $ref: '../schemas/dto/order_item.yaml'
+    IntegrationOrderItem:
+      type: object
+      additionalProperties: false
+      required: [offer_id, qty, price]
+      properties:
+        offer_id: { type: string }
+        qty:
+          type: string
+          pattern: '^-?[0-9]+\.[0-9]{3}$'
+          description: Сохранённое количество в единицах офера, три знака после точки.
+          example: '2.500'
+        price:
+          type: string
+          nullable: true
+          pattern: '^-?[0-9]+\.[0-9]{2}$'
+          description: Сохранённая цена единицы в валюте заказа. Null, если цена не сохранена.
+          example: '125.20'
+    IntegrationOrder:
+      type: object
+      additionalProperties: false
+      required: [id, updated_at, status, channel, total, currency, items]
+      properties:
+        id: { type: string }
+        updated_at: { type: string, format: date-time, description: Сохранённое время обновления в UTC. }
+        status: { type: string }
+        channel: { type: string, nullable: true }
+        total:
+          type: string
+          nullable: true
+          pattern: '^-?[0-9]+\.[0-9]{2}$'
+          description: Сохранённый итог заказа. Может включать доставку. Null, если итог не сохранён.
+          example: '350.50'
+        currency:
+          type: string
+          nullable: true
+          pattern: '^[A-Z]{3}$'
+          description: >-
+            Сохранённая валюта checkout из резерва или связанного агентского
+            предложения. Для заказа без такого снимка возвращается null.
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/IntegrationOrderItem' }
+    IntegrationOrdersPage:
+      type: object
+      additionalProperties: false
+      required: [orders, next_cursor, watermark]
+      properties:
+        orders:
+          type: array
+          maxItems: 1000
+          items: { $ref: '#/components/schemas/IntegrationOrder' }
+        next_cursor:
+          type: string
+          nullable: true
+          maxLength: 1024
+          description: Null на последней странице.
+        watermark:
+          type: string
+          format: date-time
+          description: Включительная верхняя граница UTC. Одинакова для всех страниц одного прохода.
     Order:
       $ref: '../schemas/dto/order.yaml'
     Channel:
