@@ -16,9 +16,11 @@ from sqlalchemy.orm import Session
 
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
+from ..mw.tenant import integration_access_mode
+from ..services import ai_packs
 from ..services.hosting import (
-    AiUsageTotals, HostingPeriodStatus, HostingPlan, ORDER_LIMITS, SKU_LIMITS, ai_usage, hosting_period_status, hosting_plan,
-    lock_hosting, order_usage, sku_usage, utc_month,
+    AiUsageTotals, HostingPeriodStatus, HostingPlan, ai_usage, hosting_period_status, hosting_plan,
+    lock_hosting, order_usage, resource_limits, sku_usage, utc_month,
 )
 
 router = APIRouter(
@@ -126,12 +128,13 @@ def get_tenant_billing(tenant_id: TenantId, credentials: BillingCredentials) -> 
     with session_scope(tenant_id=tenant_id) as session:
         plan, _ = hosting_plan(session, tenant_id, now)
         orders, agent_orders = order_usage(session, tenant_id, start, end)
+        order_limit, _ = resource_limits(session, tenant_id, plan)
     return TenantBilling(
         tenant_id=tenant_id,
         plan=plan,
         period=period,
         usage=OrderUsage(orders_created=orders, agent_orders_created=agent_orders),
-        orders_per_month_limit=ORDER_LIMITS[plan],
+        orders_per_month_limit=order_limit,
     )
 
 
@@ -210,6 +213,14 @@ class InvoiceIssue(BaseModel):
 class ReceiptConfirmation(BaseModel):
     bank_operation_id: BillingReference
     amount_kopecks: Kopecks
+    currency: Literal["RUB"] = "RUB"
+
+
+class PackReceiptConfirmation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bank_operation_id: BillingReference
+    amount_kopecks: ai_packs.PackKopecks
     currency: Literal["RUB"] = "RUB"
 
 
@@ -321,8 +332,29 @@ def confirm_hosting_receipt(
                    "invoice_id": invoice_id}).mappings().one()
             return invoice_response(paid)
     except IntegrityError as exc:
-        if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "uq_hosting_invoice_bank_operation":
-            raise HTTPException(409, detail={"code": "bank_operation_already_recorded"}) from exc
+        _reject_duplicate_bank_operation(exc)
+        raise
+
+
+def _reject_duplicate_bank_operation(exc: IntegrityError):
+    if getattr(getattr(exc.orig, "diag", None), "constraint_name", None) == "uq_hosting_invoice_bank_operation":
+        raise HTTPException(409, detail={"code": "bank_operation_already_recorded"}) from exc
+
+
+@router.post("/tenants/{tenant_id}/ai-pack-invoices/{invoice_id}/receipt", response_model=ai_packs.PackInvoice,
+             operation_id="confirmOperatorAiPackReceipt")
+def confirm_ai_pack_receipt(tenant_id: TenantId, invoice_id: UUID, receipt: PackReceiptConfirmation,
+                            credentials: BillingCredentials) -> ai_packs.PackInvoice:
+    require_operator(credentials)
+    if integration_access_mode() != "saas":
+        raise HTTPException(404, detail={"code": "invoice_not_found"})
+    try:
+        with session_scope(tenant_id=tenant_id) as session:
+            lock_hosting(session, tenant_id)
+            return ai_packs.confirm_receipt(session, tenant_id, invoice_id, int(receipt.amount_kopecks),
+                                           receipt.bank_operation_id)
+    except IntegrityError as exc:
+        _reject_duplicate_bank_operation(exc)
         raise
 
 
@@ -360,6 +392,7 @@ def get_hosting_lifecycle(tenant_id: TenantId, credentials: BillingCredentials) 
         lock_hosting(session, tenant_id)
         now = datetime.now(timezone.utc)
         plan, active = hosting_plan(session, tenant_id, now)
+        _, sku_limit = resource_limits(session, tenant_id, plan)
         params = {"tenant": tenant_id}
         invoices = session.execute(text("""
             SELECT invoice.*, count(orders.id) AS orders_created,
@@ -390,7 +423,7 @@ def get_hosting_lifecycle(tenant_id: TenantId, credentials: BillingCredentials) 
         """), params).mappings()
         return HostingLifecycle(
             tenant_id=tenant_id, plan=plan, active_invoice_id=active["id"] if active else None,
-            sku_count=sku_usage(session, tenant_id), sku_limit=SKU_LIMITS[plan],
+            sku_count=sku_usage(session, tenant_id), sku_limit=sku_limit,
             periods=periods, plan_assignments=[PlanChange(**row) for row in assignments],
             notifications=[HostingNotice(**row) for row in notifications],
         )

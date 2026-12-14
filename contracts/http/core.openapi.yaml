@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.42
+  version: 0.1.43
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -2210,6 +2210,81 @@ paths:
               schema: { $ref: '#/components/schemas/SellerHostingSummary' }
         '401': { description: Требуется авторизация продавца }
         '403': { description: Нет права billing.manage }
+  /seller/shops/{tenant_id}/hosting/invoices:
+    post:
+      operationId: createSellerProInvoice
+      summary: Выставить счёт Pro за месяц или год по точной котировке
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProHostingQuote' }
+      responses:
+        '201':
+          description: Созданный счёт или точный повтор
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerHostingInvoice' }
+        '401': { description: Требуется сессия продавца }
+        '403': { description: Требуется право владельца billing.manage }
+        '404': { description: Опция доступна только в SaaS }
+        '409': { description: Котировка изменилась или на этот период уже выставлен другой счёт }
+        '422': { description: Некорректная котировка }
+  /seller/shops/{tenant_id}/hosting/ai-pack-invoices:
+    post:
+      operationId: createSellerAiPackInvoice
+      summary: Выставить счёт на пакет токенов по точному предложению
+      security: [{ buyerBearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/SellerTenantId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateAiPackInvoice' }
+      responses:
+        '201':
+          description: Созданный счёт или точный повтор
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AiPackInvoice' }
+        '401': { description: Требуется сессия продавца }
+        '403': { description: Требуется право владельца billing.manage }
+        '409': { description: Продажи выключены, предложение устарело или request_id уже использован для других условий }
+        '422': { description: Некорректные данные счёта }
+  /internal/v1/billing/tenants/{tenant_id}/ai-pack-invoices/{invoice_id}/receipt:
+    servers: [{ url: / }]
+    post:
+      operationId: confirmOperatorAiPackReceipt
+      summary: Подтвердить оплату пакета по уникальной операции банка
+      security: [{ billingAdminBearer: [] }]
+      parameters:
+        - name: tenant_id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]*$' }
+        - name: invoice_id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AiPackReceiptConfirmation' }
+      responses:
+        '200':
+          description: Оплаченный счёт или точный повтор
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AiPackInvoice' }
+        '401': { description: Требуется токен оператора биллинга }
+        '404': { description: Счёт отсутствует в этом магазине или опция недоступна }
+        '409': { description: Не совпадает сумма, счёт уже оплачен другой операцией или операция банка уже учтена }
+        '422': { description: Некорректные данные оплаты }
   /internal/v1/billing/tenants/{tenant_id}/ai-usage:
     servers:
       - url: /
@@ -2810,24 +2885,20 @@ components:
         period_end: { type: string, format: date-time, nullable: true }
         invoices:
           type: array
-          items:
-            type: object
-            required: [external_number, plan, amount_kopecks, period_start, period_end, period_status]
-            properties:
-              external_number: { type: string }
-              plan: { type: string, enum: [free, pro, enterprise] }
-              amount_kopecks: { type: string }
-              period_start: { type: string, format: date-time }
-              period_end: { type: string, format: date-time }
-              period_status: { type: string, enum: [unpaid, scheduled, active, expired] }
+          items: { $ref: '#/components/schemas/SellerHostingInvoice' }
         pro_quote:
-          type: object
-          nullable: true
-          required: [amount_kopecks, period_start, period_end]
-          properties:
-            amount_kopecks: { type: string }
-            period_start: { type: string, format: date-time }
-            period_end: { type: string, format: date-time }
+          $ref: '#/components/schemas/NullableProHostingQuote'
+        pro_annual_quote:
+          $ref: '#/components/schemas/NullableProHostingQuote'
+        assistant_details:
+          $ref: '#/components/schemas/AssistantBudgetDetails'
+        ai_pack_offers:
+          type: array
+          items: { $ref: '#/components/schemas/AiPackOffer' }
+        ai_pack_invoices:
+          type: array
+          description: До 20 последних счетов магазина.
+          items: { $ref: '#/components/schemas/AiPackInvoice' }
         ai_usage:
           $ref: '#/components/schemas/AiUsageTotals'
         assistant_budget:
@@ -2838,6 +2909,80 @@ components:
             used: { type: string }
             reserved: { type: string }
             remaining: { type: string }
+    SellerHostingInvoice:
+      type: object
+      required: [external_number, plan, amount_kopecks, period_start, period_end, period_status]
+      properties:
+        external_number: { type: string }
+        plan: { type: string, enum: [free, pro, enterprise] }
+        amount_kopecks: { type: string }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+        period_status: { type: string, enum: [unpaid, scheduled, active, expired] }
+    ProHostingQuote:
+      type: object
+      additionalProperties: false
+      required: [amount_kopecks, period_start, period_end]
+      properties:
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+    NullableProHostingQuote:
+      type: object
+      nullable: true
+      required: [amount_kopecks, period_start, period_end]
+      properties:
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+        period_start: { type: string, format: date-time }
+        period_end: { type: string, format: date-time }
+    AssistantBudgetDetails:
+      type: object
+      required: [included_limit, included_remaining, pack_remaining, reservation_tokens, estimate_tokens, estimated_requests]
+      properties:
+        included_limit: { $ref: '#/components/schemas/TariffCounter' }
+        included_remaining: { $ref: '#/components/schemas/TariffCounter' }
+        pack_remaining: { $ref: '#/components/schemas/TariffCounter' }
+        reservation_tokens: { $ref: '#/components/schemas/TariffCounter' }
+        estimate_tokens: { $ref: '#/components/schemas/TariffCounter' }
+        estimated_requests: { $ref: '#/components/schemas/TariffCounter' }
+    TariffCounter: { type: string, pattern: '^[0-9]+$' }
+    AiPackOffer:
+      type: object
+      additionalProperties: false
+      required: [code, tokens, amount_kopecks]
+      properties:
+        code: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        tokens: { type: string, pattern: '^[1-9][0-9]{0,15}$' }
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+    CreateAiPackInvoice:
+      type: object
+      additionalProperties: false
+      required: [request_id, code, tokens, amount_kopecks]
+      properties:
+        request_id: { type: string, format: uuid }
+        code: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        tokens: { type: string, pattern: '^[1-9][0-9]{0,15}$' }
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+    AiPackInvoice:
+      type: object
+      additionalProperties: false
+      required: [id, external_number, code, tokens, amount_kopecks, status, paid_at]
+      properties:
+        id: { type: string, format: uuid }
+        external_number: { type: string }
+        code: { type: string, pattern: '^[a-z][a-z0-9-]{0,31}$' }
+        tokens: { type: string, pattern: '^[1-9][0-9]{0,15}$' }
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+        status: { type: string, enum: [issued, paid] }
+        paid_at: { type: string, format: date-time, nullable: true }
+    AiPackReceiptConfirmation:
+      type: object
+      additionalProperties: false
+      required: [bank_operation_id, amount_kopecks]
+      properties:
+        bank_operation_id: { type: string, minLength: 1, maxLength: 128 }
+        amount_kopecks: { type: string, pattern: '^[1-9][0-9]{0,11}$' }
+        currency: { type: string, enum: [RUB], default: RUB }
     OrderStatusUpdate:
       type: object
       required: [id, status]

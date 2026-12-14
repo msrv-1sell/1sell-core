@@ -1,5 +1,6 @@
-"""One read-only model turn for product selection on the demo storefront."""
+"""One read-only model turn for product selection on an enabled storefront."""
 
+from datetime import datetime, timezone
 import os
 from decimal import Decimal
 from typing import Annotated
@@ -8,9 +9,10 @@ from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, StringConstraints
 from starlette.concurrency import run_in_threadpool
 
+from ..db import session_scope
 from ..models.catalog import Specification
 from ..mw.tenant import get_tenant_id, integration_access_mode
-from ..services import assistant_model
+from ..services import assistant_model, hosting
 from ..utils.slug import normalize_slug
 from .catalog import get_product_detail, list_catalog_products
 
@@ -60,9 +62,16 @@ class SearchResult(BaseModel):
 
 
 def configured_model(tenant_id: str) -> str | None:
-    if integration_access_mode() != "saas" or tenant_id != os.getenv("AI_ASSISTANT_DEMO_TENANT"):
+    model = assistant_model.configured_model()
+    if model is None or integration_access_mode() != "saas":
         return None
-    return assistant_model.configured_model()
+    if hosting.is_demo_assistant(tenant_id):
+        return model
+    if os.getenv("SAAS_STOREFRONT_AI_ENABLED") != "1":
+        return None
+    with session_scope(tenant_id=tenant_id) as session:
+        plan, _ = hosting.hosting_plan(session, tenant_id, datetime.now(timezone.utc))
+        return model if hosting.ai_token_limit(plan, tenant_id) else None
 
 
 def attribute(values: dict[str, Specification | list[Specification]], *names: str) -> str | None:
@@ -122,9 +131,14 @@ def status(response: Response):
 async def search(data: SearchRequest, response: Response):
     response.headers["Cache-Control"] = "no-store"
     tenant_id = get_tenant_id()
-    model_name = configured_model(tenant_id)
+    model_name = await run_in_threadpool(configured_model, tenant_id)
     if not model_name:
         raise HTTPException(404, detail={"code": "assistant_unavailable"})
 
-    intent = await assistant_model.run_model(tenant_id, model_name, data.query, INSTRUCTIONS, SearchIntent)
+    try:
+        intent = await assistant_model.run_model(tenant_id, model_name, data.query, INSTRUCTIONS, SearchIntent)
+    except HTTPException as error:
+        if error.status_code != 429:
+            raise
+        raise HTTPException(429, detail={"code": "ai_token_limit_reached"}) from None
     return SearchResult(shopping=intent.shopping, items=await run_in_threadpool(recommendations, intent))

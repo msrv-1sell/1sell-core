@@ -89,7 +89,7 @@ def hosting_invoice_runtime_role(request, setup_test_database):
     """Exercise invoice RLS even when the synthetic database uses an admin login."""
     if request.node.path.name not in {
         "test_hosting_invoices.py", "test_saas_self_service.py", "test_seller_agent_access.py", "test_storefront_mcp.py",
-        "test_seller_sync_retry.py", "test_cdek_shipments.py",
+        "test_seller_sync_retry.py", "test_cdek_shipments.py", "test_saas_tariff_packs.py",
     }:
         yield
         return

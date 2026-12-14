@@ -71,6 +71,37 @@ def test_storefront_catalog_openapi(contract):
     assert "layout" not in appearance
 
 
+def test_saas_tariffs_and_ai_pack_contract(contract):
+    api = create_app().openapi()["paths"]
+    base = SHOP + "/hosting"
+    internal_receipt = "/internal/v1/billing/tenants/{tenant_id}/ai-pack-invoices/{invoice_id}/receipt"
+    for path, verb, op_id, security, prefix in (
+        (base, "get", "getSellerHostingSummary", None, "/api/v1"),
+        (base + "/invoices", "post", "createSellerProInvoice", "buyerBearer", "/api/v1"),
+        (base + "/ai-pack-invoices", "post", "createSellerAiPackInvoice", "buyerBearer", "/api/v1"),
+        (internal_receipt, "post", "confirmOperatorAiPackReceipt", "billingAdminBearer", ""),
+    ):
+        op = operation(contract, path, verb)
+        assert op["operationId"] == api[prefix + path][verb]["operationId"] == op_id
+        if security:
+            assert op["security"] == [{security: []}]
+    schemas = contract["components"]["schemas"]
+    hosting = schemas["SellerHostingSummary"]
+    additions = {"pro_annual_quote", "assistant_details", "ai_pack_offers", "ai_pack_invoices"}
+    assert additions <= hosting["properties"].keys() and additions.isdisjoint(hosting["required"])
+    assert hosting["properties"]["pro_quote"] == hosting["properties"]["pro_annual_quote"]
+    assert schemas["NullableProHostingQuote"]["nullable"]
+    assert schemas["TariffCounter"]["type"] == "string"
+    assert set(schemas["AssistantBudgetDetails"]["required"]) == {
+        "included_limit", "included_remaining", "pack_remaining", "reservation_tokens", "estimate_tokens",
+        "estimated_requests",
+    }
+    assert set(schemas["AiPackInvoice"]["required"]) == {
+        "id", "external_number", "code", "tokens", "amount_kopecks", "status", "paid_at",
+    }
+    assert schemas["AiPackReceiptConfirmation"]["properties"]["amount_kopecks"]["type"] == "string"
+
+
 def test_bundled_storefront_snapshot(tmp_path):
     snapshot = storefront_catalog.snapshot()
     assert snapshot["schema_version"] == 1

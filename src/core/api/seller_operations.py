@@ -33,7 +33,7 @@ from ..repositories.offer_batch import OfferBatchRepository
 from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscrepancies, list_discrepancies
 from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
-from ..services import hosting, seller_sync
+from ..services import ai_packs, hosting, seller_sync
 from ..services.checkout_shipping import ProviderStatus, cdek_configuration
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
@@ -66,14 +66,16 @@ VARIANT_AXIS_ALIASES = {alias: name for name, alias in VARIANT_AXES.items()}
 
 
 @contextmanager
-def seller_session(tenant_id, user_id, operation, *, write=False, lock_hosting=False):
+def seller_session(tenant_id, user_id, operation, *, write=False, lock_hosting=False, owner_only=False):
     with session_scope(tenant_id=tenant_id) as session:
         if lock_hosting:
             # Checkout also takes the hosting lock before locking inventory.
             hosting.lock_hosting(session, tenant_id)
         if write:
             lock_active_shop(session, tenant_id)
-        require_membership(session, tenant_id, user_id, operation)
+        membership = require_membership(session, tenant_id, user_id, operation)
+        if owner_only and membership["role"] != "owner":
+            raise seller_error(403, "seller_operation_forbidden")
         yield session
 
 
@@ -1137,6 +1139,15 @@ class AssistantTokenBudget(BaseModel):
     remaining: str
 
 
+class AssistantTokenDetails(BaseModel):
+    included_limit: hosting.AiCounter
+    included_remaining: hosting.AiCounter
+    pack_remaining: hosting.AiCounter
+    reservation_tokens: hosting.AiCounter
+    estimate_tokens: hosting.AiCounter
+    estimated_requests: hosting.AiCounter
+
+
 class SellerHostingSummary(BaseModel):
     plan: hosting.HostingPlan
     orders_count: int
@@ -1147,8 +1158,12 @@ class SellerHostingSummary(BaseModel):
     period_end: datetime | None
     invoices: list[SellerHostingInvoice]
     pro_quote: ProQuote | None
+    pro_annual_quote: ProQuote | None
     ai_usage: hosting.AiUsageTotals
     assistant_budget: AssistantTokenBudget
+    assistant_details: AssistantTokenDetails
+    ai_pack_offers: list[ai_packs.PackOffer]
+    ai_pack_invoices: list[ai_packs.PackInvoice]
 
 
 @router.get("/{tenant_id}/payment-discrepancies", response_model=PaymentDiscrepancies)
@@ -1166,15 +1181,18 @@ def payment_discrepancies(
         return list_discrepancies(session, tenant_id, state=state, order_id=order_id, limit=limit)
 
 
-@router.get("/{tenant_id}/hosting", response_model=SellerHostingSummary)
+@router.get("/{tenant_id}/hosting", response_model=SellerHostingSummary, operation_id="getSellerHostingSummary")
 def hosting_summary(tenant_id: TenantId, user_id: SellerUser):
     now = datetime.now(timezone.utc)
     with seller_session(tenant_id, user_id, "billing.manage") as session:
         plan, active_period = hosting.hosting_plan(session, tenant_id, now)
         period = hosting.utc_month(now)
         orders_count, agent_orders_count = hosting.order_usage(session, tenant_id, *period)
+        order_limit, sku_limit = hosting.resource_limits(session, tenant_id, plan)
         token_limit = hosting.ai_token_limit(plan, tenant_id)
-        used_tokens, reserved_tokens = hosting.ai_token_usage(session, tenant_id, *period)
+        budget = hosting.ai_budget_usage(session, tenant_id, *period, included_limit=token_limit)
+        remaining = budget.remaining(token_limit, tenant_id)
+        spare = remaining - hosting.RESERVATION_TOKENS
         invoices = session.execute(text("""
             SELECT external_number, plan, CAST(amount_kopecks AS text) AS amount_kopecks,
                    period_start, period_end, paid_at
@@ -1187,21 +1205,30 @@ def hosting_summary(tenant_id: TenantId, user_id: SellerUser):
             "plan": plan,
             "orders_count": orders_count,
             "agent_orders_count": agent_orders_count,
-            "orders_limit": hosting.ORDER_LIMITS[plan],
+            "orders_limit": order_limit,
             "sku_count": hosting.sku_usage(session, tenant_id),
-            "sku_limit": hosting.SKU_LIMITS[plan],
+            "sku_limit": sku_limit,
             "period_end": active_period["period_end"] if active_period else None,
             "invoices": [{**row, "period_status": hosting.hosting_period_status(row, now)} for row in invoices],
             "pro_quote": hosting.pro_quote(session, tenant_id, now),
+            "pro_annual_quote": hosting.pro_quote(session, tenant_id, now, annual=True),
             "ai_usage": hosting.ai_usage(session, tenant_id, *period),
             "assistant_budget": AssistantTokenBudget(
-                limit=str(token_limit), used=str(used_tokens), reserved=str(reserved_tokens),
-                remaining=str(max(token_limit - used_tokens - reserved_tokens, 0)),
+                limit=str(token_limit), used=str(budget.used), reserved=str(budget.reserved), remaining=str(remaining),
             ),
+            "assistant_details": AssistantTokenDetails(
+                included_limit=str(token_limit), included_remaining=str(budget.included_remaining(token_limit)),
+                pack_remaining=str(budget.pack_remaining), reservation_tokens=str(hosting.RESERVATION_TOKENS),
+                estimate_tokens=str(hosting.ESTIMATE_TOKENS),
+                estimated_requests=str(1 + spare // hosting.ESTIMATE_TOKENS if spare >= 0 else 0),
+            ),
+            "ai_pack_offers": ai_packs.pack_offers(tenant_id),
+            "ai_pack_invoices": ai_packs.invoice_history(session, tenant_id),
         }
 
 
-@router.post("/{tenant_id}/hosting/invoices", response_model=SellerHostingInvoice, status_code=201)
+@router.post("/{tenant_id}/hosting/invoices", response_model=SellerHostingInvoice, status_code=201,
+             operation_id="createSellerProInvoice")
 def create_pro_invoice(tenant_id: TenantId, user_id: SellerUser, quote: ProQuote):
     if integration_access_mode() != "saas":
         raise seller_error(404, "seller_pro_unavailable")
@@ -1211,14 +1238,16 @@ def create_pro_invoice(tenant_id: TenantId, user_id: SellerUser, quote: ProQuote
         "tenant": tenant_id, "number": number, "amount": int(quote.amount_kopecks),
         "start": period_start, "end": quote.period_end,
     }
-    with seller_session(tenant_id, user_id, "billing.manage", write=True, lock_hosting=True) as session:
+    with seller_session(tenant_id, user_id, "billing.manage", write=True, lock_hosting=True, owner_only=True) as session:
         now = datetime.now(timezone.utc)
         row = session.execute(text("""
             SELECT external_number, plan, amount_kopecks, period_start, period_end, paid_at
             FROM hosting_invoices WHERE tenant_id = :tenant AND external_number = :number
         """), params).mappings().one_or_none()
         if row is None:
-            if hosting.pro_quote(session, tenant_id, now) != quote.model_dump():
+            terms = quote.model_dump()
+            if (hosting.pro_quote(session, tenant_id, now) != terms
+                    and hosting.pro_quote(session, tenant_id, now, annual=True) != terms):
                 raise seller_error(409, "seller_pro_quote_changed")
             row = session.execute(text("""
                 INSERT INTO hosting_invoices (id, tenant_id, external_number, plan, amount_kopecks, period_start, period_end)
@@ -1231,6 +1260,13 @@ def create_pro_invoice(tenant_id: TenantId, user_id: SellerUser, quote: ProQuote
             raise seller_error(409, "seller_pro_quote_changed")
         return {**row, "amount_kopecks": str(row["amount_kopecks"]),
                 "period_status": hosting.hosting_period_status(row, now)}
+
+
+@router.post("/{tenant_id}/hosting/ai-pack-invoices", response_model=ai_packs.PackInvoice, status_code=201,
+             operation_id="createSellerAiPackInvoice")
+def create_ai_pack_invoice(tenant_id: TenantId, user_id: SellerUser, invoice: ai_packs.CreatePackInvoice):
+    with seller_session(tenant_id, user_id, "billing.manage", write=True, lock_hosting=True, owner_only=True) as session:
+        return ai_packs.issue_invoice(session, tenant_id, invoice)
 
 
 @router.post("/{tenant_id}/payment-profile/check")

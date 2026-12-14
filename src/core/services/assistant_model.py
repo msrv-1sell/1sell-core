@@ -16,10 +16,9 @@ from ..api.ai_budget import (
     MAX_GITSELL_AMOUNT, ReservationRequest, SettlementRequest,
     reserve_budget, settle_budget, settle_model_usage,
 )
-from .hosting import MAX_AI_TOKENS
+from .hosting import MAX_AI_TOKENS, RESERVATION_TOKENS
 
 logger = logging.getLogger(__name__)
-RESERVATION_TOKENS = 3000
 MAX_OUTPUT_TOKENS = 380
 Output = TypeVar("Output", bound=BaseModel)
 

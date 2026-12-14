@@ -14,7 +14,8 @@ from sqlalchemy import text
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
 from ..mw.tenant import integration_access_mode
-from ..services.hosting import MAX_AI_TOKENS, ai_token_limit, ai_token_usage, hosting_plan, lock_hosting, utc_month
+from ..services import ai_packs
+from ..services.hosting import MAX_AI_TOKENS, ai_budget_usage, ai_token_limit, hosting_plan, lock_hosting, utc_month
 from .billing import TenantId
 
 runtime_bearer = HTTPBearer(scheme_name="AiAssistantRuntimeToken", auto_error=False)
@@ -63,7 +64,7 @@ class ReservationState(BaseModel):
 def read_event(session, tenant_id: str, event_id: UUID):
     return session.execute(text("""
         SELECT event_id, occurred_at, reserved_tokens, settled_at, tokens, cost_microrubles,
-               gitsell_credits, gitsell_microrubles_per_credit, cost_known
+               gitsell_credits, gitsell_microrubles_per_credit, cost_known, included_limit_at_reservation
         FROM ai_usage_events WHERE tenant_id = :tenant AND event_id = :event
     """), {"tenant": tenant_id, "event": event_id}).mappings().one_or_none()
 
@@ -100,17 +101,18 @@ def reserve_budget(
         limit = ai_token_limit(plan, tenant_id)
         if limit == 0:
             raise HTTPException(403, detail={"code": "ai_budget_unavailable"})
-        used, open_tokens = ai_token_usage(session, tenant_id, *utc_month(now))
-        remaining = max(limit - used - open_tokens, 0)
+        budget = ai_budget_usage(session, tenant_id, *utc_month(now), included_limit=limit)
+        remaining = budget.remaining(limit, tenant_id)
         if data.max_tokens > remaining:
             raise HTTPException(429, detail={"code": "ai_token_limit_reached", "remaining_tokens": str(remaining)})
         session.execute(text("""
             INSERT INTO ai_usage_events (
                 tenant_id, event_id, occurred_at, reserved_tokens, tokens,
-                cost_microrubles, gitsell_microrubles_per_credit
+                cost_microrubles, gitsell_microrubles_per_credit, included_limit_at_reservation, pack_reserved_tokens
             )
-            VALUES (:tenant, :event, :now, :max_tokens, 0, 0, :credit_price)
-        """), {**params, "now": now})
+            VALUES (:tenant, :event, :now, :max_tokens, 0, 0, :credit_price, :limit, :pack_reserved)
+        """), {**params, "now": now, "limit": limit,
+                 "pack_reserved": max(data.max_tokens - budget.included_remaining(limit), 0)})
     return ReservationState(event_id=data.event_id, reserved_at=now, max_tokens=data.max_tokens,
                             may_call_model=True, status="reserved")
 
@@ -148,12 +150,17 @@ def _settle(
         if gitsell_credits is not None:
             cost_microrubles = _gitsell_cost(gitsell_credits, existing["gitsell_microrubles_per_credit"])
         if existing["settled_at"] is None:
+            allocation = ai_packs.settlement_allocation(session, tenant_id, existing, tokens)
             session.execute(text("""
                 UPDATE ai_usage_events SET tokens = :tokens, cost_microrubles = :cost, cost_known = :known,
-                    gitsell_credits = :credits, settled_at = now()
+                    gitsell_credits = :credits, settled_at = now(), pack_consumed_tokens = :pack_consumed
                 WHERE tenant_id = :tenant AND event_id = :event
             """), {"tenant": tenant_id, "event": event_id, "tokens": tokens, "cost": cost_microrubles or 0,
-                   "known": cost_microrubles is not None, "credits": gitsell_credits})
+                   "known": cost_microrubles is not None, "credits": gitsell_credits,
+                   "pack_consumed": allocation[0] if allocation else None})
+            if allocation is not None:
+                _, included_available, cohort = allocation
+                ai_packs.rebalance_open_holds(session, cohort, included_available)
         elif (existing["tokens"], _reported_cost(existing), existing["gitsell_credits"]) != (
             tokens, cost_microrubles, gitsell_credits,
         ):
