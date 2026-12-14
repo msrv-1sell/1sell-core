@@ -56,7 +56,7 @@ def _candidates(tenant: str, sweep: Sweep, limit: int):
     with session_scope(tenant_id=tenant, bind=_engine) as session:
         return session.execute(text("""
             WITH known_payments AS (
-                SELECT p.id, p.order_id, p.currency, p.status, p.created_at, o.channel
+                SELECT p.id, p.order_id, p.currency, p.amount, p.status, p.created_at, o.channel
                 FROM payments AS p
                 JOIN orders AS o ON (o.tenant_id, o.id) = (p.tenant_id, p.order_id)
                 WHERE p.tenant_id = :tenant AND p.provider = :provider
@@ -68,8 +68,10 @@ def _candidates(tenant: str, sweep: Sweep, limit: int):
                 UNION ALL
                 SELECT 'refund', r.id, p.id, p.order_id, p.channel, r.created_at
                 FROM known_payments AS p JOIN payment_refunds AS r ON r.payment_id = p.id AND r.currency = p.currency
-                WHERE p.status = 'succeeded' AND r.status = 'pending' AND r.retry_deadline IS NOT NULL
-                  AND nullif(r.provider_refund_id, '') IS NOT NULL
+                WHERE r.retry_deadline IS NOT NULL AND nullif(r.provider_refund_id, '') IS NOT NULL
+                  AND ((p.status = 'succeeded' AND r.status = 'pending')
+                    OR (p.status = 'refunded' AND r.status = 'succeeded' AND r.amount = p.amount
+                        AND r.payload->>'receipt_registration' = 'pending'))
                 UNION ALL
                 SELECT 'receipt', p.id, p.id, p.order_id, p.channel, p.created_at
                 FROM known_payments AS p JOIN yookassa_payment_receipts AS r

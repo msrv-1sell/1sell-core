@@ -58,6 +58,9 @@ class OrderIn(BaseModel):
     fulfillment_method: Literal["delivery", "pickup", "carrier"] | None = None
     shipping_quote_id: str | None = Field(default=None, max_length=128)
     pickup_point_code: str | None = Field(default=None, max_length=64)
+    recipient_name: str | None = Field(default=None, min_length=1, max_length=255, repr=False)
+    recipient_phone: str | None = Field(default=None, max_length=16, repr=False)
+    recipient_address: str | None = Field(default=None, min_length=1, max_length=255, repr=False)
     sale_terms_acceptance: SaleTermsAcceptance | None = None
 
 
@@ -366,12 +369,14 @@ def create_order(
         and getattr(request.state, "integration_tenant_id", None) is None
     )
     carrier = payload.fulfillment_method == "carrier"
-    quote_fields = {"shipping_quote_id", "pickup_point_code"}
+    recipient = {field: getattr(payload, field) for field in ("recipient_name", "recipient_phone", "recipient_address")
+                 if getattr(payload, field) is not None}
+    quote_fields = {"shipping_quote_id", "pickup_point_code", "recipient_name", "recipient_phone", "recipient_address"}
     if carrier and not storefront:
         raise HTTPException(422, detail={"code": "carrier_requires_storefront"})
     if carrier and (payload.shipping is not None or payload.shipping_address_id is not None):
         raise HTTPException(422, detail={"code": "carrier_has_shipping_address"})
-    if not carrier and (payload.shipping_quote_id is not None or payload.pickup_point_code is not None):
+    if not carrier and (recipient or payload.shipping_quote_id is not None or payload.pickup_point_code is not None):
         raise HTTPException(422, detail={"code": "unexpected_shipping_quote"})
     if storefront:
         response.headers["Cache-Control"] = "private, no-store"
@@ -409,7 +414,7 @@ def create_order(
             if payload.fulfillment_method is not None:
                 request_data["fulfillment_method"] = payload.fulfillment_method
             if carrier:
-                request_data.update(shipping_quote_id=payload.shipping_quote_id, pickup_point_code=payload.pickup_point_code)
+                request_data.update(shipping_quote_id=payload.shipping_quote_id, pickup_point_code=payload.pickup_point_code, **recipient)
             request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
         if idempotency_key:
             lock_key = json.dumps(["create_order", tenant_id, idempotency_key])
@@ -512,6 +517,8 @@ def create_order(
             if carrier:
                 carrier_delivery = shipping_for_order(
                     s, tenant_id, terms, quantities, payload.shipping_quote_id, payload.pickup_point_code,
+                    order_id=order_id, recipient_name=payload.recipient_name, recipient_phone=payload.recipient_phone,
+                    recipient_address=payload.recipient_address,
                 )
             items, final_total, currency = _storefront_terms(s, tenant_id, payload.items, quantities)
         else:

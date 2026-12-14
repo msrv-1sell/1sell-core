@@ -911,13 +911,16 @@ class SellerCarrierShipping(BaseModel):
     address: SellerCarrierAddress
     fee: Decimal
     provider: Literal["cdek"]
-    pickup_point_code: str
+    pickup_point_code: str | None = None
 
 
 def carrier_shipping_details(delivery):
     snapshot = {key: delivery.get(key) for key in ("method", "address", "fee", "provider", "pickup_point_code")}
     address = snapshot["address"]
     snapshot["address"] = {"display": address.get("display")} if isinstance(address, dict) else None
+    if delivery.get("tariff_code") in (137, 139):
+        snapshot.pop("pickup_point_code", None)
+        snapshot["address"] = {"display": "Курьерская доставка"}
     if not all(value is not None for value in snapshot.values()):
         return None
     return snapshot

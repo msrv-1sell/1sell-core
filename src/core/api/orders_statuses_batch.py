@@ -1,21 +1,39 @@
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Annotated, Any, Dict, List, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import MetaData, Table, case, func, text, update
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from sqlalchemy import text
 
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS
+from .integration_orders import _parse_utc
 
 
 class OrderStatusUpdate(BaseModel):
     id: str
     status: str
     tracking: str | None = None
+    expected_updated_at: datetime | SkipJsonSchema[None] = None
+
+    @field_validator("expected_updated_at", mode="before")
+    @classmethod
+    def validate_order_version(cls, value):
+        # Only omission opts out. Never silently round a timestamp or accept null.
+        return _parse_utc(value)
+
+    @model_validator(mode="after")
+    def validate_conditional_status(self):
+        if self.expected_updated_at is not None and (
+            not self.status.strip() or len(self.status) > 32 or not self.status.isprintable()
+        ):
+            raise ValueError("A conditional update requires a non-blank status of at most 32 printable characters")
+        return self
 
 
 class BatchError(BaseModel):
@@ -126,36 +144,41 @@ def marketplace_statuses_batch(batch: MarketplaceStatusBatch):
     "/orders/statuses:batch",
     summary="Batch update order statuses / Пакетное обновление статусов",
     description=(
-        "English: Updates statuses of multiple orders. Not-found items are returned in errors.\n\n"
-        "Русский: Обновляет статусы нескольких заказов. Отсутствующие заказы возвращаются в errors."
+        "An optional expected_updated_at checks the order version under a row lock. "
+        "Already applied statuses succeed without a write. Per-item errors include not_found and version_conflict."
     ),
     responses={200: {"description": "Batch result"}},
 )
 def orders_statuses_batch(items: List[OrderStatusUpdate]) -> Dict[str, Any]:
-    md = MetaData()
-    succeeded = 0
     errors: List[BatchError] = []
     tenant_id = get_tenant_id()
-    with session_scope(tenant_id=tenant_id) as s:
-        t_orders = Table("orders", md, autoload_with=s.connection())
-        for idx, it in enumerate(items):
-            res = s.execute(
-                update(t_orders).where(
-                    t_orders.c.id == it.id,
-                    t_orders.c.tenant_id == tenant_id,
-                    t_orders.c.channel.is_(None) | t_orders.c.channel.in_(BUILTIN_ORDER_CHANNELS),
-                ).values(
-                    status=it.status,
-                    updated_at=case(
-                        (t_orders.c.status.is_distinct_from(it.status), func.clock_timestamp()),
-                        else_=t_orders.c.updated_at,
-                    ),
-                )
-            )
-            if res.rowcount == 0:
+    with session_scope(tenant_id=tenant_id) as session:
+        # Lock only writable orders in stable order, even for overlapping reversed batches.
+        rows = session.execute(text("""
+            SELECT id, status, updated_at FROM orders
+            WHERE tenant_id=:tenant AND id=ANY(:ids)
+              AND (channel IS NULL OR channel=ANY(:channels))
+            ORDER BY id FOR UPDATE
+        """), {"tenant": tenant_id, "ids": list({item.id for item in items}),
+               "channels": list(BUILTIN_ORDER_CHANNELS)})
+        versions = {row.id: (row.status, row.updated_at) for row in rows}
+        for idx, item in enumerate(items):
+            if item.id not in versions:
                 errors.append(BatchError(index=idx, code="not_found", message="order_not_found"))
-            else:
-                succeeded += 1
-    return BatchResult(succeeded=succeeded, failed=len(errors), errors=errors or None).model_dump()
-
-
+                continue
+            status, updated_at = versions[item.id]
+            if status == item.status:
+                continue
+            if item.expected_updated_at is not None and item.expected_updated_at != updated_at:
+                errors.append(BatchError(index=idx, code="version_conflict", message="order_version_conflict"))
+                continue
+            # The preceding lock is held until commit. Keep a second occurrence
+            # of the same ID in this batch consistent with the first update.
+            changed = session.execute(text("""
+                UPDATE orders SET status=:status,
+                    updated_at=GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+                WHERE tenant_id=:tenant AND id=:id
+                RETURNING updated_at
+            """), {"tenant": tenant_id, "id": item.id, "status": item.status}).scalar_one()
+            versions[item.id] = item.status, changed
+    return BatchResult(succeeded=len(items) - len(errors), failed=len(errors), errors=errors or None).model_dump()

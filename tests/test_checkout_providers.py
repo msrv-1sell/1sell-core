@@ -390,12 +390,16 @@ def sandbox_payment(monkeypatch):
             return httpx.Response(200, json={**payments[remote_id], **controls["payment_read_override"]})
         if (method, path) == ("POST", "/v3/refunds"):
             body = json.loads(request.content)
+            assert set(body) == {"payment_id", "amount"}
             assert payments[body["payment_id"]]["status"] == "succeeded"
             refund_id = f"sandbox-refund-{len(refunds) + 1}"
-            refunds[refund_id] = {"id": refund_id, **body, "status": "pending"}
+            refunds[refund_id] = {"id": refund_id, **body, "status": "pending",
+                                  **controls.get("refund_create_override", {})}
             return httpx.Response(200, json=refunds[refund_id])
         assert path.startswith("/v3/refunds/") and method == "GET"
         refund_id = path.split("/")[-1]
+        if controls.get("refund_timeout"):
+            raise httpx.ReadTimeout("test", request=request)
         return httpx.Response(200, json={**refunds[refund_id], "status": controls["refund_status"],
                                          **controls["refund_read_override"]})
 

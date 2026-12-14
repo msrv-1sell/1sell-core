@@ -233,6 +233,12 @@ def test_documented_methods_exist_in_core_and_batch_statuses_use_patch(contract)
     update_schema = contract["components"]["schemas"]["OrderStatusUpdate"]
     assert set(update_schema["properties"]) == set(OrderStatusUpdate.model_fields)
     assert update_schema["required"] == ["id", "status"] and update_schema["properties"]["tracking"]["nullable"]
+    version = update_schema["properties"]["expected_updated_at"]
+    assert version["format"] == "date-time" and not version.get("nullable", False)
+    assert re.fullmatch(version["pattern"], "2025-01-02T03:04:05.123456Z")
+    assert re.fullmatch(version["pattern"], "2025-01-02T03:04:05+00:00")
+    assert not re.fullmatch(version["pattern"], "2025-01-02T03:04:05.1234567Z")
+    assert "version_conflict" in batch["description"] and "422" in batch["responses"]
     errors = response_schema(batch)["properties"]["errors"]
     assert errors["nullable"] and errors["items"]["properties"]["details"]["nullable"]
     assert set(errors["items"]["properties"]) == set(BatchError.model_fields)

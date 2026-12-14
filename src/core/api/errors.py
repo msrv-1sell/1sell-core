@@ -83,6 +83,13 @@ def register_error_handlers(app: FastAPI) -> None:
         if is_sensitive_checkout_profile_path(request.url.path):
             return _error_response(status_code=422, code="checkout_provider_invalid_input",
                                    message="Invalid checkout profile", trace_id=trace_id)
+        if request.url.path.rstrip("/") == "/api/v1/orders" and request.method == "POST" and (
+            not isinstance(exc.body, dict) or any(field in exc.body for field in (
+                "recipient_name", "recipient_phone", "recipient_address"
+            ))
+        ):
+            return _error_response(status_code=422, code="validation_error",
+                                   message="Invalid order data", trace_id=trace_id)
         errors = jsonable_encoder(exc.errors())
         return JSONResponse(
             status_code=HTTP_422_UNPROCESSABLE_ENTITY,

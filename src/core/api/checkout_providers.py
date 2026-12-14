@@ -31,6 +31,7 @@ router = APIRouter(tags=["checkout"])
 class ShippingProvider(BaseModel):
     id: Literal["cdek"] = "cdek"
     cities: list[ShippingCity]
+    delivery_mode: Literal["pickup_point", "door"] | None = None
 
 
 class CheckoutProviders(BaseModel):
@@ -62,9 +63,10 @@ class CheckoutShippingQuote(CarrierQuote):
     provider: Literal["cdek"] = "cdek"
     quote_id: str
     expires_at: datetime
+    delivery_mode: Literal["pickup_point", "door"] | None = None
 
 
-@router.get("/checkout/providers", operation_id="getCheckoutProviders", response_model=CheckoutProviders)
+@router.get("/checkout/providers", operation_id="getCheckoutProviders", response_model=CheckoutProviders, response_model_exclude_unset=True)
 def checkout_providers() -> CheckoutProviders:
     tenant_id = get_tenant_id()
     shipping = []
@@ -74,11 +76,13 @@ def checkout_providers() -> CheckoutProviders:
         if config is not None:
             terms = SaleTermsRepository(session, tenant_id).current(lock=False)
             if terms is not None and terms.settings is not None:
-                shipping.append(ShippingProvider(cities=config.profile.cities))
+                mode = config.profile.delivery_mode
+                shipping.append(ShippingProvider(id="cdek", cities=config.profile.cities,
+                                                 **({"delivery_mode": mode} if mode else {})))
     return CheckoutProviders(payment=payment, shipping=shipping)
 
 
-@router.post("/checkout/shipping/quote", operation_id="quoteCheckoutShipping", response_model=CheckoutShippingQuote)
+@router.post("/checkout/shipping/quote", operation_id="quoteCheckoutShipping", response_model=CheckoutShippingQuote, response_model_exclude_none=True)
 def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
     tenant_id = get_tenant_id()
     with session_scope() as session:
@@ -114,4 +118,5 @@ def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
                 or current_config.fingerprint != config.fingerprint):
             raise shipping_error(422, "shipping_configuration_changed")
         quote_id, expires_at = save_quote(session, tenant_id, current.version, config, payload.city_code, quantities, estimate)
-    return CheckoutShippingQuote(**estimate.model_dump(), quote_id=quote_id, expires_at=expires_at)
+    return CheckoutShippingQuote(**estimate.model_dump(), quote_id=quote_id, expires_at=expires_at,
+                                 delivery_mode=config.profile.delivery_mode)

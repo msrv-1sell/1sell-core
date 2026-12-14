@@ -16,6 +16,7 @@ from ..models.catalog import ProductPublic, ProductDetail, OfferPublic, Money, P
 from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE
 from ..services.markdown import markdown_renderer
 from ..utils.slug import normalize_slug
+from .price_facets import retail_filter
 
 
 router = APIRouter(tags=["catalog"])  # публичные ручки каталога
@@ -117,6 +118,7 @@ def list_catalog_products(
             t_products.c.tenant_id == get_tenant_id()
         )
 
+        offer_filter_conditions = []
         # Обрабатываем фильтры по атрибутам
         if filters:
             try:
@@ -128,11 +130,12 @@ def list_catalog_products(
 
                     # Разделяем фильтры на фильтры продуктов и фильтры офферов
                     product_filter_conditions = []
-                    offer_filter_conditions = []
 
                     for attr_name, attr_values in filters_data.items():
                         if isinstance(attr_values, list) and attr_values:
-                            if attr_name == "brand":
+                            if attr_name == "price":
+                                offer_filter_conditions.append(retail_filter(t_offers, t_prices, attr_values))
+                            elif attr_name == "brand":
                                 # Фильтр по бренду применяется к продуктам
                                 brand_conditions = []
                                 for brand_value in attr_values:
@@ -241,7 +244,7 @@ def list_catalog_products(
                 select(t_offers.c.product_id)
                 .distinct()
                 .join(t_prices, t_offers.c.id == t_prices.c.offer_id)
-                .where(t_prices.c.price_type == "regular")
+                .where(t_prices.c.price_type == "regular", *offer_filter_conditions)
             )
 
             if price_min_value is not None:

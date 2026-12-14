@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.40
+  version: 0.1.41
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -133,7 +133,9 @@ paths:
       summary: Создать заказ
       description: В режиме SaaS витрина использует проверенный домен и цены Core. Гостевой заказ допускается.
         При активной оферте нужна её принятая версия. Один ключ идемпотентности возвращает исходный заказ,
-        в том числе после истечения принятой котировки СДЭК. Для carrier передаются shipping_quote_id и pickup_point_code;
+        в том числе после истечения принятой котировки СДЭК. Для carrier передайте shipping_quote_id.
+        Если котировка содержит delivery_mode, дополнительно передайте recipient_name и recipient_phone.
+        Для door нужен recipient_address, для pickup_point или старой котировки без режима нужен pickup_point_code.
         Core сверяет позиции, количество, условия магазина и пункт, рассчитывает итог по актуальным ценам и подписанной стоимости доставки.
       security:
         - {}
@@ -237,7 +239,7 @@ paths:
   /checkout/shipping/quote:
     post:
       operationId: quoteCheckoutShipping
-      summary: Рассчитать тестовую доставку СДЭК до пункта выдачи
+      summary: Рассчитать тестовую доставку СДЭК в ПВЗ или до двери
       description: Пункт выдачи, стоимость в RUB и срок относятся к этому магазину, составу заказа и текущей оферте. При истечении срока запросите новую котировку.
       security: []
       requestBody:
@@ -247,7 +249,7 @@ paths:
             schema: { $ref: '#/components/schemas/CheckoutShippingRequest' }
       responses:
         '200':
-          description: Краткосрочная подписанная котировка с доступными пунктами выдачи.
+          description: Краткосрочная подписанная котировка. В режиме door список points пуст.
           headers:
             Cache-Control: { schema: { type: string, enum: [no-store] } }
           content:
@@ -505,7 +507,11 @@ paths:
     patch:
       operationId: batchOrderStatuses
       summary: Обновить статусы заказов
-      description: Для отсутствующих заказов Core возвращает ошибки по индексам позиций.
+      description: >-
+        Для отсутствующего или недоступного заказа строка получает not_found. При несовпадении
+        expected_updated_at строка получает version_conflict без записи. Повтор текущего статуса
+        успешен даже со старой версией и сохраняет updated_at. Остальные строки обрабатываются
+        независимо в порядке запроса. Без expected_updated_at проверка версии пропускается.
       parameters:
         - in: header
           name: Idempotency-Key
@@ -542,6 +548,8 @@ paths:
                         code: { type: string }
                         message: { type: string }
                         details: { type: object, nullable: true, additionalProperties: true }
+        '422':
+          description: Некорректный формат версии или статуса. Весь пакет отклонён до записи.
   /orders/marketplace-statuses:batch:
     patch:
       operationId: applyMarketplaceStatuses
@@ -2403,6 +2411,112 @@ paths:
         '409': { description: Профиль изменился. Получите текущие настройки перед повтором. }
         '422': { description: Некорректные данные. }
         '503': { description: Защищённое хранилище недоступно. }
+  /seller/shops/{tenant_id}/orders/shipment:
+    parameters: &scope
+      - name: tenant_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 128 }
+      - name: order_id
+        in: query
+        required: true
+        schema: { type: string, minLength: 1, maxLength: 64 }
+    get:
+      operationId: getSellerShipment
+      summary: Прочитать последнее сохранённое состояние отправления
+      description: Требуется orders.read. Обращения к перевозчику нет.
+      security: &seller
+        - bearerAuth: []
+      responses:
+        '200': &shipment
+          description: Состояние отправления
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SellerShipment' }
+        '401': &unauthorized { description: Требуется вход продавца }
+        '403': &forbidden { description: Нет права на действие в этом магазине }
+        '404': &missing { description: Отправление или магазин не найдены }
+        '422': &invalid { description: Недопустимый параметр }
+    post:
+      operationId: createSellerShipment
+      summary: Зарезервировать и создать одно отправление оплаченного заказа
+      description: Требуется orders.write. Повтор возвращает текущий результат. Если результат неизвестен, запросите сверку.
+      security: *seller
+      responses: &write
+        '200': *shipment
+        '401': *unauthorized
+        '403': *forbidden
+        '404': *missing
+        '409': &conflict { description: Действие невозможно для текущего состояния заказа или отправления }
+        '422': *invalid
+        '502': &mismatch { description: Не удалось сверить ответ провайдера }
+        '503': &unavailable { description: Исторический профиль или провайдер недоступен }
+  /seller/shops/{tenant_id}/orders/shipment/sync:
+    parameters: *scope
+    post:
+      operationId: syncSellerShipment
+      summary: Сверить отправление с перевозчиком без повторного создания
+      description: Требуется orders.write.
+      security: *seller
+      responses: *write
+  /seller/shops/{tenant_id}/orders/shipment/cancel:
+    parameters: *scope
+    post:
+      operationId: cancelSellerShipment
+      summary: Запросить отмену отправления
+      description: Требуется orders.write. Подтверждение отмены проверяется сверкой.
+      security: *seller
+      responses: *write
+  /seller/shops/{tenant_id}/orders/shipment/label:
+    parameters: *scope
+    post:
+      operationId: requestSellerShipmentLabel
+      summary: Заказать печать этикетки
+      description: Требуется orders.write. Повтор не создаёт второе задание.
+      security: *seller
+      responses:
+        '202':
+          description: Задание принято, запросите результат методом GET.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+        '401': *unauthorized
+        '403': *forbidden
+        '404': *missing
+        '409': *conflict
+        '422': *invalid
+        '502': *mismatch
+        '503': *unavailable
+    get:
+      operationId: getSellerShipmentLabel
+      summary: Получить готовую этикетку
+      description: Требуется orders.write. Файл содержит данные получателя. Не сохранять в кэш и журналы.
+      security: *seller
+      responses:
+        '200':
+          description: PDF с этикеткой для одного отправления
+          headers:
+            Cache-Control:
+              schema: { type: string, example: 'private, no-store' }
+            Content-Disposition:
+              schema: { type: string, example: 'attachment; filename="shipment-label.pdf"' }
+            X-Content-Type-Options:
+              schema: { type: string, example: nosniff }
+          content:
+            application/pdf:
+              schema: { type: string, format: binary }
+        '202':
+          description: Этикетка формируется. Повторите GET через указанное число секунд.
+          headers:
+            Retry-After:
+              schema: { type: integer, minimum: 1 }
+        '401': *unauthorized
+        '403': *forbidden
+        '404': *missing
+        '409': *conflict
+        '422': *invalid
+        '502': *mismatch
+        '503': *unavailable
   /seller/shops/{tenant_id}/orders/detail:
     get:
       operationId: getSellerOrderDetail
@@ -2643,6 +2757,14 @@ components:
         id: { type: string }
         status: { type: string }
         tracking: { type: string, nullable: true, description: Зарезервировано для совместимости }
+        expected_updated_at:
+          type: string
+          format: date-time
+          pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)$'
+          description: >-
+            Ожидаемая версия заказа из поля updated_at ленты интеграции. Передавать в UTC
+            без округления, до шести цифр дробной части секунды. При указании версии статус
+            должен содержать от 1 до 32 печатных символов и хотя бы один непробельный символ.
     MarketplaceChannel:
       type: string
       enum: [ozon, ozon-sandbox, wildberries, wildberries-sandbox, yandex-market, yandex-market-test]
@@ -2824,6 +2946,7 @@ components:
             required: [id, cities]
             properties:
               id: { type: string, enum: [cdek] }
+              delivery_mode: { type: string, enum: [pickup_point, door], description: При отсутствии поля выбирается ПВЗ без передачи новых данных получателя. }
               cities:
                 type: array
                 items:
@@ -2857,6 +2980,7 @@ components:
       required: [provider, quote_id, expires_at, fee, currency, min_days, max_days, points]
       properties:
         provider: { type: string, enum: [cdek] }
+        delivery_mode: { type: string, enum: [pickup_point, door], description: При отсутствии поля выбирается ПВЗ без передачи новых данных получателя. }
         quote_id: { type: string, description: Непрозрачная котировка Core. }
         expires_at: { type: string, format: date-time }
         fee: { type: string, pattern: '^[0-9]+\.[0-9]{2}$' }
@@ -2945,7 +3069,9 @@ components:
       required: [origin_city_code, tariff_code, cities, packages]
       properties:
         origin_city_code: { type: integer, minimum: 1, maximum: 2147483647 }
-        tariff_code: { type: integer, enum: [136, 138] }
+        tariff_code: { type: integer, enum: [136, 137, 138, 139] }
+        shipment_point: { type: string, pattern: '^[a-zA-Z0-9_-]{1,64}$', description: Пункт отправления для 136 и 137. Без него тариф 136 доступен только для расчёта. }
+        origin_address: { type: string, minLength: 1, maxLength: 255, description: Адрес отправления для 138 и 139. Без него тариф 138 доступен только для расчёта. }
         cities:
           type: array
           minItems: 1
@@ -3017,7 +3143,10 @@ components:
           enum: [delivery, pickup, carrier]
           description: Обязателен на SaaS-витрине с опубликованными способами получения.
         shipping_quote_id: { type: string, minLength: 1, description: Обязателен для carrier. }
-        pickup_point_code: { type: string, minLength: 1, maxLength: 64, description: Обязателен для carrier. }
+        pickup_point_code: { type: string, minLength: 1, maxLength: 64, description: Обязателен для ПВЗ. Для door не передавать. }
+        recipient_name: { type: string, minLength: 1, maxLength: 255, writeOnly: true }
+        recipient_phone: { type: string, pattern: '^\+[1-9][0-9]{7,14}$', writeOnly: true }
+        recipient_address: { type: string, minLength: 1, maxLength: 255, writeOnly: true, description: Только для door. }
         shipping_address_id: { type: integer, minimum: 1 }
         shipping:
           type: object
@@ -3225,6 +3354,18 @@ components:
               first_seen_at: { type: string, format: date-time, description: Время первого обнаружения в UTC }
               last_seen_at: { type: string, format: date-time, description: Время последнего обнаружения в UTC }
               resolved_at: { type: string, format: date-time, nullable: true }
+    SellerShipment:
+      type: object
+      additionalProperties: false
+      required: [status, cdek_number, cancel_requested, label_requested]
+      properties:
+        status:
+          type: string
+          description: UNKNOWN требует сверки. PENDING и CANCEL_PENDING ожидают подтверждения. Остальные значения соответствуют проверенным статусам СДЭК.
+        cdek_number: { type: string, nullable: true, pattern: '^[0-9]{1,32}$' }
+        cancel_requested: { type: boolean }
+        label_requested: { type: boolean }
+        refund_review_required: { type: boolean, description: По заказу начат или выполнен возврат. Проверьте незавершённое отправление. Автоматической отмены нет. }
     SellerOrderDetail:
       type: object
       required: [id, status, channel, total, currency, created_at, updated_at, payment_status, guest_email, guest_phone, shipping, items]
@@ -3257,7 +3398,7 @@ components:
                     display: { type: string }
             fee: { type: string, nullable: true }
             provider: { type: string, enum: [cdek] }
-            pickup_point_code: { type: string }
+            pickup_point_code: { type: string, nullable: true }
         items:
           type: array
           items:

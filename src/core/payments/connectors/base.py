@@ -28,6 +28,7 @@ class ConnectorRefundResult:
     status: RefundStatus
     provider_refund_id: str | None = None
     payload: Dict[str, Any] | None = None
+    receipt_registration: str | None = None
 
 
 @dataclass(slots=True)

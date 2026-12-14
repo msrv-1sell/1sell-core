@@ -19,6 +19,7 @@ from sqlalchemy import delete, func, insert, select, text
 
 from ..mw.tenant import integration_access_mode
 from ..table_metadata import reflected_tables
+from .cdek_dispatch import make_dispatch, seal
 from .checkout_provider_profiles import decrypt_credentials, profile_lock, seller_profile, seller_provider_allowed
 from .checkout_provider_schemas import CdekSettings, Display, ProviderStatus
 
@@ -45,7 +46,7 @@ class CarrierQuote(BaseModel):
     currency: Literal["RUB"]
     min_days: Annotated[StrictInt, Field(ge=0, le=365)]
     max_days: Annotated[StrictInt, Field(ge=0, le=365)]
-    points: list[PickupPoint] = Field(min_length=1)
+    points: list[PickupPoint]
 
     @model_validator(mode="after")
     def consistent_estimate(self):
@@ -66,6 +67,7 @@ class CdekConfiguration:
     error: type[ValueError]
     signing_key: bytes
     fingerprint: str
+    version: UUID | None = None
 
 
 def _sign(key: bytes, purpose: str, *parts: str) -> str:
@@ -92,11 +94,15 @@ def build_cdek(tenant_id: str, profile: CdekSettings, client_id: str, client_sec
     signing_key = cdek_signing_key()
     client_class, error_class = _cdek_package()
     client = client_class(client_id, client_secret)
-    parts = [tenant_id, json.dumps(profile.model_dump(), sort_keys=True), client_id, client_secret]
+    if profile.delivery_mode and not all(callable(getattr(client, method, None)) for method in (
+        "create_shipment", "fetch_shipment", "cancel_shipment", "request_label", "fetch_label"
+    )):
+        raise ValueError("shipping_dispatch_unavailable")
+    parts = [tenant_id, json.dumps(profile.model_dump(exclude_none=True), sort_keys=True), client_id, client_secret]
     if version is not None:
         parts.append(str(version))
     fingerprint = _sign(signing_key, "cdek-profile-v1", *parts)
-    return CdekConfiguration(profile, client, error_class, signing_key, fingerprint)
+    return CdekConfiguration(profile, client, error_class, signing_key, fingerprint, version)
 
 
 def operator_cdek_configuration(tenant_id: str) -> tuple[ProviderStatus, CdekConfiguration | None]:
@@ -173,7 +179,10 @@ def get_cdek_quote(config: CdekConfiguration, city_code: int, packages: list[dic
             raise shipping_error(422, "shipping_tariff_unavailable") from None
         raise shipping_error(503, "shipping_provider_unavailable") from None
     try:
-        return CarrierQuote.model_validate(data)
+        result = CarrierQuote.model_validate(data)
+        if bool(result.points) == (config.profile.delivery_mode == "door"):
+            raise shipping_error(503, "shipping_provider_unavailable")
+        return result
     except ValidationError:
         raise shipping_error(503, "shipping_provider_unavailable") from None
 
@@ -193,7 +202,9 @@ def save_quote(session, tenant_id: str, terms_version: str, config: CdekConfigur
 
 
 def shipping_for_order(session, tenant_id: str, terms, quantities,
-                       token: str | None, pickup_point: str | None) -> tuple[dict, Decimal]:
+                       token: str | None, pickup_point: str | None, *, order_id: str,
+                       recipient_name: str | None, recipient_phone: str | None,
+                       recipient_address: str | None) -> tuple[dict, Decimal]:
     invalid = shipping_error(409, "shipping_quote_invalid")
     profile_lock(session, tenant_id, "cdek")
     _, config = cdek_configuration(tenant_id, session=session)
@@ -213,15 +224,31 @@ def shipping_for_order(session, tenant_id: str, terms, quantities,
     if row is None or row["items"] != quantities:
         raise invalid
     estimate = row["quote"]
-    point = next((point for point in estimate["points"] if point["code"] == pickup_point), None)
-    if point is None:
-        raise shipping_error(409, "shipping_pickup_point_invalid")
-    return {
-        "method": "carrier", "address": {"display": point["address"]}, "fee": estimate["fee"],
-        "provider": "cdek", "pickup_point_code": point["code"],
+    mode = config.profile.delivery_mode
+    shipping = {
+        "method": "carrier", "fee": estimate["fee"], "provider": "cdek",
         "city_code": estimate["city_code"], "tariff_code": estimate["tariff_code"],
         "min_days": estimate["min_days"], "max_days": estimate["max_days"], "currency": estimate["currency"],
-    }, Decimal(estimate["fee"])
+    }
+    if mode == "door":
+        if pickup_point is not None:
+            raise shipping_error(422, "shipping_pickup_point_unexpected")
+        shipping["address"] = {"display": "Курьерская доставка"}
+    else:
+        point = next((point for point in estimate["points"] if point["code"] == pickup_point), None)
+        if point is None:
+            raise shipping_error(409, "shipping_pickup_point_invalid")
+        shipping.update(pickup_point_code=point["code"], address={"display": point["address"]})
+    if mode:
+        try:
+            dispatch = make_dispatch(session, tenant_id, config, quantities, recipient_name,
+                                     recipient_phone, recipient_address)
+        except ValueError:
+            raise shipping_error(422, "shipping_recipient_invalid") from None
+        shipping["dispatch"] = seal(config.signing_key, tenant_id, order_id, shipping, dispatch)
+    elif any(v is not None for v in (recipient_name, recipient_phone, recipient_address)):
+        raise shipping_error(422, "shipping_recipient_unexpected")
+    return shipping, Decimal(estimate["fee"])
 
 
 def cleanup_shipping_quotes(session, tenant_id: str) -> None:

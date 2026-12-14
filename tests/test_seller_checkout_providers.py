@@ -3,6 +3,7 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from threading import Barrier
 from uuid import uuid4
 
@@ -416,7 +417,8 @@ def test_refund_result_registration_is_optional_and_independent_of_payment_recei
             "payment_amount": 1596, "currency": "RUB", "amount": 1596, "refund_id": "pr-known",
             "retry_deadline": datetime.now(timezone.utc) + timedelta(hours=1)}
     created = connector.dispatch_test_refund(**data, provider_refund_id=None)
-    expected = os.getenv("CHECKOUT_TEST_REGISTRATION_ON_REFUND") == "1"
+    expected = (os.getenv("CHECKOUT_TEST_INSTALLED_CONNECTORS") != "1"
+                or version("onesell-connector-yookassa") != "0.1.0")
     assert getattr(created, "receipt_registration", None) == ("pending" if expected else None)
     refunds[created.provider_refund_id]["response"].update(status="succeeded", receipt_registration="succeeded")
     fetched = connector.dispatch_test_refund(**data, provider_refund_id=created.provider_refund_id)

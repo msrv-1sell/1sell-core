@@ -7,7 +7,7 @@ import yaml
 
 
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
-CONTRACT_VERSION = "0.1.40"
+CONTRACT_VERSION = "0.1.41"
 HTTP_METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 
 

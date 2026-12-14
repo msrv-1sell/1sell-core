@@ -431,12 +431,24 @@ class PaymentService:
         self.repo.get_by_id(payment["id"], lock=True)
         return self.repo.get_refund(refund_id)
 
+    @staticmethod
+    def _refund_receipt_pending(payment, refund) -> bool:
+        return (
+            payment["status"] == "refunded" and refund["status"] == "succeeded"
+            and payment["amount"] == refund["amount"] and bool(refund["provider_refund_id"])
+            and (refund["payload"] or {}).get("receipt_registration") == "pending"
+        )
+
     def _dispatch_test_refund(
         self, payment: dict[str, Any], refund: dict[str, Any], connector: YooKassaTestConnector,
+        *, refresh: bool = False,
     ) -> PaymentRefundSchema:
-        if refund["status"] in {"succeeded", "failed"}:
+        # Only an explicit read can refresh a completed refund. An idempotent
+        # POST returns the committed result even if the receipt is still pending.
+        receipt_only = refresh and self._refund_receipt_pending(payment, refund)
+        if refund["status"] in {"succeeded", "failed"} and not receipt_only:
             return self._build_refund_model(refund)
-        known_refund = refund["status"] == "pending" and bool(refund["provider_refund_id"])
+        known_refund = receipt_only or (refund["status"] == "pending" and bool(refund["provider_refund_id"]))
         tenant_id, order_id, payment_id = payment["tenant_id"], payment["order_id"], payment["id"]
         on_source_verified = partial(
             payment_discrepancies.resolve_verified_source_payment, tenant_id, order_id, payment_id,
@@ -449,6 +461,8 @@ class PaymentService:
                 retry_deadline=refund["retry_deadline"], provider_refund_id=refund["provider_refund_id"],
                 on_payment_verified=on_source_verified if known_refund else None,
             )
+            if receipt_only and result.status != "succeeded":
+                raise YooKassaReadMismatch("refund")
             refunds = self.repo.list_refunds_for_payment(payment_id)
             if any(
                 other["id"] != refund["id"] and other["provider_refund_id"] == result.provider_refund_id
@@ -460,10 +474,21 @@ class PaymentService:
                 operation_id = payment_id if exc.operation == "payment" else refund["id"]
                 payment_discrepancies.record_invalid_response(tenant_id, order_id, exc.operation, operation_id)
             raise
-        self.repo.update_refund(
-            refund["id"], status=result.status, provider_refund_id=result.provider_refund_id,
-        )
-        if result.status == "succeeded":
+        # Do not copy the payment receipt or the provider's raw response.
+        # The 0.1.0 connector does not expose a refund registration status.
+        payload = refund["payload"] or {}
+        registration = getattr(result, "receipt_registration", None)
+        if (refund["amount"] == payment["amount"] and registration in ("pending", "succeeded", "canceled")
+                and payload.get("receipt_registration") not in ("succeeded", "canceled")):
+            payload = {**payload, "receipt_registration": registration}
+        if receipt_only:
+            if payload != refund["payload"]:
+                self.repo.update_refund(refund["id"], payload=payload)
+        else:
+            self.repo.update_refund(
+                refund["id"], status=result.status, provider_refund_id=result.provider_refund_id, payload=payload,
+            )
+        if not receipt_only and result.status == "succeeded":
             refunded = refund["amount"] + sum(
                 other["amount"] for other in refunds
                 if other["id"] != refund["id"] and other["status"] == "succeeded"
@@ -547,9 +572,11 @@ class PaymentService:
         if (
             row is not None and row["payment_id"] == payment["id"]
             and row["currency"] == payment["currency"] and row["retry_deadline"] is not None
-            and payment["status"] == "succeeded" and row["status"] == "pending" and row["provider_refund_id"]
+            and row["provider_refund_id"]
+            and ((payment["status"] == "succeeded" and row["status"] == "pending")
+                 or self._refund_receipt_pending(payment, row))
         ):
-            self._dispatch_test_refund(payment, row, connector)
+            self._dispatch_test_refund(payment, row, connector, refresh=True)
 
     def get_refund(self, refund_id: str) -> PaymentRefundSchema:
         row = self.repo.get_refund(refund_id)
@@ -561,8 +588,8 @@ class PaymentService:
                 raise ValueError("refund_not_found")
             connector = self._reserved_test_connector(payment)
             row = self.repo.get_refund(refund_id)
-            if row["status"] == "pending" and row["provider_refund_id"]:
-                return self._dispatch_test_refund(payment, row, connector)
+            if row["provider_refund_id"] and (row["status"] == "pending" or self._refund_receipt_pending(payment, row)):
+                return self._dispatch_test_refund(payment, row, connector, refresh=True)
         return self._build_refund_model(row)
 
     # -------------------------------------------------------------------------

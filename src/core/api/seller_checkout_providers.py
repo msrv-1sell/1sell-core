@@ -110,7 +110,7 @@ def _settings(session, tenant_id, provider) -> ProviderSettings:
         else:
             status, config = operator_cdek_configuration(tenant_id)
             if config is not None:
-                settings = config.profile.model_dump(exclude={"client_id_ref", "client_secret_ref"})
+                settings = config.profile.model_dump(exclude={"client_id_ref", "client_secret_ref"}, exclude_none=True)
     source = "none" if status == "disabled" else "operator"
     if row is not None:
         source, settings = "seller", row.settings

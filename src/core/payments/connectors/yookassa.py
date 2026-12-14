@@ -370,9 +370,11 @@ class YooKassaTestConnector(PaymentConnector):
             or status not in ("pending", "succeeded", "canceled")
         ):
             raise YooKassaError("yookassa_invalid_response")
+        registration = refund.get("receipt_registration")
         return ConnectorRefundResult(
             status="failed" if status == "canceled" else status,
             provider_refund_id=result_id,
+            receipt_registration=registration if registration in ("pending", "succeeded", "canceled") else None,
         )
 
     def cancel_intent(

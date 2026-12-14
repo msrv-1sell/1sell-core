@@ -11,6 +11,7 @@ from ..models.product_types import FacetsResponse, FacetBucket
 from ..utils.slug import (
     normalize_slug,
 )
+from .price_facets import RETAIL_RANGES, retail_filter, retail_slug
 
 
 router = APIRouter(tags=["catalog"])
@@ -22,7 +23,8 @@ router = APIRouter(tags=["catalog"])
     description=(
         "Возвращает агрегаты для построения фильтров на витрине. "
         "Не содержит самих сущностей, только значения и счётчики. "
-        "Поддерживает фильтрацию по категории, поиску и цене."
+        "Поддерживает фильтрацию по категории, поиску и цене. "
+        "Диапазоны filters.price берутся из прайса retail. Числовые price_min и price_max проверяют regular."
     ),
     response_model=FacetsResponse,
 )
@@ -86,7 +88,10 @@ def list_facets(
 
         # Добавляем join с ценами если нужна фильтрация по цене
         if price_min_value is not None or price_max_value is not None:
-            base_query = base_query.join(t_prices, t_offers.c.id == t_prices.c.offer_id)
+            # Numeric bounds refer to the regular price shown in the catalog.
+            base_query = base_query.join(t_prices, t_offers.c.id == t_prices.c.offer_id).where(
+                t_prices.c.price_type == "regular"
+            )
 
         # Применяем фильтры
         if category:
@@ -129,7 +134,9 @@ def list_facets(
 
                     for attr_name, attr_values in filters_data.items():
                         if isinstance(attr_values, list) and attr_values:
-                            if attr_name == "brand":
+                            if attr_name == "price":
+                                offer_filter_conditions.append(retail_filter(t_offers, t_prices, attr_values))
+                            elif attr_name == "brand":
                                 # Фильтр по бренду применяется к продуктам
                                 brand_conditions = []
                                 for brand_value in attr_values:
@@ -213,7 +220,7 @@ def list_facets(
                     FROM offers 
                     JOIN products p ON offers.product_id = p.id
                     LEFT JOIN categories ON p.category_id = categories.id
-                    LEFT JOIN prices ON offers.id = prices.offer_id
+                    LEFT JOIN prices ON offers.id = prices.offer_id AND prices.price_type = 'regular'
                     WHERE p.tenant_id = :tenant_id
                       AND (:category IS NULL OR categories.path = :category OR categories.path LIKE :category_pattern)
                       AND (:q IS NULL OR p.title ILIKE :q_pattern)
@@ -430,33 +437,16 @@ def list_facets(
             facets["category"] = category_buckets
 
         # 4. Фасет для цен (диапазоны)
-        price_ranges = [
-            (0, 1000, "до 1000"),
-            (1000, 3000, "1000-3000"),
-            (3000, 5000, "3000-5000"),
-            (5000, 10000, "5000-10000"),
-            (10000, None, "от 10000"),
+        slug = retail_slug(t_prices)
+        counts = dict(s.execute(
+            select(slug, func.count()).where(
+                t_prices.c.offer_id == func.any_(offer_ids), t_prices.c.price_type == "retail",
+            ).group_by(slug)
+        ).all())
+        price_buckets = [
+            FacetBucket(value_slug=key, value_label_ru=f"Прайс retail · {label}", count=counts[key])
+            for _, key, label in RETAIL_RANGES if key in counts
         ]
-
-        price_buckets = []
-        for min_price, max_price, label in price_ranges:
-            price_stmt = (
-                select(func.count(t_offers.c.id))
-                .select_from(t_offers)
-                .join(t_prices, t_offers.c.id == t_prices.c.offer_id)
-                .where(t_offers.c.id == func.any_(offer_ids))
-                .where(t_prices.c.price_type == "retail")
-            )
-
-            if min_price is not None:
-                price_stmt = price_stmt.where(t_prices.c.amount >= min_price)
-            if max_price is not None:
-                price_stmt = price_stmt.where(t_prices.c.amount < max_price)
-
-            count = s.execute(price_stmt).scalar()
-
-            if count > 0:
-                price_buckets.append(FacetBucket(value=label, count=count))
 
         if price_buckets:
             facets["price"] = price_buckets
