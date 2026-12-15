@@ -8,9 +8,9 @@ English · [Русский](README.ru.md)
 
 | Repository | Runs |
 | --- | --- |
-| [1sell-core](https://github.com/msrv-tech/1sell-core) | The API, database migrations, background tasks and integration endpoints |
-| [1sell-storefront](https://github.com/msrv-tech/1sell-storefront) | The buyer-facing web application for browsing, account access and checkout |
-| [1sell-admin](https://github.com/msrv-tech/1sell-admin) | The seller dashboard for catalog, order and shop management |
+| [1sell-core](https://github.com/msrv-1sell/1sell-core) | The API, database migrations, background tasks and integration endpoints |
+| [1sell-storefront](https://github.com/msrv-1sell/1sell-storefront) | The buyer-facing web application for browsing, account access and checkout |
+| [1sell-admin](https://github.com/msrv-1sell/1sell-admin) | The seller dashboard for catalog, order and shop management |
 
 Core can run independently for API development. The storefront and seller dashboard run as separate applications. Their READMEs describe their Node.js requirements and application-specific settings. The web applications own their interface copy and localization. API identifiers stay stable across locales. Catalog content is returned as stored, and some messages, integrations and examples are still Russian-language or market-specific.
 
@@ -25,7 +25,7 @@ The code in this repository is available under the [MIT License](LICENSE). `INTE
 You need Docker with Compose v2, a shell, `curl`, and free local ports `8000`, `5432` and `6379`. Compose builds the Python 3.11 application and starts PostgreSQL 16 and Redis 7. These commands create a local development stack using the sample configuration. The supplied Compose file publishes all three ports on the host. Run it on a trusted development machine or restrict the bindings before using it on a shared network. See [production and security](#production-and-security) for a deployed instance.
 
 ```bash
-git clone https://github.com/msrv-tech/1sell-core.git
+git clone https://github.com/msrv-1sell/1sell-core.git
 cd 1sell-core
 cp .env.example .env
 docker compose up -d --build app
@@ -55,14 +55,14 @@ When the web applications run on the same development machine as Core, use the f
 
 | Application | Setting |
 | --- | --- |
-| [Storefront](https://github.com/msrv-tech/1sell-storefront) | `CORE_API_BASE_URL=http://localhost:8000/api/v1` |
-| [Seller dashboard](https://github.com/msrv-tech/1sell-admin) | `CORE_BASE_URL=http://localhost:8000` |
+| [Storefront](https://github.com/msrv-1sell/1sell-storefront) | `CORE_API_BASE_URL=http://localhost:8000/api/v1` |
+| [Seller dashboard](https://github.com/msrv-1sell/1sell-admin) | `CORE_BASE_URL=http://localhost:8000` |
 
 With the Node.js version specified by each application, run `npm ci` and `npm run dev` in each companion checkout. For containers on separate networks, use an address reachable from the web application server. In SaaS, preserve the verified storefront hostname at the ingress and follow each application's instructions for routing requests to Core. An integration key belongs on the server side. A buyer or seller session uses its own credentials.
 
 ## API contracts and examples
 
-Use the [OpenAPI document](contracts/http/core.openapi.yaml) and [DTO schemas](contracts/schemas/dto) to build clients. The published [`contracts-v0.1.44` snapshot](https://github.com/msrv-tech/1sell-core/tree/contracts-v0.1.44) pins both. The [previous `contracts-v0.1.36` snapshot](https://github.com/msrv-tech/1sell-core/tree/contracts-v0.1.36) remains available for clients pinned to it. Internal operator and seller-dashboard routes can evolve independently of the public contract.
+Use the [OpenAPI document](contracts/http/core.openapi.yaml) and [DTO schemas](contracts/schemas/dto) to build clients. The published [`contracts-v0.1.44` snapshot](https://github.com/msrv-1sell/1sell-core/tree/contracts-v0.1.44) pins both. The [previous `contracts-v0.1.36` snapshot](https://github.com/msrv-1sell/1sell-core/tree/contracts-v0.1.36) remains available for clients pinned to it. Internal operator and seller-dashboard routes can evolve independently of the public contract.
 
 The repository includes sample [product import](docs/examples/products.json) and [order](docs/examples/orders.json) payloads. Validate the OpenAPI file and its references with `python scripts/validate_openapi.py` after installing the requirements, or use the Compose command in [tests and contributions](#tests-and-contributions).
 
