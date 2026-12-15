@@ -25,6 +25,7 @@ from ..db import session_scope
 from ..media_client import get_media_client
 from ..media_scope import managed_media_key, owns_media_key
 from ..mw.auth import SELLER_PREFIX
+from ..mw.tenant import integration_access_mode
 from ..repositories.products_batch import ProductBatchRepository
 from ..services import assistant_model, catalog_ai_drafts, catalog_ai_provider as provider, hosting, seller_agent
 from ..services.seller_memberships import ROLE_OPERATIONS, lock_active_shop, seller_error
@@ -253,7 +254,12 @@ def source_context(product):
 
 def configured_actions(session, tenant_id):
     plan, _ = hosting.hosting_plan(session, tenant_id, datetime.now(timezone.utc))
-    return provider.available_actions() if hosting.ai_token_limit(plan, tenant_id) else []
+    if not hosting.ai_token_limit(plan, tenant_id):
+        return []
+    actions = provider.available_actions()
+    if integration_access_mode() == "saas" and plan == hosting.HostingPlan.FREE:
+        return [action for action in actions if action != "generate"]
+    return actions
 
 
 @router.get("", response_model=AssistantState, operation_id="getSellerCatalogAssistant")
@@ -326,6 +332,7 @@ def begin_draft(tenant_id, user_id, data):
             raise seller_error(409, "catalog_ai_request_pending")
         if ai_budget.read_event(session, tenant_id, draft_id) is not None:
             raise seller_error(409, "catalog_ai_draft_expired")
+        # A plan change restricts new drafts. Existing drafts and receipt recovery were handled above.
         if data.action not in configured_actions(session, tenant_id):
             raise seller_error(403, "catalog_ai_disabled")
         _, product = read_product(session, tenant_id, data.external_id, lock=True)

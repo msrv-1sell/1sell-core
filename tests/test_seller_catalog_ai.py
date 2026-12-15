@@ -1,10 +1,10 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
 from threading import Event
-from uuid import UUID, uuid4
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import anyio
 import httpx
@@ -18,6 +18,9 @@ from src.core.media_config import media_config
 from src.core.services import catalog_ai_drafts, catalog_ai_provider as provider, hosting
 from test_catalog_ai_provider import chat_reply, local_vision, proxy, photo, receipt, response
 from test_seller_agent_access import saas, seller_stores
+
+
+OPERATOR = {"Authorization": "Bearer test-operator-billing-token"}
 
 
 @pytest.fixture
@@ -84,6 +87,82 @@ def actor_db(session, tenant, **clauses):
     catalog_ai_drafts.set_author(session, user_id)
 
 
+def assign_plan(client, tenant, plan):
+    result = client.put(f"/internal/v1/billing/tenants/{tenant}/plan", headers=OPERATOR, json={"plan": plan})
+    assert result.status_code == 200, result.text
+
+
+def buy_ai_pack(client, tenant, owner, monkeypatch):
+    shop, _, _ = paths(tenant)
+    monkeypatch.setenv("SAAS_AI_PACKS_ENABLED", "1")
+    created = client.post(shop + "/hosting/ai-pack-invoices", headers=owner, json={
+        "request_id": str(uuid4()), "code": "ai-500k", "tokens": "500000", "amount_kopecks": "29000",
+    })
+    assert created.status_code == 201, created.text
+    paid = client.post(f"/internal/v1/billing/tenants/{tenant}/ai-pack-invoices/{created.json()['id']}/receipt",
+                       json={"bank_operation_id": uuid4().hex, "amount_kopecks": "29000"}, headers=OPERATOR)
+    assert paid.status_code == 200, paid.text
+
+
+def generation_event_id(tenant, request_id):
+    with session_scope(tenant_id=tenant) as session:
+        owner_id = session.scalar(text("""
+            SELECT user_id FROM seller_memberships WHERE tenant_id=:tenant AND role='owner'
+        """), {"tenant": tenant})
+    return str(uuid5(NAMESPACE_URL, f"1sell:catalog-ai:{tenant}:{owner_id}:{request_id}"))
+
+
+@pytest.mark.parametrize("free_case", ["free", "legacy", "demo", "pack", "expired_pro"])
+def test_catalog_ai_free_cannot_reserve_or_start_generation(catalog_assistant, proxy, monkeypatch, free_case):
+    client, a, b, owner, foreign, _, media = catalog_assistant
+    calls, _, _ = proxy
+    shop, endpoint, params = paths(a)
+    assign_plan(client, b, "pro")
+    monkeypatch.setenv("SAAS_AI_PRO_TOKENS_PER_MONTH", "100000")
+    enable(client, a, owner)
+    enable(client, b, foreign)
+    assert "generate" in state(client, b, foreign)["actions"]
+    if free_case == "legacy":
+        with session_scope(tenant_id=a) as session:
+            session.execute(text("UPDATE tenants SET legacy_free_limits = true WHERE id=:tenant"), {"tenant": a})
+    elif free_case == "demo":
+        monkeypatch.setenv("AI_ASSISTANT_DEMO_TENANT", a)
+        monkeypatch.setenv("AI_ASSISTANT_DEMO_TOKENS_PER_MONTH", "150000")
+    elif free_case == "pack":
+        buy_ai_pack(client, a, owner, monkeypatch)
+        assert consumed(a)[1].pack_remaining == 500000
+    elif free_case == "expired_pro":
+        assign_plan(client, a, "pro")
+        now = datetime.now(timezone.utc)
+        invoice_url = f"/internal/v1/billing/tenants/{a}/invoices"
+        invoice = client.post(invoice_url, headers=OPERATOR, json={
+            "plan": "pro", "external_number": uuid4().hex, "amount_kopecks": 269000,
+            "period_start": (now - timedelta(days=32)).isoformat(),
+            "period_end": (now - timedelta(days=1)).isoformat(),
+        })
+        assert invoice.status_code == 200, invoice.text
+        paid = client.post(f"{invoice_url}/{invoice.json()['id']}/receipt", headers=OPERATOR, json={
+            "bank_operation_id": uuid4().hex, "amount_kopecks": 269000,
+        })
+        assert paid.status_code == 200, paid.text
+        assert client.get(shop + "/hosting", headers=owner).json()["plan"] == "free"
+
+    current = state(client, a, owner)
+    assert current["enabled"] and current["actions"] == ["content", "analyze", "edit"]
+    assert current["reservations"] == dict(content="3000", analyze="5000", edit="5000")
+    req = draft_body(current, params, action="generate")
+    before = consumed(a)
+    for _ in range(2):
+        denied = client.post(endpoint + "/drafts", headers=owner, json=req)
+        assert denied.status_code == 403 and denied.json()["error"]["code"] == "catalog_ai_disabled"
+    assert client.post(endpoint + "/drafts", headers=foreign, json=req).status_code == 403
+    with session_scope(tenant_id=a) as session:
+        actor_db(session, a)
+        assert session.scalar(text("SELECT count(*) FROM catalog_ai_drafts WHERE tenant_id=:tenant"), {"tenant": a}) == 0
+        assert session.scalar(text("SELECT count(*) FROM ai_usage_events WHERE tenant_id=:tenant"), {"tenant": a}) == 0
+    assert consumed(a) == before and not calls and not list(media.rglob("*.webp"))
+
+
 def test_catalog_ai_permission_version_preview_and_selected_apply(catalog_assistant, proxy, monkeypatch):
     client, a, b, owner, foreign, staff, _ = catalog_assistant
     calls, replies, _ = proxy
@@ -97,8 +176,8 @@ def test_catalog_ai_permission_version_preview_and_selected_apply(catalog_assist
         change.setitem(ROLE_OPERATIONS, "staff", ("catalog.read",))
         assert client.get(endpoint, params=params, headers=staff).status_code == 403
     current = state(client, a, staff)
-    assert current["actions"] == ["content", "analyze", "edit", "generate"]
-    assert current["reservations"] == dict(content="3000", analyze="5000", edit="5000", generate="6000")
+    assert current["actions"] == ["content", "analyze", "edit"]
+    assert current["reservations"] == dict(content="3000", analyze="5000", edit="5000")
     req = draft_body(current, params, fields=["description", "specifications"])
     assert client.post(endpoint + "/drafts", headers=foreign, json=req).status_code == 403
     assert client.post(endpoint + "/drafts", headers=staff, json={**req, "expected_version": "0" * 64}).status_code == 409
@@ -176,21 +255,31 @@ def test_catalog_ai_photo_alt_survives_manual_reorder_and_rejects_replaced_bytes
     assert publish(client, endpoint, drafted, owner, alt="Подпись к заменённому фото").status_code == 409
 
 
-def test_catalog_ai_generation_recovers_without_second_paid_request(catalog_assistant, proxy):
-    client, a, _, owner, _, _, media = catalog_assistant
+def test_catalog_ai_generation_recovers_on_free_without_second_paid_request(catalog_assistant, proxy, monkeypatch):
+    client, a, b, owner, foreign, _, media = catalog_assistant
     calls, replies, _ = proxy
     _, endpoint, params = paths(a)
+    monkeypatch.setenv("SAAS_AI_PRO_TOKENS_PER_MONTH", "100000")
+    assign_plan(client, a, "pro")
     enable(client, a, owner)
     info = state(client, a, owner)
+    assert info["actions"] == ["content", "analyze", "edit", "generate"]
+    assert info["reservations"]["generate"] == "6000"
     req = draft_body(info, params, action="generate", instruction="Иллюстрация на нейтральном фоне")
-    from uuid import NAMESPACE_URL, uuid5
-    with session_scope(tenant_id=a) as session:
-        user = session.scalar(text("SELECT user_id FROM seller_memberships WHERE tenant_id=:tenant AND role='owner'"), {"tenant": a})
-    event_id = str(uuid5(NAMESPACE_URL, f"1sell:catalog-ai:{a}:{user}:{req['request_id']}"))
+    event_id = generation_event_id(a, req["request_id"])
     replies.extend((httpx.ReadTimeout("synthetic loss"), httpx.Response(202, json={"status": "processing"})))
     failed = client.post(endpoint + "/drafts", headers=owner, json=req)
     assert failed.status_code == 502 and consumed(a)[1].reserved == 6000
     assert not list(media.rglob("*.webp"))
+    assign_plan(client, a, "free")
+    assert "generate" not in state(client, a, owner)["actions"]
+    denied = client.post(endpoint + "/drafts", headers=owner, json={**req, "request_id": str(uuid4())})
+    assert denied.status_code == 403 and denied.json()["error"]["code"] == "catalog_ai_disabled"
+    assert client.post(endpoint + "/drafts", headers=foreign, json=req).status_code == 403
+    enable(client, a, owner, blocks=())
+    assert client.post(endpoint + "/drafts", headers=owner, json=req).status_code == 403
+    enable(client, a, owner)
+    assert len(calls) == 3 and consumed(b)[0]["tokens"] == "0"
     with session_scope(tenant_id=a) as session:
         actor_db(session, a)
         session.execute(text("UPDATE catalog_ai_drafts SET recover_after = clock_timestamp() - interval '1 second'"))
@@ -203,6 +292,7 @@ def test_catalog_ai_generation_recovers_without_second_paid_request(catalog_assi
         assert image.format == "WEBP" and "exif" not in image.info
     assert recovered["tokens"] == "320" and recovered["alt"] is None
     assert [call.method for call in calls] == ["POST", "POST", "GET", "GET"]
+    assert calls[-1].url.path == "/api/v1/images/generations/by-request/" + event_id
     assert client.post(endpoint + "/drafts", headers=owner, json=req).json() == recovered
     assert consumed(a)[1].reserved == 0 and consumed(a)[0]["tokens"] == "320"
     assert not list(media.rglob("*.webp"))
@@ -211,6 +301,60 @@ def test_catalog_ai_generation_recovers_without_second_paid_request(catalog_assi
     assert len(list(media.rglob("*.webp"))) == 1
     gallery = client.get(f"/api/v1/catalog/products/{a}-sku", headers={"Host": "a.example.test"}).json()["gallery"]
     assert len(gallery) == 1 and gallery[0]["alt"] == "Иллюстрация"
+
+
+def test_catalog_ai_enterprise_ready_generation_survives_downgrade(catalog_assistant, proxy, monkeypatch):
+    client, a, _, owner, _, _, _ = catalog_assistant
+    calls, replies, _ = proxy
+    _, endpoint, params = paths(a)
+    assign_plan(client, a, "enterprise")
+    enable(client, a, owner)
+    monkeypatch.setenv("SAAS_AI_ENTERPRISE_TOKENS_PER_MONTH", "0")
+    current = state(client, a, owner)
+    assert current["actions"] == [] and current["reservations"] == {}
+    req = draft_body(current, params, action="generate")
+    assert client.post(endpoint + "/drafts", headers=owner, json=req).status_code == 403 and not calls
+    monkeypatch.setenv("SAAS_AI_ENTERPRISE_TOKENS_PER_MONTH", "100000")
+    assert state(client, a, owner)["reservations"]["generate"] == "6000"
+    replies.append(httpx.Response(200, json=receipt(generation_event_id(a, req["request_id"]))))
+    ready = client.post(endpoint + "/drafts", headers=owner, json=req)
+    assert ready.status_code == 200 and ready.json()["image_base64"]
+    assign_plan(client, a, "free")
+    assert "generate" not in state(client, a, owner)["reservations"]
+    assert client.post(endpoint + "/drafts", headers=owner, json=req).json() == ready.json()
+    assert publish(client, endpoint, ready.json(), owner, add_image=True).json() == {"applied": True}
+    assert consumed(a)[0]["tokens"] == "320" and consumed(a)[1].reserved == 0
+    assert [call.url.path for call in calls] == ["/api/ai-proxy/privacy/check-text", "/api/v1/bounded/images/generations"]
+
+
+def test_catalog_ai_free_can_edit_a_copy_using_local_vision(catalog_assistant, proxy, monkeypatch):
+    client, a, _, owner, _, _, _ = catalog_assistant
+    calls, replies, _ = proxy
+    _, endpoint, params = paths(a)
+    enable(client, a, owner)
+    local_vision(monkeypatch)
+    image = upload(client, a, owner)["photos"][0]
+    current = state(client, a, owner)
+    replies.append(chat_reply({"alt": "Товар", "crop": [0, 0, 100, 100], "brightness": 110,
+                               "contrast": 100, "max_side": 128}, tokens=74))
+    req = draft_body(current, params, action="edit", photo_id=image["id"])
+    result = client.post(endpoint + "/drafts", headers=owner, json=req)
+    assert result.status_code == 200 and result.json()["image_base64"] and result.json()["photo_id"] == image["id"]
+    assert state(client, a, owner) == current
+    assert consumed(a)[0] == {"tokens": "74", "cost_microrubles": "0", "gitsell_credits": "0", "unpriced_events": "1"}
+    assert [call.url.path for call in calls] == ["/api/ai-proxy/privacy/check-text", "/v1/chat/completions"]
+
+
+def test_catalog_ai_keeps_on_prem_budget_behavior(catalog_assistant, proxy, monkeypatch):
+    client, a, _, owner, _, _, _ = catalog_assistant
+    calls, _, _ = proxy
+    _, endpoint, params = paths(a)
+    enable(client, a, owner)
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
+    current = state(client, a, owner)
+    assert not current["enabled"] and current["actions"] == [] and current["reservations"] == {}
+    result = client.post(endpoint + "/drafts", headers=owner, json=draft_body(current, params, action="generate"))
+    assert result.status_code == 403 and result.json()["error"]["code"] == "catalog_ai_disabled" and not calls
 
 
 def test_catalog_ai_privacy_receipt_releases_budget_and_uncertain_text_does_not(catalog_assistant, proxy, monkeypatch):
@@ -288,7 +432,6 @@ def test_catalog_ai_unpriced_local_usage_keeps_zero_gitsell_credits(catalog_assi
     local_vision(monkeypatch)
     monkeypatch.delenv("AI_ASSISTANT_PROVIDER_KEY")
     monkeypatch.setenv("SAAS_AI_FREE_TOKENS_PER_MONTH", "5000")
-    monkeypatch.setenv("SAAS_AI_PACKS_ENABLED", "1")
     event = uuid4()
     ai_budget.reserve_budget(a, ai_budget.ReservationRequest(event_id=event, max_tokens=5000))
     ai_budget.settle_model_usage(a, event, tokens=5000, gitsell_credits=0)
@@ -296,14 +439,7 @@ def test_catalog_ai_unpriced_local_usage_keeps_zero_gitsell_credits(catalog_assi
     assert local["actions"] == ["analyze", "edit"]
     req = draft_body(local, params, action="analyze", photo_id=image["id"], fields=["alt"])
     assert client.post(endpoint + "/drafts", headers=owner, json=req).status_code == 429
-    created = client.post(shop + "/hosting/ai-pack-invoices", headers=owner, json={
-        "request_id": str(uuid4()), "code": "ai-500k", "tokens": "500000", "amount_kopecks": "29000",
-    })
-    assert created.status_code == 201, created.text
-    paid = client.post(f"/internal/v1/billing/tenants/{a}/ai-pack-invoices/{created.json()['id']}/receipt",
-                       json={"bank_operation_id": uuid4().hex, "amount_kopecks": "29000"},
-                       headers={"Authorization": "Bearer test-operator-billing-token"})
-    assert paid.status_code == 200, paid.text
+    buy_ai_pack(client, a, owner, monkeypatch)
     replies.append(chat_reply({"alt": "Товар на светлом фоне"}, tokens=74))
     result = client.post(endpoint + "/drafts", headers=owner, json=req)
     assert result.status_code == 200 and result.json()["tokens"] == "74"
