@@ -4,13 +4,15 @@ import secrets
 from typing import Optional
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, HTTPException, Header, Request
+from fastapi import APIRouter, HTTPException, Header, Request, Response
 from pydantic import BaseModel, Field, EmailStr
 from sqlalchemy import MetaData, Table, insert, select, update
 
 from ..db import session_scope
+from ..mw.tenant import get_tenant_id
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services.email_templates import render_guest_order_link
+from .sale_terms import SaleTermsRepository, set_acceptance_version
 
 
 router = APIRouter(tags=["guest-orders"])
@@ -217,9 +219,11 @@ def create_guest_order_access_link(
 def get_guest_order_info(
     order_id: str,
     token: str,
+    response: Response,
 ):
     """Получает информацию о гостевом заказе по токену доступа"""
 
+    tenant_id = get_tenant_id()
     with session_scope() as s:
         md = MetaData()
         t_orders = Table("orders", md, autoload_with=s.bind)
@@ -250,7 +254,7 @@ def get_guest_order_info(
 
         # Получаем информацию о заказе
         order_row = (
-            s.execute(t_orders.select().where(t_orders.c.id == order_id))
+            s.execute(t_orders.select().where(t_orders.c.id == order_id, t_orders.c.tenant_id == tenant_id))
             .mappings()
             .first()
         )
@@ -301,7 +305,7 @@ def get_guest_order_info(
         # Отмечаем токен как использованный (опционально, можно оставить для повторного использования)
         # guest_access.mark_token_used(token)
 
-        return GuestOrderInfo(
+        result = GuestOrderInfo(
             order_id=order_id,
             status=order_row["status"],
             total=float(order_row["total"]) if order_row["total"] else None,
@@ -312,6 +316,11 @@ def get_guest_order_info(
             payment_status=payment_status,
             payment_url=payment_url,
         )
+        acceptance = SaleTermsRepository(s, tenant_id).find(order_id=order_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    if acceptance is not None:
+        set_acceptance_version(response, acceptance.version)
+    return result
 
 
 @router.post(

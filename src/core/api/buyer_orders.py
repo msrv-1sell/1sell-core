@@ -10,6 +10,7 @@ from ..mw.tenant import get_tenant_id
 from ..payments.schemas import RefundSummary
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
+from .sale_terms import SaleTermsRepository, set_acceptance_version
 
 router = APIRouter(tags=["buyer-orders"], responses={401: {"description": "Buyer session required"}})
 
@@ -79,6 +80,7 @@ def list_buyer_orders(
     responses={404: {"description": "Order not found in the buyer's shop"}},
 )
 def get_buyer_order(order_id: str, response: Response, credentials: BuyerBearer):
+    tenant_id = get_tenant_id()
     with session_scope() as session:
         orders, statement = _buyer_orders(session, credentials)
         order = session.execute(statement.where(orders.c.id == order_id)).mappings().one_or_none()
@@ -92,7 +94,10 @@ def get_buyer_order(order_id: str, response: Response, credentials: BuyerBearer)
             .order_by(items.c.id)
         ).mappings().all()
         refund_summary = get_refund_summary(
-            session, tenant_id=get_tenant_id(), order_id=order_id, payment_id=order["payment_id"],
+            session, tenant_id=tenant_id, order_id=order_id, payment_id=order["payment_id"],
         )
+        acceptance = SaleTermsRepository(session, tenant_id).find(order_id=order_id)
     response.headers["Cache-Control"] = "private, no-store"
+    if acceptance is not None:
+        set_acceptance_version(response, acceptance.version)
     return {**order, "items": item_rows, "refund_summary": refund_summary}
