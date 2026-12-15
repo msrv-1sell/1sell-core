@@ -18,6 +18,7 @@ from ..payments.service import TERMINAL_STATUSES, PaymentService
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
+from .sale_terms import SaleTermsRepository, set_acceptance_version
 
 router = APIRouter(tags=["buyer-orders"])
 PATH = "/orders/{order_id}/checkout/payment"
@@ -126,7 +127,7 @@ def _dispatch(service, stock, order, hold, *, preferred_host):
     return None
 
 
-def _payment(order_id, request, credentials, guest_session, *, start):
+def _payment(order_id, request, credentials, guest_session, *, start, response: Response | None = None):
     if integration_access_mode() != "saas":
         fail(404, "order_not_found", "Order not found")
     with session_scope() as session:
@@ -168,7 +169,7 @@ def _payment(order_id, request, credentials, guest_session, *, start):
         elif status is None:
             status = "pending" if hold.dispatch_started else "not_started"
 
-        return StorefrontOrderPayment(
+        result = StorefrontOrderPayment(
             order_id=order_id, payment_id=payment_id or hold.payment_id, payment_status=status,
             next_action=action, amount=row["amount"] if row else (hold.payment_amount or order["total"]),
             currency=hold.currency, reservation_state=hold.state,
@@ -176,6 +177,12 @@ def _payment(order_id, request, credentials, guest_session, *, start):
                 session, tenant_id=stock.tenant_id, order_id=order_id, payment_id=row["id"] if row else None,
             ),
         )
+        acceptance = None
+        if response is not None:
+            acceptance = SaleTermsRepository(session, stock.tenant_id).find(order_id=order_id)
+    if response is not None and acceptance is not None:
+        set_acceptance_version(response, acceptance.version)
+    return result
 
 
 @router.post(PATH, response_model=StorefrontOrderPayment)
@@ -185,9 +192,11 @@ def start_order_payment(order_id: str, request: Request, credentials: BuyerBeare
 
 
 @router.get(PATH, response_model=StorefrontOrderPayment)
-def get_order_payment(order_id: str, request: Request, credentials: BuyerBearer, guest_session: GuestSession = None):
+def get_order_payment(
+    order_id: str, request: Request, response: Response, credentials: BuyerBearer, guest_session: GuestSession = None,
+):
     """Read and reconcile a known payment after returning from the provider."""
-    return _payment(order_id, request, credentials, guest_session, start=False)
+    return _payment(order_id, request, credentials, guest_session, start=False, response=response)
 
 
 @router.post("/orders/{order_id}/cancel")

@@ -1,3 +1,5 @@
+import json
+from secrets import token_urlsafe
 from uuid import uuid4
 
 import pytest
@@ -12,6 +14,7 @@ from test_checkout_stock_reservations import buy
 from test_payment_reconciliation import runtime_role
 from test_saas_order_checkout import ORDERS, order_body, storefront
 from test_sale_terms_acceptance import configured_sale
+from test_storefront_order_payment import GUEST_SESSION
 
 
 VERSION_HEADER = "X-Sale-Terms-Version"
@@ -161,3 +164,65 @@ def test_guest_order_returns_recorded_terms_version(storefront, runtime_role, mo
     with session_scope(tenant_id=shop) as session:
         session.execute(text("DELETE FROM guest_order_access WHERE order_id IN (:order, :legacy)"),
                         {"order": order_id, "legacy": legacy_id})
+
+
+@pytest.mark.parametrize("access", ["buyer", "guest_session"])
+def test_payment_return_reads_recorded_terms_without_changing_checkout(storefront, runtime_role, monkeypatch, access):
+    client, shop, offer, host, foreign, integration, buyer_token = storefront
+    buyer = {**host, "Authorization": f"Bearer {buyer_token}"}
+    monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {"provider": "dev"}}))
+    with session_scope(tenant_id=shop) as session:
+        session.execute(text("UPDATE stocks SET qty = 2 WHERE offer_id=:offer"), {"offer": offer})
+
+    def create_for_return(terms):
+        # The storefront recovers this per-order session from its cookie and forwards it to Core.
+        actor = buyer if access == "buyer" else {**host, GUEST_SESSION: token_urlsafe(32)}
+        created = client.post(ORDERS, headers=actor, json={**order_body(offer), **terms})
+        assert created.status_code == 201, created.text
+        if access == "guest_session":
+            assert created.headers[GUEST_SESSION] == actor[GUEST_SESSION]
+        return created.json()["id"], actor
+
+    legacy_id, legacy_actor = create_for_return({})
+    first = publish_terms(shop)
+    order_id, actor = create_for_return({
+        "fulfillment_method": "pickup", "sale_terms_acceptance": {"version": first},
+    })
+    path = f"{ORDERS}/{order_id}/checkout/payment"
+    current = publish_terms(shop, first)
+    assert current != first
+    assert_private_version(client.get(f"{ORDERS}/{legacy_id}/checkout/payment", headers=legacy_actor), None)
+
+    for rejected, expected in (
+        (host, 401), ({**host, **integration}, 401), ({**actor, **foreign, "X-Tenant-Id": shop}, 404),
+        ({**host, GUEST_SESSION: token_urlsafe(32)}, 404),
+        ({**host, "Authorization": f"Bearer {buyer_token.replace('buyer-123-', 'buyer-456-', 1)}"}, 404),
+        ({**host, "Authorization": f"Bearer {buyer_token.replace('buyer-123-', 'expired-', 1)}"}, 401),
+    ):
+        assert_no_version(client.get(path, headers=rejected), expected)
+    if access == "guest_session":
+        assert_no_version(client.get(path, headers=legacy_actor), 404)
+        assert_no_version(client.get(path, headers=buyer), 404)
+
+    # A new return request only supplies the shop and the already established credentials.
+    before = client.get(path, headers=actor)
+    assert_private_version(before, first)
+    assert before.json()["payment_status"] == "not_started" and before.json()["payment_id"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(SaleTermsRepository, "find", fail_acceptance_read)
+        assert_no_version(client.get(path, headers=actor), 503)
+        started = client.post(path, headers=actor)
+        assert_no_version(started, 200)
+    paid = started.json()
+    assert paid["payment_status"] == "requires_action" and paid["payment_id"]
+    after = client.get(path, headers=actor)
+    assert_private_version(after, first)
+    assert after.json() == paid
+
+    if access == "guest_session":
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("""
+                UPDATE agent_stock_reservations SET guest_session_expires_at = now() - interval '1 minute'
+                WHERE tenant_id=:shop AND order_id=:order
+            """), {"shop": shop, "order": order_id})
+        assert_no_version(client.get(path, headers=actor), 404)
