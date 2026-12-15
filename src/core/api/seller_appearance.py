@@ -7,6 +7,7 @@ from fastapi import APIRouter, File, Form, Response, UploadFile
 
 from ..db import session_scope
 from ..media_scope import media_prefix, media_public_url
+from ..services.saas_legal import require_unrestricted_store
 from ..mw.auth import SELLER_PREFIX
 from ..mw.tenant import get_tenant_id
 from ..services import seller_memberships as sellers, storefront_appearance as appearance
@@ -58,6 +59,7 @@ def save_draft(tenant_id: TenantId, user_id: SellerUser, change: appearance.Draf
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.write")
+        require_unrestricted_store(tenant_id)
         return appearance.save_draft(session, tenant_id, change)
 
 
@@ -71,6 +73,7 @@ def upload_draft_image(
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.write")
+        require_unrestricted_store(tenant_id)
         appearance.configuration_lock(session, tenant_id)
         state = appearance.read_state(session, tenant_id)
         if state.draft_version != expected_draft_version:
@@ -89,6 +92,7 @@ def publish(tenant_id: TenantId, user_id: SellerUser, command: appearance.Publis
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.publish")
+        require_unrestricted_store(tenant_id)
         return appearance.publish_draft(session, tenant_id, user_id, command)
 
 
@@ -97,4 +101,5 @@ def restore(tenant_id: TenantId, user_id: SellerUser, command: appearance.Restor
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.publish")
+        require_unrestricted_store(tenant_id)
         return appearance.restore(session, tenant_id, user_id, command)

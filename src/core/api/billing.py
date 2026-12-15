@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
 from ..mw.tenant import integration_access_mode
-from ..services import ai_packs
+from ..services import ai_packs, saas_legal
 from ..services.hosting import (
     AiUsageTotals, HostingPeriodStatus, HostingPlan, ai_usage, hosting_period_status, hosting_plan,
     lock_hosting, order_usage, resource_limits, sku_usage, utc_month,
@@ -153,6 +153,8 @@ def set_tenant_plan(tenant_id: TenantId, update: PlanUpdate, credentials: Billin
                 text("SELECT plan FROM tenant_hosting_plans WHERE tenant_id = :tenant"),
                 {"tenant": tenant_id},
             )
+            if update.plan != HostingPlan.FREE and update.plan.value != previous:
+                saas_legal.require_paid_authority()
             assigned = session.scalar(text("""
                 INSERT INTO tenant_hosting_plans (tenant_id, plan)
                 SELECT id, :plan FROM tenants WHERE id = :tenant_id
@@ -265,19 +267,22 @@ def issue_hosting_invoice(
     try:
         with session_scope(tenant_id=tenant_id) as session:
             lock_hosting(session, tenant_id)
-            row = session.execute(text("""
+            row = None
+            if saas_legal.paid_authority_available():
+                row = session.execute(text("""
                 INSERT INTO hosting_invoices
                     (id, tenant_id, external_number, plan, currency, amount_kopecks, period_start, period_end)
                 SELECT :id, id, :external_number, :plan, :currency, :amount_kopecks, :period_start, :period_end
                 FROM tenants WHERE id = :tenant_id
                 ON CONFLICT (tenant_id, external_number) DO NOTHING
                 RETURNING *
-            """), {**terms, "id": uuid4(), "tenant_id": tenant_id}).mappings().one_or_none()
+                """), {**terms, "id": uuid4(), "tenant_id": tenant_id}).mappings().one_or_none()
             if row is None:
                 row = session.execute(text("""
                     SELECT * FROM hosting_invoices WHERE tenant_id = :tenant_id AND external_number = :external_number
                 """), {"tenant_id": tenant_id, "external_number": issue.external_number}).mappings().one_or_none()
                 if row is None:
+                    saas_legal.require_paid_authority()
                     raise HTTPException(404, detail={"code": "tenant_not_found"})
                 if any(row[key] != value for key, value in terms.items()):
                     raise HTTPException(409, detail={"code": "invoice_terms_conflict"})
@@ -311,6 +316,7 @@ def confirm_hosting_receipt(
                 return invoice_response(row)
             if row["bank_operation_id"] is not None:
                 raise HTTPException(409, detail={"code": "invoice_already_paid"})
+            saas_legal.require_paid_authority()
 
             overlap = session.scalar(text("""
                 SELECT EXISTS (

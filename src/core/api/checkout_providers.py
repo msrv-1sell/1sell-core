@@ -23,6 +23,7 @@ from ..services.checkout_shipping import (
 )
 from ..services.checkout_provider_profiles import profile_lock
 from ..services.checkout_provider_schemas import PositiveInt, ShippingCity
+from ..services.saas_legal import require_store_policy
 from .sale_terms import SaleTermsRepository
 
 router = APIRouter(tags=["checkout"])
@@ -85,6 +86,7 @@ def checkout_providers() -> CheckoutProviders:
 @router.post("/checkout/shipping/quote", operation_id="quoteCheckoutShipping", response_model=CheckoutShippingQuote, response_model_exclude_none=True)
 def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
     tenant_id = get_tenant_id()
+    require_store_policy(tenant_id)
     with session_scope() as session:
         status, config = cdek_configuration(tenant_id, session=session)
         if config is None:

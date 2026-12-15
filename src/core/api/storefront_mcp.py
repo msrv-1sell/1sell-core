@@ -20,6 +20,7 @@ from starlette.responses import JSONResponse
 
 from ..db import session_scope
 from ..mw.tenant import STOREFRONT_MCP_PATH, get_tenant_id, integration_access_mode
+from ..services.saas_legal import require_store_policy
 from ..repositories.agent_checkout import AgentCheckoutRepository
 from . import agent_checkout as checkout, catalog
 
@@ -168,6 +169,8 @@ def build_storefront_mcp():
             return tool_result({"error": "buyer_grant_required"}, error=True)
         try:
             arguments = TOOLS[name][0].model_validate(params.arguments or {})
+            if name in PUBLIC_TOOLS:
+                require_store_policy(get_tenant_id())
             if name == "search_products":
                 data = await run_in_threadpool(search_products, arguments, origin)
             elif name == "get_product":

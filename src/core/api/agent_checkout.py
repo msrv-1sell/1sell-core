@@ -24,6 +24,7 @@ from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
 from ..repositories.payments import get_refund_summary
 from .orders_create import configured_shipping, persist_order
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
+from ..services.saas_legal import require_sale_configuration, require_store_policy
 
 
 class ErrorDetail(BaseModel):
@@ -248,6 +249,7 @@ def create_grant(
         buyer = require_buyer(session, credentials)
         token = "agent_" + token_urlsafe(32)
         tenant_id = get_tenant_id()
+        require_store_policy(tenant_id)
         expires_at = min(utcnow() + GRANT_TTL, buyer["expires_at"])
         grant_id = uuid4().hex
         limits = body.model_dump() if body is not None else {}
@@ -289,7 +291,9 @@ def create_quote(
     with session_scope() as session:
         repository = AgentCheckoutRepository(session, get_tenant_id())
         grant = require_grant(repository, credentials, lock=True)
+        require_store_policy(repository.tenant_id)
         current = SaleTermsRepository(session, repository.tenant_id).current()
+        require_sale_configuration(current)
         pickup_shipping(current)
         terms = calculate(repository, body.items)
         check_grant_limit(grant, terms)
@@ -347,6 +351,9 @@ def confirm_quote(
         acceptance = payload.sale_terms_acceptance if payload else None
         recorded = sale_terms.find(quote_id=quote.id)
         current = sale_terms.current()
+        if quote.confirmed_at is None:
+            require_store_policy(quote.tenant_id)
+            require_sale_configuration(current)
         check_pickup_version(current, recorded)
         terms = recorded if recorded is not None else current
         sale_terms.validate(acceptance, terms)
@@ -456,12 +463,14 @@ def purchase_quote(
         if grant.expires_at <= utcnow():
             fail(401, "unauthorized", "Agent grant expired")
         if quote.order_id is None:
+            require_store_policy(tenant_id)
             require_live_quote(quote, utcnow())
             if quote.confirmed_at is None:
                 fail(409, "quote_unconfirmed", "Buyer confirmation required")
             sale_terms = SaleTermsRepository(session, tenant_id)
             accepted = sale_terms.find(quote_id=quote.id)
             current = sale_terms.current()
+            require_sale_configuration(current)
             shipping = check_pickup_version(current, accepted)
             if accepted is None:
                 sale_terms.validate(None, current)

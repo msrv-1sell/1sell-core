@@ -17,6 +17,7 @@ from ..api.ai_budget import (
     reserve_budget, settle_budget, settle_model_usage,
 )
 from .hosting import MAX_AI_TOKENS, RESERVATION_TOKENS
+from .saas_legal import model_calls_allowed
 
 logger = logging.getLogger(__name__)
 MAX_OUTPUT_TOKENS = 380
@@ -24,7 +25,7 @@ Output = TypeVar("Output", bound=BaseModel)
 
 
 def configured_model() -> str | None:
-    return os.getenv("AI_ASSISTANT_MODEL") if os.getenv("AI_ASSISTANT_PROVIDER_KEY") else None
+    return os.getenv("AI_ASSISTANT_MODEL") if model_calls_allowed() and os.getenv("AI_ASSISTANT_PROVIDER_KEY") else None
 
 
 def provider_text_screening() -> bool:
@@ -47,6 +48,8 @@ def configured_credit_price() -> int | None:
 
 async def run_model(tenant_id: str, model_name: str, input_text: str, instructions: str,
                     output_type: type[Output]) -> Output:
+    if not model_calls_allowed():
+        raise HTTPException(403, detail={"code": "ai_budget_unavailable"})
     from agents import Agent, ModelSettings, OpenAIResponsesModel, RunConfig, Runner
     from agents.exceptions import AgentsException
     from openai import AsyncOpenAI, OpenAIError

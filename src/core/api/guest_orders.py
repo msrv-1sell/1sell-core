@@ -12,6 +12,7 @@ from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services.email_templates import render_guest_order_link
+from ..services.saas_legal import require_store_policy
 from .sale_terms import SaleTermsRepository, set_acceptance_version
 
 
@@ -159,6 +160,7 @@ def create_guest_order_access_link(
                 },
             )
 
+        require_store_policy(order_row["tenant_id"])
         # Создаём токен доступа (действует 30 дней)
         expires_at = datetime.now(timezone.utc) + EMAIL_LINK_TTLS["guest_order_link"]
         access_token = guest_access.create_access_token(

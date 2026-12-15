@@ -27,6 +27,7 @@ from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
+from ..services.saas_legal import require_sale_configuration, require_store_policy
 
 
 class OrderItemIn(BaseModel):
@@ -501,7 +502,10 @@ def create_order(
                     return accepted_order_response(s, existing)
             raise HTTPException(status_code=409, detail="Order already exists")
 
+        require_store_policy(tenant_id)
         terms = sale_terms.current()
+        if storefront:
+            require_sale_configuration(terms)
         if (terms is not None and terms.settings is not None and not storefront
                 and getattr(request.state, "integration_authorized", False) and acceptance is None):
             terms = None

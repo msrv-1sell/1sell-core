@@ -14,6 +14,7 @@ import httpx
 from PIL import Image, ImageEnhance, ImageOps
 
 from .assistant_model import provider_text_screening
+from .saas_legal import model_calls_allowed
 
 _PREVIEW_LIMIT = 900 * 1024
 _FRAME_LIMIT = 12 * 1024 * 1024
@@ -101,7 +102,7 @@ def uses_local_vision(action: str) -> bool:
 
 
 def available_actions() -> list[str]:
-    if os.getenv("AI_CATALOG_ENABLED") != "1":
+    if not model_calls_allowed() or os.getenv("AI_CATALOG_ENABLED") != "1":
         return []
     try:
         base = _endpoint()

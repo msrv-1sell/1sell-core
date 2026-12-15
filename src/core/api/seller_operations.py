@@ -33,7 +33,7 @@ from ..repositories.offer_batch import OfferBatchRepository
 from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscrepancies, list_discrepancies
 from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
-from ..services import ai_packs, hosting, seller_sync
+from ..services import ai_packs, hosting, saas_legal, seller_sync
 from ..services.checkout_shipping import ProviderStatus, cdek_configuration
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
@@ -76,6 +76,8 @@ def seller_session(tenant_id, user_id, operation, *, write=False, lock_hosting=F
         membership = require_membership(session, tenant_id, user_id, operation)
         if owner_only and membership["role"] != "owner":
             raise seller_error(403, "seller_operation_forbidden")
+        if write and operation in {"catalog.write", "appearance.write", "appearance.publish"}:
+            saas_legal.require_unrestricted_store(tenant_id)
         yield session
 
 
@@ -1189,6 +1191,12 @@ def payment_discrepancies(
         return list_discrepancies(session, tenant_id, state=state, order_id=order_id, limit=limit)
 
 
+@router.get("/{tenant_id}/legal/restriction", response_model=saas_legal.RestrictionStatus, include_in_schema=False)
+def get_legal_restriction(tenant_id: TenantId, user_id: SellerUser):
+    with seller_session(tenant_id, user_id, "staff.manage", owner_only=True):
+        return saas_legal.restriction_status(tenant_id)
+
+
 @router.get("/{tenant_id}/hosting", response_model=SellerHostingSummary, operation_id="getSellerHostingSummary")
 def hosting_summary(tenant_id: TenantId, user_id: SellerUser):
     now = datetime.now(timezone.utc)
@@ -1253,6 +1261,7 @@ def create_pro_invoice(tenant_id: TenantId, user_id: SellerUser, quote: ProQuote
             FROM hosting_invoices WHERE tenant_id = :tenant AND external_number = :number
         """), params).mappings().one_or_none()
         if row is None:
+            saas_legal.require_paid_authority()
             terms = quote.model_dump()
             if (hosting.pro_quote(session, tenant_id, now) != terms
                     and hosting.pro_quote(session, tenant_id, now, annual=True) != terms):

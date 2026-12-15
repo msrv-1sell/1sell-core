@@ -27,7 +27,7 @@ from ..media_scope import managed_media_key, owns_media_key
 from ..mw.auth import SELLER_PREFIX
 from ..mw.tenant import integration_access_mode
 from ..repositories.products_batch import ProductBatchRepository
-from ..services import assistant_model, catalog_ai_drafts, catalog_ai_provider as provider, hosting, seller_agent
+from ..services import assistant_model, catalog_ai_drafts, catalog_ai_provider as provider, hosting, saas_legal, seller_agent
 from ..services.seller_memberships import ROLE_OPERATIONS, lock_active_shop, seller_error
 from . import ai_budget
 from .seller_memberships import SellerUser, TenantId
@@ -179,6 +179,8 @@ def access(session, tenant_id, user_id, *, write=False):
     role, _, available = seller_agent.block_access(session, tenant_id, user_id, lock=write)
     if "catalog" not in available or not {"catalog.read", "catalog.write"}.issubset(ROLE_OPERATIONS[role]):
         raise seller_error(403, "seller_agent_block_forbidden")
+    if write:
+        saas_legal.require_unrestricted_store(tenant_id)
     catalog_ai_drafts.set_author(session, user_id)
 
 
@@ -253,6 +255,8 @@ def source_context(product):
 
 
 def configured_actions(session, tenant_id):
+    if not saas_legal.model_calls_allowed():
+        return []
     plan, _ = hosting.hosting_plan(session, tenant_id, datetime.now(timezone.utc))
     if not hosting.ai_token_limit(plan, tenant_id):
         return []
@@ -318,6 +322,8 @@ def begin_draft(tenant_id, user_id, data):
             if old["state"] == "failed":
                 raise provider_error(old["error_code"])
             if data.action == "generate" and old["retry_ready"]:
+                if not saas_legal.model_calls_allowed():
+                    raise provider_error("catalog_ai_disabled")
                 _, product = read_product(session, tenant_id, old["external_id"])
                 if product["id"] != old["product_id"]:
                     raise seller_error(409, "catalog_ai_version_changed")

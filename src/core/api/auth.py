@@ -28,6 +28,7 @@ from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services.email_templates import render_signup_verification, render_password_reset
 from ..services.email_sender import EmailSender
+from ..services import saas_legal
 from ..repositories.password_resets import PasswordResetsRepository
 
 
@@ -301,6 +302,9 @@ def signup(
         users = UsersRepository(s)
         email_otps = EmailOtpsRepository(s)
         existing = users.get_by_email(str(req.email))
+        if (not existing or not existing["is_confirmed"]) and saas_legal.store_access_error(get_tenant_id()):
+            # This endpoint is also the OTP sign-in entry point. Keep account existence private.
+            return {"status": "ok"}
 
         # Генерируем 4-значный OTP код
         code = f"{secrets.randbelow(10000):04d}"
@@ -348,7 +352,7 @@ def signup(
         thread.start()
 
         # В dev режиме возвращаем код для тестирования
-        if os.getenv("EXPOSE_CONFIRM_CODE") == "1":
+        if saas_legal.mode() == "pilot" and os.getenv("EXPOSE_CONFIRM_CODE") == "1":
             return {"status": "ok", "code": code}
         return {"status": "ok"}
 
@@ -360,6 +364,8 @@ def password_register(
     accept_language: str | None = Header(default=None, alias="Accept-Language"),
 ):
     """Регистрация пользователя в парольном потоке."""
+
+    saas_legal.require_store_policy(get_tenant_id())
 
     auth_mode = os.getenv("AUTH_MODE", "otp")
     allow_password = auth_mode in {"password", "otp+password"}
@@ -413,6 +419,8 @@ def confirm(req: ConfirmRequest):
         user = users.get_by_email(str(req.email))
         if not user:
             return {"status": "not_found"}
+        if not user["is_confirmed"]:
+            saas_legal.require_store_policy(get_tenant_id())
 
         # Проверяем OTP код
         otp_data = email_otps.get_valid(str(req.email), req.code)

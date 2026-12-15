@@ -37,6 +37,7 @@ from ..services.checkout_provider_schemas import (
     YookassaWrite,
 )
 from ..services import checkout_shipping
+from ..services.saas_legal import require_store_policy
 from ..services.checkout_shipping import (
     build_cdek,
     cdek_configuration,
@@ -181,6 +182,7 @@ def _observe(tenant_id, user_id, provider, action, result, version):
 
 def _check_draft(tenant_id, user_id, provider, payload, action):
     with seller_session(tenant_id, user_id, "integrations.manage") as session:
+        require_store_policy(tenant_id)
         _require_management(session, tenant_id, provider)
         draft = _parse_payload(provider, payload)
         current = seller_profile(session, tenant_id, provider)
@@ -223,6 +225,7 @@ def check_provider_settings(tenant_id: TenantId, provider: Provider, user_id: Se
         version = draft.expected_version
     else:
         with seller_session(tenant_id, user_id, "integrations.manage") as session:
+            require_store_policy(tenant_id)
             _require_management(session, tenant_id, provider)
             current = seller_profile(session, tenant_id, provider)
             version = current.version if current else None
@@ -245,6 +248,8 @@ def _change_provider(tenant_id, user_id, provider, action, expected: UUID | None
     with seller_session(tenant_id, user_id, "integrations.manage") as session:
         profile_lock(session, tenant_id, provider, write=True)
         require_membership(session, tenant_id, user_id, "integrations.manage")
+        if action == "put":
+            require_store_policy(tenant_id)
         _require_management(session, tenant_id, provider, require_adapter=action == "put")
         current = seller_profile(session, tenant_id, provider)
         version = current.version if current else None

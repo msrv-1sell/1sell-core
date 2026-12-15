@@ -12,6 +12,7 @@ from pydantic import BaseModel, StringConstraints
 from sqlalchemy import text
 
 from ..mw.tenant import integration_access_mode
+from .saas_legal import paid_authority_available
 
 
 class HostingPlan(str, Enum):
@@ -186,7 +187,8 @@ def ai_budget_usage(session, tenant_id, start, end, *, included_limit: int) -> A
 
 def pro_quote(session, tenant_id, at, *, annual=False):
     price = os.getenv("SAAS_PRO_ANNUAL_KOPECKS" if annual else "SAAS_PRO_MONTHLY_KOPECKS", "")
-    if integration_access_mode() != "saas" or not re.fullmatch(r"[1-9][0-9]{0,11}", price):
+    if (integration_access_mode() != "saas" or not paid_authority_available()
+            or not re.fullmatch(r"[1-9][0-9]{0,11}", price)):
         return None
     if hosting_plan(session, tenant_id, at)[0] == HostingPlan.ENTERPRISE:
         return None

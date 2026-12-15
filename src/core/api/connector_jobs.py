@@ -14,6 +14,7 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field,
 
 from ..admin import _operator_secret
 from ..db import session_scope
+from ..services.saas_legal import require_store_policy, store_access_error
 from ..mw.auth import JOBS_PREFIX
 from ..repositories.api_keys import ApiKeysRepository, CONNECTOR_CHANNEL, connector_channel
 from ..repositories.connector_jobs import ConnectorJobsRepository
@@ -136,6 +137,8 @@ def enqueue_job(job: JobSubmission, response: Response):
     with session_scope(tenant_id=job.tenant_id) as session:
         if not TenantsRepository(session).is_enabled(job.tenant_id):
             raise HTTPException(404, detail={"code": "active_tenant_required"})
+        if job.type != "push_statuses":
+            require_store_policy(job.tenant_id)
         queue = ConnectorJobsRepository(session, job.tenant_id, job.channel)
         row, created = queue.enqueue(job.request_key, job.type, job.payload, job.max_attempts)
         if (row["job_type"] != job.type or row["max_attempts"] != job.max_attempts
@@ -158,6 +161,10 @@ def pending_jobs(response: Response, connector: Connector, type: JobType | None 
     response.headers["X-Connector-Channel"] = channel
     with session_scope(tenant_id=tenant) as session:
         queue = ConnectorJobsRepository(session, tenant, channel)
+        if store_access_error(tenant):
+            if type is not None and type != "push_statuses":
+                return []
+            type = "push_statuses"
         return [Job.model_validate(row) for row in queue.pending(type, limit)]
 
 
@@ -176,6 +183,8 @@ def claim_job(job_id: UUID, claim: JobClaim, response: Response, connector: Conn
             if is_running and row["attempt"] == claim.expected_attempt + 1 and now < row["lease_end"]:
                 return LeasedJob.model_validate(row)
             raise HTTPException(409, detail={"code": "job_claim_expired"})
+        if row["job_type"] != "push_statuses":
+            require_store_policy(tenant)
         due = row["lease_end"] if is_running else row["not_before"]
         if (row["status"] not in {"pending", "running"} or row["attempt"] != claim.expected_attempt
                 or row["attempt"] >= row["max_attempts"] or now < due):

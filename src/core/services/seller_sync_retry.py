@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import text
 
 from ..db import session_scope
+from .saas_legal import require_store_policy
 from ..repositories.connector_jobs import ConnectorJobsRepository, MarketplaceChannel
 from . import seller_agent as agent
 from . import seller_memberships as sellers
@@ -137,6 +138,7 @@ def preview(tenant_id: str, inputs: RetryPreview, *, user_id: int | None = None,
         queue.lock_status_sync()
         sellers.lock_active_shop(session, tenant_id)
         actor, grant = _preview_actor(session, tenant_id, user_id, token_hash, lock=True)
+        require_store_policy(tenant_id)
         source = _failure_source(queue, inputs.channel)
         now = queue.clock()
         if grant is not None:
@@ -254,6 +256,7 @@ def confirm(tenant_id: str, user_id: int, proposal_id: UUID) -> RetryProposal:
             raise sellers.seller_error(404, "seller_sync_retry_not_found")
         grant_expiry = _confirmation_source(session, tenant_id, row, user_id)
         if row["state"] == "pending":
+            require_store_policy(tenant_id)
             proposal = _confirm_pending(session, queue, tenant_id, user_id, row, grant_expiry)
         else:
             if grant_expiry is not None:

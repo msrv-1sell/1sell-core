@@ -11,6 +11,7 @@ from sqlalchemy import text
 
 from ..api import seller_operations
 from ..db import session_scope
+from .saas_legal import require_unrestricted_store
 from . import seller_memberships as sellers, storefront_appearance as appearance
 from . import seller_sync
 
@@ -173,4 +174,5 @@ def change_appearance_draft(tenant_id: str, change: appearance.DraftChange, *, u
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         authorize_blocks(session, tenant_id, "appearance_draft", user_id=user_id, token_hash=token_hash)
+        require_unrestricted_store(tenant_id)
         return appearance.save_draft(session, tenant_id, change)

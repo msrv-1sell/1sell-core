@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 
 EMAIL_LINK_TTLS = {
     "signup_verification": timedelta(minutes=10),
+    "seller_legal_verification": timedelta(minutes=10),
     "password_reset": timedelta(minutes=30),
     "guest_order_link": timedelta(days=30),
 }

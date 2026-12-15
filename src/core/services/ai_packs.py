@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from ..mw.tenant import integration_access_mode
 from .hosting import is_demo_assistant, utc_month
+from .saas_legal import paid_authority_available, require_paid_authority
 
 PackCode = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,31}$")]
 PackTokens = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]{0,15}$")]
@@ -38,6 +39,8 @@ class PackInvoice(PackOffer):
 
 
 def pack_offers(tenant_id: str) -> list[PackOffer]:
+    if not paid_authority_available():
+        return []
     if integration_access_mode() != "saas" or os.getenv("SAAS_AI_PACKS_ENABLED") != "1" or is_demo_assistant(tenant_id):
         return []
     return [PackOffer(code=code, tokens=str(tokens), amount_kopecks=str(amount)) for code, tokens, amount in TEST_PACKS]
@@ -70,6 +73,7 @@ def issue_invoice(session, tenant_id: str, request: CreatePackInvoice) -> PackIn
         ):
             raise HTTPException(409, detail={"code": "seller_ai_pack_request_conflict"})
         return invoice_response(existing)
+    require_paid_authority()
     offers = pack_offers(tenant_id)
     if not offers:
         raise HTTPException(409, detail={"code": "seller_ai_pack_unavailable"})
@@ -97,6 +101,7 @@ def confirm_receipt(session, tenant_id: str, invoice_id: UUID, amount: int, oper
         return invoice_response(row)
     if row["bank_operation_id"] is not None:
         raise HTTPException(409, detail={"code": "invoice_already_paid"})
+    require_paid_authority()
     paid = session.execute(text("""
         UPDATE ai_pack_invoices SET bank_operation_id = :operation, paid_at = clock_timestamp()
         WHERE tenant_id = :tenant AND id = :id RETURNING *

@@ -114,6 +114,31 @@ def storefront_tenant(request: Request) -> str | None:
     return None
 
 
+def legal_storefront_refusal(request: Request, tenant_id: str) -> JSONResponse | None:
+    from ..services import saas_legal
+
+    if saas_legal.mode() == "pilot":
+        return None
+    path = request.url.path.rstrip("/")
+    if path.startswith(("/api/v1/auth/google/", "/api/v1/auth/vk/", "/api/v1/auth/oauth/", "/api/v1/utils/address/")):
+        code = "store_legal_unavailable"
+    elif (path.startswith(("/api/v1/catalog/", "/media/")) or path == "/api/v1/meta/appearance"
+            or ((path == "/api/v1/cart" or path.startswith("/api/v1/cart/")) and request.method != "DELETE")
+            or (path.startswith("/api/v1/account/addresses") and request.method in {"POST", "PATCH"})):
+        code = saas_legal.store_access_error(tenant_id)
+    elif request.method in {"POST", "PUT", "PATCH"} and path in {
+        "/api/v1/products:batch", "/api/v1/offers:batch", "/api/v1/prices:batch", "/api/v1/stocks:batch",
+        "/admin/media/upload-url", "/admin/media/attach",
+    } and saas_legal.restriction_status(tenant_id).restricted:
+        code = "seller_store_restricted"
+    else:
+        return None
+    if code is None:
+        return None
+    return JSONResponse(status_code=403, headers={"Cache-Control": "no-store"},
+                        content={"error": {"code": code, "message": code}})
+
+
 class TenantMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         tenant_id = getattr(request.state, "integration_tenant_id", None)
@@ -140,6 +165,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
                     )
             else:
                 tenant_id = ""
+        refusal = legal_storefront_refusal(request, tenant_id)
+        if refusal is not None:
+            return refusal
         scope = tenant_var.set(tenant_id)
         try:
             response = await call_next(request)

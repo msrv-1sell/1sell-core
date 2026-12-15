@@ -14,7 +14,7 @@ from sqlalchemy import text
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
 from ..mw.tenant import integration_access_mode
-from ..services import ai_packs
+from ..services import ai_packs, saas_legal
 from ..services.hosting import MAX_AI_TOKENS, ai_budget_usage, ai_token_limit, hosting_plan, lock_hosting, utc_month
 from .billing import TenantId
 
@@ -86,6 +86,8 @@ def reserve_budget(
 
 def reserve_budget_in_session(session, tenant_id: str, data: ReservationRequest,
                               *, gitsell_microrubles_per_credit: int | None = None) -> ReservationState:
+    if not saas_legal.model_calls_allowed():
+        raise HTTPException(403, detail={"code": "ai_budget_unavailable"})
     params = {"tenant": tenant_id, "event": data.event_id, "max_tokens": data.max_tokens,
               "credit_price": gitsell_microrubles_per_credit}
     lock_hosting(session, tenant_id)
