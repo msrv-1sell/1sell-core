@@ -10,6 +10,7 @@ from ..db import session_scope
 from ..repositories.api_keys import ApiKeysRepository, connector_channel
 from ..repositories.tenants import TenantsRepository
 from ..mw.tenant import integration_access_mode
+from ..services.saas_legal import require_store_policy
 
 
 _SHOW_INTERNAL = os.getenv("DOCS_INTERNAL", "0") == "1"
@@ -52,6 +53,7 @@ def create_key(role: str, tenant_id: str | None = None, integration_source: Lite
                 raise HTTPException(status_code=422, detail="invalid_role")
             if not tenant_id or not TenantsRepository(s).is_enabled(tenant_id):
                 raise HTTPException(status_code=422, detail="active_tenant_required")
+            require_store_policy(tenant_id)
         repo = ApiKeysRepository(s)
         repo.create(key, role, tenant_id, integration_source)
         s.commit()

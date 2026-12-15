@@ -136,6 +136,8 @@ def admin_keys(secret: bytes = Depends(_operator_secret)) -> str:
 
 @router.post("/admin/keys/create", dependencies=[Depends(_verify_csrf)])
 def admin_keys_create(role: str = Form(...), tenant_id: str = Form(default=""), channel: str = Form(default="")):
+    from .services.saas_legal import require_store_policy
+
     key = secrets.token_urlsafe(24)
     if role == "connector":
         role = f"connector:{channel}"
@@ -148,6 +150,7 @@ def admin_keys_create(role: str = Form(...), tenant_id: str = Form(default=""), 
                 raise HTTPException(status_code=422, detail="invalid_role")
             if not tenant_id or not TenantsRepository(s).is_enabled(tenant_id):
                 raise HTTPException(status_code=422, detail="active_tenant_required")
+            require_store_policy(tenant_id)
         repo = ApiKeysRepository(s)
         repo.create(key, role, tenant_id or None)
         s.commit()
@@ -450,9 +453,12 @@ def admin_tenants_state(tenant_id: str = Form(min_length=1, max_length=128), ena
 
 @router.post("/admin/seller/invitations", dependencies=[Depends(_verify_csrf)], status_code=201)
 def invite_shop_owner(email: EmailStr = Form(...), tenant_id: str = Form(min_length=1, max_length=128)):
+    from .services.saas_legal import require_store_policy
+
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_no_owner(session, tenant_id)
+        require_store_policy(tenant_id)
         return sellers.issue_invitation(session, tenant_id, email, "owner")
 
 

@@ -137,8 +137,7 @@ def enqueue_job(job: JobSubmission, response: Response):
     with session_scope(tenant_id=job.tenant_id) as session:
         if not TenantsRepository(session).is_enabled(job.tenant_id):
             raise HTTPException(404, detail={"code": "active_tenant_required"})
-        if job.type != "push_statuses":
-            require_store_policy(job.tenant_id)
+        require_store_policy(job.tenant_id)
         queue = ConnectorJobsRepository(session, job.tenant_id, job.channel)
         row, created = queue.enqueue(job.request_key, job.type, job.payload, job.max_attempts)
         if (row["job_type"] != job.type or row["max_attempts"] != job.max_attempts

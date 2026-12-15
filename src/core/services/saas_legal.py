@@ -250,6 +250,15 @@ def require_store_policy(tenant_id: str):
         raise seller_error(403, error)
 
 
+def registration_code_purpose(tenant_id: str) -> str | None:
+    if mode() == "pilot":
+        return None
+    require_store_policy(tenant_id)
+    decision = store_decision(tenant_id)
+    content = canonical([tenant_id, decision.policy.model_dump(mode="json")])
+    return "buyer-registration:" + sha256(content.encode()).hexdigest()
+
+
 def require_sale_configuration(terms):
     if mode() != "pilot" and (terms is None or terms.settings is None):
         raise seller_error(403, "store_legal_unavailable")

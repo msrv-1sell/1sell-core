@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Header, HTTPException, status  # type: ignore[import]
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status  # type: ignore[import]
 from pydantic import BaseModel, Field, ConfigDict, constr  # type: ignore[import]
 
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
+from ..repositories.access_tokens import AccessTokensRepository
 from ..repositories.user_addresses import UserAddressesRepository
+from ..repositories.users import UsersRepository
 
 
 router = APIRouter(tags=["account"], prefix="/account/addresses")
@@ -84,18 +86,26 @@ class UserAddress(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
 
-def _require_user_id(x_user_id: str | None) -> int:
-    if not x_user_id:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication_required")
-    try:
-        return int(x_user_id)
-    except ValueError as exc:  # pragma: no cover - defensive
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="invalid_user_id") from exc
+def _require_confirmed_account(request: Request, response: Response) -> int:
+    authorization = request.headers.getlist("authorization")
+    if len(authorization) == 1:
+        scheme, _, credential = authorization[0].partition(" ")
+        if scheme.lower() == "bearer" and 0 < len(credential) <= 512:
+            with session_scope() as session:
+                token = AccessTokensRepository(session).get_valid(credential)
+                if token is not None:
+                    user = UsersRepository(session).get_by_id(token["user_id"])
+                    if user and user["is_confirmed"]:
+                        response.headers["Cache-Control"] = "private, no-store"
+                        return user["id"]
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication_required")
+
+
+AddressUser = Annotated[int, Depends(_require_confirmed_account)]
 
 
 @router.get("", response_model=list[UserAddress])
-def list_user_addresses(x_user_id: str | None = Header(default=None, alias="X-User-Id")) -> list[UserAddress]:
-    user_id = _require_user_id(x_user_id)
+def list_user_addresses(user_id: AddressUser) -> list[UserAddress]:
     tenant_id = get_tenant_id()
 
     with session_scope() as session:
@@ -107,9 +117,8 @@ def list_user_addresses(x_user_id: str | None = Header(default=None, alias="X-Us
 @router.post("", response_model=UserAddress, status_code=status.HTTP_201_CREATED)
 def create_user_address(
     payload: UserAddressCreate,
-    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    user_id: AddressUser,
 ) -> UserAddress:
-    user_id = _require_user_id(x_user_id)
     tenant_id = get_tenant_id()
 
     with session_scope() as session:
@@ -139,9 +148,8 @@ def create_user_address(
 def update_user_address(
     address_id: int,
     payload: UserAddressUpdate,
-    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    user_id: AddressUser,
 ) -> UserAddress:
-    user_id = _require_user_id(x_user_id)
     tenant_id = get_tenant_id()
 
     with session_scope() as session:
@@ -168,9 +176,8 @@ def update_user_address(
 @router.delete("/{address_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_user_address(
     address_id: int,
-    x_user_id: str | None = Header(default=None, alias="X-User-Id"),
+    user_id: AddressUser,
 ) -> None:
-    user_id = _require_user_id(x_user_id)
     tenant_id = get_tenant_id()
 
     with session_scope() as session:

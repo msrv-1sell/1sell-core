@@ -129,8 +129,8 @@ def legal_storefront_refusal(request: Request, tenant_id: str) -> JSONResponse |
     elif request.method in {"POST", "PUT", "PATCH"} and path in {
         "/api/v1/products:batch", "/api/v1/offers:batch", "/api/v1/prices:batch", "/api/v1/stocks:batch",
         "/admin/media/upload-url", "/admin/media/attach",
-    } and saas_legal.restriction_status(tenant_id).restricted:
-        code = "seller_store_restricted"
+    }:
+        code = saas_legal.store_access_error(tenant_id)
     else:
         return None
     if code is None:

@@ -69,7 +69,7 @@ class AccessTokensRepository:
 
         result = self.session.execute(
             update(self._access_tokens)
-            .where(self._access_tokens.c.user_id == user_id)
+            .where(self._access_tokens.c.user_id == user_id, self._access_tokens.c.revoked_at.is_(None))
             .values(revoked_at=now)
         )
         return result.rowcount

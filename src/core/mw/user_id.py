@@ -20,6 +20,8 @@ class UserIdMiddleware(BaseHTTPMiddleware):
         if (
             getattr(request.state, "integration_tenant_id", None) is not None
             or path.rstrip("/") in OPERATOR_PATHS
+            or path.rstrip("/") == "/api/v1/account/addresses"
+            or path.startswith("/api/v1/account/addresses/")
             or path.startswith(("/api/v1/agent-checkout/", BILLING_PREFIX + "/", SELLER_PREFIX + "/"))
             or is_buyer_order_request(request)
             or (integration_access_mode() == "saas" and is_storefront_payment(request))

@@ -81,7 +81,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             or path == STOREFRONT_MCP_PATH
             or path.startswith("/docs/")
             or path.startswith("/api/v1/catalog/")
-            or (mode == "saas" and path.startswith(("/media/", "/api/v1/account/addresses")))
+            or (mode == "saas" and path.startswith("/media/"))
+            or path.rstrip("/") == "/api/v1/account/addresses"
+            or path.startswith("/api/v1/account/addresses/")
             or path.startswith(("/api/v1/auth/", SELLER_PREFIX + "/"))
             or path.startswith(("/api/v1/agent-checkout/", "/api/v1/assistant/"))
             or is_buyer_order_request(request)

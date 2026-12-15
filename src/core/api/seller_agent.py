@@ -16,6 +16,7 @@ from ..mw.auth import SELLER_PREFIX
 from ..services import assistant_model, hosting, seller_agent as agent, seller_memberships as sellers
 from ..services import storefront_appearance as appearance
 from ..services import seller_sync_retry as sync_retry
+from ..services.saas_legal import require_store_policy
 from ..services.seller_sync import SyncDetailBody
 from .seller_memberships import SellerUser, TenantId
 
@@ -277,6 +278,7 @@ def issue_mcp_grant(tenant_id: TenantId, user_id: SellerUser, request: GrantRequ
         _, _, available = agent.block_access(session, tenant_id, user_id)
         if not request.blocks <= set(available) or ("sync_retry" in request.blocks and "sync" not in request.blocks):
             raise sellers.seller_error(403, "seller_agent_block_forbidden")
+        require_store_policy(tenant_id)
         blocks = [block for block in available if block in request.blocks and block != "sync_retry"]
         retry = "sync_retry" in request.blocks
         session.execute(text("""

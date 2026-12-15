@@ -231,8 +231,9 @@ def create_app() -> FastAPI:
 
     # Публичные эндпоинты аутентификации
     try:
-        from .api.auth import router as auth_router  # type: ignore
+        from .api.auth import router as auth_router, seller_auth_router  # type: ignore
         app.include_router(auth_router, prefix="/api/v1")
+        app.include_router(seller_auth_router)
         from .api.meta import router as meta_router  # type: ignore
         app.include_router(meta_router, prefix="/api/v1")
         if demo_oauth_enabled():

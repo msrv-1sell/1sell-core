@@ -10,6 +10,8 @@ from pydantic import BaseModel, EmailStr, SecretStr
 from ..db import session_scope
 from ..mw.auth import SELLER_PREFIX
 from ..repositories.access_tokens import AccessTokensRepository
+from ..repositories.users import UsersRepository
+from ..services import saas_legal
 from ..services import seller_memberships as sellers
 from ..services.order_channels import additional_order_read_channels
 
@@ -51,7 +53,12 @@ def require_seller_login(request: Request, credentials: Credentials) -> int:
         with session_scope(tenant_id="") as session:
             token = AccessTokensRepository(session).get_valid(credentials.credentials)
             if token is not None:
-                return token["user_id"]
+                user_id = token["user_id"]
+                if saas_legal.mode() == "pilot":
+                    return user_id
+                user = UsersRepository(session).get_by_id(user_id)
+                if user and user["is_confirmed"]:
+                    return user_id
     raise sellers.seller_error(401, "seller_login_required")
 
 
@@ -80,6 +87,7 @@ def invite_staff(tenant_id: TenantId, invitation: InvitationRequest, user_id: Se
     with session_scope(tenant_id=tenant_id) as session:
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "staff.manage")
+        saas_legal.require_store_policy(tenant_id)
         return sellers.issue_invitation(session, tenant_id, invitation.email, "staff")
 
 
@@ -89,6 +97,7 @@ def accept_invitation(tenant_id: TenantId, invitation: InvitationAcceptance, use
     if len(token) != 43:
         raise sellers.seller_error(404, "seller_invitation_not_found")
     with session_scope(tenant_id=tenant_id) as session:
+        saas_legal.require_store_policy(tenant_id)
         sellers.accept_invitation(session, tenant_id, user_id, token)
         return sellers.require_membership(session, tenant_id, user_id)
 

@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 
 from ..services import seller_agent as agent, storefront_appearance as appearance
 from ..services import seller_sync_retry as sync_retry
+from ..services.saas_legal import require_store_policy
 
 TOOLS: dict[str, tuple[agent.Block, str]] = {
     "list_catalog": ("catalog", "Search product names, external IDs and SKUs with category and minimum price."),
@@ -96,6 +97,12 @@ def build_mcp():
             except (HTTPException, ValueError):
                 response = JSONResponse({"error": "invalid_mcp_grant"}, status_code=401,
                                         headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"})
+                return await response(scope, receive, send)
+            try:
+                require_store_policy(tenant)
+            except HTTPException as exc:
+                response = JSONResponse({"error": exc.detail}, status_code=exc.status_code,
+                                        headers={"Cache-Control": "no-store"})
                 return await response(scope, receive, send)
             token = identity.set((tenant, token_hash))
 

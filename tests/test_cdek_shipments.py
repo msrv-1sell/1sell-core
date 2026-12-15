@@ -639,3 +639,21 @@ def test_refund_reservation_racing_dispatch(admin, case):
         with pytest.raises(ShipmentError, match="shipment_payment_conflict"):
             pending.result(timeout=5)
     assert not remote.calls
+
+
+def test_required_allows_existing_dispatch_but_checks_new_ones(case, monkeypatch):
+    key, remote = case(137, True)
+    other_key, other_remote = case(137, True)
+    service = remote.service()
+    service.create(**key)
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "saas")
+    monkeypatch.setenv("SAAS_LEGAL_MODE", "required")
+    monkeypatch.delenv("SAAS_LEGAL_STORES", raising=False)
+    with pytest.raises(HTTPException) as blocked:
+        other_remote.service().create(**other_key)
+    assert blocked.value.status_code == 403
+    assert other_remote.calls == []
+    service.create(**key)
+    service.reconcile(**key)
+    assert remote.calls.count(("POST", "/v2/orders")) == 1
+    assert [method for method, _ in remote.calls] == ["POST", "GET"]

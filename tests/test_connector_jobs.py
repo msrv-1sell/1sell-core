@@ -142,3 +142,18 @@ def test_backoff_and_dead_letters_including_worker_crash(job_setup):
         crash_job["id"]: "lease_expired", retry_job["id"]: "worker_reported",
     }
     assert client.get(f"{JOBS}/dead-letter/{shop}/ozon", auth=operator).json() == []
+
+
+def test_required_keeps_the_confirmed_job_lease(job_setup, monkeypatch):
+    client, operator, shop, _, keys = job_setup
+    old = {**submission(shop), "type": "push_statuses"}
+    created = client.post(JOBS, auth=operator, json=old)
+    assert created.status_code == 201
+    task = created.json()
+    lease = ack(client, keys["mock"], task).json()
+    monkeypatch.setenv("SAAS_LEGAL_MODE", "required")
+    monkeypatch.delenv("SAAS_LEGAL_STORES", raising=False)
+    for task_type in ("push_statuses", "pull_orders", "publish_catalog"):
+        attempted = client.post(JOBS, auth=operator, json={**submission(shop), "type": task_type})
+        assert attempted.status_code == 403 and attempted.json()["error"]["code"] == "store_legal_unavailable"
+    assert finish(client, keys["mock"], lease, "succeeded").json()["status"] == "succeeded"

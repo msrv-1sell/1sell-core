@@ -12,6 +12,7 @@ from sqlalchemy import MetaData, Table
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..repositories.batch import BatchRepository
+from ..services.saas_legal import require_store_policy
 
 
 _SHOW_INTERNAL = os.getenv("DOCS_INTERNAL", "0") == "1"
@@ -58,6 +59,7 @@ def _record_event(tenant_id: str, channel: str, data, key: str | None, body_hash
                     raise HTTPException(409, detail={"code": "webhook_idempotency_conflict"})
                 return response
 
+        require_store_policy(tenant_id)
         events = Table("incoming_events", MetaData(), autoload_with=session.connection())
         session.execute(events.insert().values(event_type=channel, payload=data, tenant_id=tenant_id))
         if key is not None:

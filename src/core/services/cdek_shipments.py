@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 from ..db import session_scope
 from .cdek_dispatch import unseal
 from .checkout_shipping import cdek_signing_key
+from .saas_legal import require_store_policy
 from .seller_memberships import lock_active_shop, require_membership
 
 
@@ -326,6 +327,7 @@ class ShipmentService:
             existing = _existing(session, key, lock=True)
             if existing is not None:
                 return _public(session, existing)
+            require_store_policy(tenant_id)
             fingerprint, expense, request = _prepare(session, key)
             profile = self._resolve(session, key, fingerprint, new=True)
             client = profile.client

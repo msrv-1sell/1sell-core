@@ -32,22 +32,19 @@ class RefreshTokensRepository:
         )
         return int(res.inserted_primary_key[0])
 
-    def get_valid(self, token: str) -> dict | None:
+    def get_valid(self, token: str, *, lock: bool = False) -> dict | None:
         """Получает валидный refresh токен"""
         token_hash = self._hash_token(token)
         now = datetime.now(timezone.utc)
 
-        row = (
-            self.session.execute(
-                select(self._refresh_tokens).where(
-                    self._refresh_tokens.c.token_hash == token_hash,
-                    self._refresh_tokens.c.expires_at > now,
-                    self._refresh_tokens.c.revoked_at.is_(None),
-                )
-            )
-            .mappings()
-            .first()
+        query = select(self._refresh_tokens).where(
+            self._refresh_tokens.c.token_hash == token_hash,
+            self._refresh_tokens.c.expires_at > now,
+            self._refresh_tokens.c.revoked_at.is_(None),
         )
+        if lock:
+            query = query.with_for_update()
+        row = self.session.execute(query).mappings().first()
 
         return dict(row) if row else None
 
@@ -80,7 +77,7 @@ class RefreshTokensRepository:
 
         result = self.session.execute(
             update(self._refresh_tokens)
-            .where(self._refresh_tokens.c.user_id == user_id)
+            .where(self._refresh_tokens.c.user_id == user_id, self._refresh_tokens.c.revoked_at.is_(None))
             .values(revoked_at=now)
         )
         return result.rowcount

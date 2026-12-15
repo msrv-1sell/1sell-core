@@ -15,23 +15,36 @@ class EmailOtpsRepository:
         md = MetaData()
         self._email_otps = Table("email_otps", md, autoload_with=session.bind)
 
-    def _hash_code(self, code: str) -> str:
-        """Хэширует OTP код с солью"""
-        salt = secrets.token_hex(16)
-        digest = hashlib.sha256((salt + ":" + code).encode("utf-8")).hexdigest()
-        return f"{salt}:{digest}"
+    @staticmethod
+    def _digest(salt: str, code: str, purpose: str | None) -> str:
+        value = f"{salt}:{code}" if purpose is None else f"{salt}:{purpose}:{code}"
+        return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _prefix(purpose: str) -> str:
+        return f"v1${hashlib.sha256(purpose.encode()).hexdigest()}$"
+
+    def _scope(self, email: str, purpose: str | None):
+        stored = self._email_otps.c.code_hash
+        matches = stored.startswith(self._prefix(purpose)) if purpose is not None else ~stored.startswith("v1$")
+        return (self._email_otps.c.email == email) & matches
+
+    def issued_since(self, email: str, since: datetime, *, purpose: str | None = None) -> bool:
+        return bool(self.session.scalar(select(self._email_otps.c.id).where(
+            self._scope(email, purpose), self._email_otps.c.created_at >= since,
+        ).limit(1)))
 
     def create(
-        self, email: str, code: str, expires_at: datetime, attempts_left: int = 3
+        self, email: str, code: str, expires_at: datetime, attempts_left: int = 3, *, purpose: str | None = None
     ) -> int:
         """Создает новый OTP код для email"""
-        # Сначала удаляем все существующие OTP для этого email
-        self.session.execute(
-            delete(self._email_otps).where(self._email_otps.c.email == email)
-        )
+        self.session.execute(delete(self._email_otps).where(self._scope(email, purpose)))
 
         # Создаем новый OTP
-        code_hash = self._hash_code(code)
+        salt = secrets.token_hex(16)
+        code_hash = f"{salt}:{self._digest(salt, code, purpose)}"
+        if purpose is not None:
+            code_hash = self._prefix(purpose) + code_hash
         res = self.session.execute(
             insert(self._email_otps).values(
                 email=email,
@@ -42,13 +55,13 @@ class EmailOtpsRepository:
         )
         return int(res.inserted_primary_key[0])
 
-    def get_valid(self, email: str, code: str) -> dict | None:
+    def get_valid(self, email: str, code: str, *, purpose: str | None = None) -> dict | None:
         """Получает валидный OTP код для email"""
         now = datetime.now(timezone.utc)
         row = (
             self.session.execute(
                 select(self._email_otps).where(
-                    self._email_otps.c.email == email,
+                    self._scope(email, purpose),
                     self._email_otps.c.expires_at > now,
                     self._email_otps.c.attempts_left > 0,
                 ).with_for_update()
@@ -62,31 +75,32 @@ class EmailOtpsRepository:
 
         # Проверяем код
         otp_data = dict(row)
-        if self._verify_code(code, otp_data["code_hash"]):
+        if self._verify_code(code, otp_data["code_hash"], purpose):
             return otp_data
         return None
 
-    def _verify_code(self, code: str, stored_hash: str) -> bool:
+    def _verify_code(self, code: str, stored_hash: str, purpose: str | None) -> bool:
         """Проверяет OTP код против сохраненного хэша"""
+        if purpose is not None:
+            stored_hash = stored_hash.removeprefix(self._prefix(purpose))
         salt, separator, expected = stored_hash.partition(":")
         if not separator:
             return False
-        digest = hashlib.sha256((salt + ":" + code).encode("utf-8")).hexdigest()
-        return compare_digest(digest, expected)
+        return compare_digest(self._digest(salt, code, purpose), expected)
 
-    def decrement_attempts(self, email: str) -> bool:
+    def decrement_attempts(self, email: str, *, purpose: str | None = None) -> bool:
         """Уменьшает количество попыток для email"""
         result = self.session.execute(
             update(self._email_otps)
-            .where(self._email_otps.c.email == email)
+            .where(self._scope(email, purpose), self._email_otps.c.attempts_left > 0)
             .values(attempts_left=self._email_otps.c.attempts_left - 1)
         )
         return result.rowcount > 0
 
-    def consume(self, email: str) -> None:
+    def consume(self, email: str, *, purpose: str | None = None) -> None:
         """Удаляет использованный OTP код"""
         self.session.execute(
-            delete(self._email_otps).where(self._email_otps.c.email == email)
+            delete(self._email_otps).where(self._scope(email, purpose))
         )
 
     def cleanup_expired(self) -> int:

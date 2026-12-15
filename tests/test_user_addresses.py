@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 
 from typing import Any
 
@@ -9,6 +10,7 @@ from sqlalchemy import MetaData, Table, select
 
 from src.core.app import create_app
 from src.core.db import session_scope
+from src.core.repositories.access_tokens import AccessTokensRepository
 from src.core.repositories.user_addresses import UserAddressesRepository
 from src.core.repositories.users import UsersRepository
 
@@ -16,12 +18,21 @@ from src.core.repositories.users import UsersRepository
 client = TestClient(create_app())
 
 
-def _create_user(email: str | None = None) -> int:
+def _create_user(email: str | None = None, *, confirmed: bool = True) -> int:
     with session_scope() as session:
         repo = UsersRepository(session)
         user_email = email or f"test-user-{uuid.uuid4().hex[:8]}@example.com"
         user_id = repo.create(user_email)
+        if confirmed:
+            repo.confirm(user_id)
     return int(user_id)
+
+
+def _address_headers(user_id: int) -> dict[str, str]:
+    token = uuid.uuid4().hex
+    with session_scope() as session:
+        AccessTokensRepository(session).create(user_id, token, datetime.now(timezone.utc) + timedelta(minutes=10))
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _insert_address(user_id: int, display: str, *, is_default: bool = False) -> None:
@@ -72,7 +83,7 @@ def test_create_first_address_becomes_default() -> None:
     response = client.post(
         "/api/v1/account/addresses",
         json=payload,
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     )
 
     assert response.status_code == 201
@@ -81,7 +92,7 @@ def test_create_first_address_becomes_default() -> None:
     assert data["country"] == "RU"
     assert data["meta"] == {"fias_id": "0c5b2444"}
 
-    list_response = client.get("/api/v1/account/addresses", headers={"X-User-Id": str(user_id)})
+    list_response = client.get("/api/v1/account/addresses", headers=_address_headers(user_id))
     assert list_response.status_code == 200
     addresses = list_response.json()
     assert len(addresses) == 1
@@ -94,25 +105,25 @@ def test_switch_default_address() -> None:
     first = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr1", "country": "RU"},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     ).json()
 
     second = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr2", "country": "RU", "is_default": False},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     ).json()
 
     patch_resp = client.patch(
         f"/api/v1/account/addresses/{second['id']}",
         json={"is_default": True},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     )
     assert patch_resp.status_code == 200
     patched = patch_resp.json()
     assert patched["is_default"] is True
 
-    list_resp = client.get("/api/v1/account/addresses", headers={"X-User-Id": str(user_id)})
+    list_resp = client.get("/api/v1/account/addresses", headers=_address_headers(user_id))
     flags = {addr["id"]: addr["is_default"] for addr in list_resp.json()}
     assert flags[second["id"]] is True
     assert flags[first["id"]] is False
@@ -124,22 +135,22 @@ def test_delete_default_promotes_next() -> None:
     first = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr1", "country": "RU"},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     ).json()
 
     second = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr2", "country": "RU"},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     ).json()
 
     del_resp = client.delete(
         f"/api/v1/account/addresses/{first['id']}",
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     )
     assert del_resp.status_code == 204
 
-    list_resp = client.get("/api/v1/account/addresses", headers={"X-User-Id": str(user_id)})
+    list_resp = client.get("/api/v1/account/addresses", headers=_address_headers(user_id))
     addresses = list_resp.json()
     assert len(addresses) == 1
     assert addresses[0]["id"] == second["id"]
@@ -174,7 +185,7 @@ def test_address_limit_enforced() -> None:
     resp = client.post(
         "/api/v1/account/addresses",
         json={"display": "Over limit", "country": "RU"},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     )
     assert resp.status_code == 400
     body = resp.json()
@@ -186,7 +197,7 @@ def test_order_creation_updates_last_used_timestamp() -> None:
     address = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr1", "country": "RU"},
-        headers={"X-User-Id": str(user_id)},
+        headers=_address_headers(user_id),
     ).json()
 
     order_payload = {
@@ -214,7 +225,7 @@ def test_order_creation_with_foreign_address_fails() -> None:
     address = client.post(
         "/api/v1/account/addresses",
         json={"display": "Addr1", "country": "RU"},
-        headers={"X-User-Id": str(other_user_id)},
+        headers=_address_headers(other_user_id),
     ).json()
 
     order_payload = {
@@ -231,3 +242,28 @@ def test_order_creation_with_foreign_address_fails() -> None:
     assert resp.status_code == 404
     assert resp.json()["error"]["message"] == "address_not_found"
 
+
+
+def test_address_identity_uses_a_confirmed_bearer(monkeypatch) -> None:
+    monkeypatch.setenv("API_KEYS", "fixture-integration:readwrite")
+    owner = _create_user()
+    other = _create_user()
+    provisional = _create_user(confirmed=False)
+    collection = "/api/v1/account/addresses"
+    payload = {"display": "Test address", "country": "RU"}
+    owner_headers = _address_headers(owner)
+    created = client.post(collection, headers=owner_headers, json=payload)
+    assert created.status_code == 201
+    item = f"{collection}/{created.json()['id']}"
+    for headers in ({"X-User-Id": str(owner)}, _address_headers(provisional)):
+        assert client.get(collection, headers=headers).status_code == 401
+        assert client.post(collection, headers=headers, json=payload).status_code == 401
+        assert client.patch(item, headers=headers, json=payload).status_code == 401
+        assert client.delete(item, headers=headers).status_code == 401
+    other_headers = {**_address_headers(other), "X-User-Id": str(owner)}
+    assert client.get(collection, headers=other_headers).json() == []
+    assert client.patch(item, headers=other_headers, json=payload).status_code == 404
+    assert client.delete(item, headers=other_headers).status_code == 404
+    with session_scope() as session:
+        AccessTokensRepository(session).revoke_token(owner_headers["Authorization"].removeprefix("Bearer "))
+    assert client.get(collection, headers=owner_headers).status_code == 401

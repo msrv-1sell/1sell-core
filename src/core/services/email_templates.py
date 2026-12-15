@@ -13,6 +13,12 @@ def render_signup_verification(locale: str, code: str) -> Dict[str, str]:
     return {"subject": subject, "body": body}
 
 
+def render_login_code(locale: str, code: str) -> Dict[str, str]:
+    if locale.lower().startswith("ru"):
+        return {"subject": "Код для входа", "body": f"Ваш одноразовый код для входа: {code}"}
+    return {"subject": "Your sign-in code", "body": f"Your one-time sign-in code: {code}"}
+
+
 def render_password_reset(locale: str, code: str) -> Dict[str, str]:
     if locale.lower().startswith("ru"):
         subject = "Сброс пароля"

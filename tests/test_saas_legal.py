@@ -187,10 +187,10 @@ def test_pilot_shop_survives_required_without_fabricated_receipt(saas, monkeypat
     assert status(client, owner)["receipt"] is None
     assert client.get("/api/v1/seller/shops", headers=owner).json()[0]["tenant_id"] == created["tenant_id"]
     monkeypatch.setattr(auth, "_send_otp_email_sync", lambda *_: None)
-    host = {"Host": created["hostname"]}
+    monkeypatch.setenv("AUTH_MODE", "otp+password")
     email = f"pilot-owner-{saas[1]}@example.com"
-    assert client.post("/api/v1/auth/signup", headers=host, json={"email": email}).json() == {"status": "ok"}
-    login = client.post("/api/v1/auth/login", headers=host, json={"email": email, "otp_code": "1234"})
+    assert client.post("/internal/v1/seller/login-code", json={"email": email}).json() == {"status": "accepted"}
+    login = client.post("/internal/v1/seller/login", json={"email": email, "otp_code": "1234"})
     assert login.status_code == 200 and login.json()["access_token"]
 
 

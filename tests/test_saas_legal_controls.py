@@ -32,9 +32,13 @@ def store_policy():
 def test_required_store_policy_and_addressed_restriction_preserve_old_checkout(storefront, refund_summary_seller, monkeypatch):
     client, tenant, offer, host, foreign_host, _, buyer_token = storefront
     buyer = {**host, "Authorization": f"Bearer {buyer_token}"}
-    other = {**host, "Authorization": f"Bearer {buyer_token.replace('buyer-123-', 'buyer-456-')}"}
+    other_token = uuid4().hex
+    other = {**host, "Authorization": f"Bearer {other_token}"}
     monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({tenant: {"provider": "dev"}}))
     with session_scope(tenant_id=tenant) as session:
+        other_user = session.scalar(text("INSERT INTO users (email, is_confirmed) VALUES (:email, true) RETURNING id"),
+                                    {"email": f"other-{uuid4().hex}@example.com"})
+        AccessTokensRepository(session).create(other_user, other_token, datetime.now(timezone.utc) + timedelta(minutes=10))
         session.execute(text("UPDATE stocks SET qty=4 WHERE offer_id=:offer"), {"offer": offer})
         token = refund_summary_seller["Authorization"].removeprefix("Bearer ")
         seller = AccessTokensRepository(session).get_valid(token)["user_id"]

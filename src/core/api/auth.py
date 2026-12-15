@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import os
 import re
 import threading
@@ -12,10 +13,11 @@ import secrets
 
 from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
-from fastapi import APIRouter, HTTPException, Header, Request, Depends
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Header, Request, Depends, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, EmailStr, constr
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, constr
 from sqlalchemy import MetaData, Table, select, update, delete, func
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from ..db import session_scope
@@ -26,13 +28,19 @@ from ..repositories.access_tokens import AccessTokensRepository
 from .health import Counter, _registry  # reuse prometheus registry
 from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
-from ..services.email_templates import render_signup_verification, render_password_reset
+from ..services.email_templates import render_login_code, render_signup_verification, render_password_reset
 from ..services.email_sender import EmailSender
-from ..services import saas_legal
+from ..services import saas_legal, seller_memberships
 from ..repositories.password_resets import PasswordResetsRepository
+from ..repositories.tenants import TenantsRepository
 
 
 router = APIRouter()
+seller_auth_router = APIRouter(prefix="/internal/v1/seller", include_in_schema=False)
+OTP_RESEND_INTERVAL = timedelta(minutes=1)
+LOGIN_CODE_PURPOSE = "account-login"
+SELLER_LOGIN_CODE_PURPOSE = "seller-cabinet-login"
+logger = logging.getLogger(__name__)
 
 
 _signup_total = Counter("auth_signup_total", "Total signups", registry=_registry)
@@ -62,7 +70,7 @@ def _get_refresh_ttl_seconds() -> int:
     return max(ttl, 60)
 
 
-def _issue_tokens(s: Session, user_id: int, request: Request) -> TokenResponse:
+def _issue_tokens(s: Session, user_id: int, request: Request | None = None) -> TokenResponse:
     access_tokens = AccessTokensRepository(s)
     refresh_tokens = RefreshTokensRepository(s)
 
@@ -79,7 +87,7 @@ def _issue_tokens(s: Session, user_id: int, request: Request) -> TokenResponse:
     access_expires_at = datetime.now(timezone.utc) + timedelta(seconds=access_expires_in)
     access_tokens.create(user_id, access_token, access_expires_at)
 
-    guest_token = request.cookies.get("guest_token")
+    guest_token = request.cookies.get("guest_token") if request is not None else None
     if guest_token:
         _merge_guest_cart_to_user(s, user_id, guest_token)
 
@@ -285,6 +293,107 @@ class UserProfile(BaseModel):
     created_at: datetime
 
 
+def _account_can_authenticate(user: dict | None) -> bool:
+    return user is not None and (user["is_confirmed"] or saas_legal.mode() == "pilot")
+
+
+def _otp_sign_in_enabled() -> bool:
+    return os.getenv("AUTH_MODE", "otp") in {"otp", "otp+password"}
+
+
+def _confirm_new_account(session: Session, users: UsersRepository, user_id: int) -> None:
+    users.confirm(user_id)
+    if saas_legal.mode() != "pilot":
+        AccessTokensRepository(session).revoke_user_tokens(user_id)
+        RefreshTokensRepository(session).revoke_user_tokens(user_id)
+
+
+def _queue_email_code(
+    session: Session, email_otps: EmailOtpsRepository, email: str, now: datetime, language: str, *, purpose: str | None,
+) -> tuple[str, int]:
+    code = f"{secrets.randbelow(10000):04d}"
+    email_otps.create(email, code, now + EMAIL_LINK_TTLS["signup_verification"], purpose=purpose)
+    locale = "ru" if "ru" in language.lower() else "en" if "en" in language.lower() else language or "en"
+    render = render_login_code if purpose in {LOGIN_CODE_PURPOSE, SELLER_LOGIN_CODE_PURPOSE} else render_signup_verification
+    message = render(locale, code)
+    email_id = EmailOutboxRepository(session).enqueue(
+        email, message["subject"], message["body"], locale, "signup_verification", {"code": code}, priority=1,
+    )
+    return code, email_id
+
+
+class SellerLoginCodeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    email: EmailStr
+
+
+class SellerLoginRequest(SellerLoginCodeRequest):
+    otp_code: str = Field(pattern=r"^[0-9]{4}$")
+
+
+def _confirmed_seller(session: Session, email: str) -> dict | None:
+    user = UsersRepository(session).get_by_email(email, lock=True)
+    if user and user["is_confirmed"] and seller_memberships.list_shops(session, user["id"]):
+        return user
+    return None
+
+
+def _invalid_otp(session: Session, email_otps: EmailOtpsRepository, email: str, purpose: str | None) -> HTTPException:
+    email_otps.decrement_attempts(email, purpose=purpose)
+    session.commit()
+    return HTTPException(status_code=401, detail="invalid_otp")
+
+
+@seller_auth_router.post("/login-code", status_code=202)
+def send_seller_login_code(data: SellerLoginCodeRequest, response: Response, background: BackgroundTasks):
+    if saas_legal.mode() != "required":
+        raise HTTPException(404, detail="not_found")
+    response.headers["Cache-Control"] = "no-store"
+    accepted = {"status": "accepted"}
+    if not _otp_sign_in_enabled():
+        return accepted
+
+    mail_tenant = os.getenv("SAAS_SELF_SERVICE_MAIL_TENANT", "default")
+    try:
+        with session_scope(tenant_id="") as s:
+            if not TenantsRepository(s).is_enabled(mail_tenant):
+                return accepted
+            email = str(data.email)
+            if _confirmed_seller(s, email) is None:
+                return accepted
+            email_otps = EmailOtpsRepository(s)
+            now = datetime.now(timezone.utc)
+            if email_otps.issued_since(email, now - OTP_RESEND_INTERVAL, purpose=SELLER_LOGIN_CODE_PURPOSE):
+                return accepted
+            s.execute(select(func.set_config("app.tenant_id", mail_tenant, True)))
+            _, email_id = _queue_email_code(s, email_otps, email, now, "ru", purpose=SELLER_LOGIN_CODE_PURPOSE)
+    except SQLAlchemyError:
+        logger.warning("Seller sign-in email could not be queued")
+        return accepted
+    background.add_task(_send_otp_email_sync, email_id, mail_tenant)
+    return accepted
+
+
+@seller_auth_router.post("/login", response_model=TokenResponse)
+def seller_otp_login(data: SellerLoginRequest, response: Response):
+    if saas_legal.mode() != "required":
+        raise HTTPException(404, detail="not_found")
+    response.headers["Cache-Control"] = "no-store"
+    if not _otp_sign_in_enabled():
+        raise HTTPException(401, detail="invalid_otp")
+    email = str(data.email)
+    with session_scope(tenant_id="") as s:
+        user = _confirmed_seller(s, email)
+        if user is None:
+            raise HTTPException(401, detail="invalid_otp")
+        email_otps = EmailOtpsRepository(s)
+        if not email_otps.get_valid(email, data.otp_code, purpose=SELLER_LOGIN_CODE_PURPOSE):
+            raise _invalid_otp(s, email_otps, email, SELLER_LOGIN_CODE_PURPOSE)
+        email_otps.consume(email, purpose=SELLER_LOGIN_CODE_PURPOSE)
+        return _issue_tokens(s, user["id"])
+
+
 @router.post("/auth/signup")
 def signup(
     req: SignupRequest,
@@ -301,42 +410,28 @@ def signup(
     with session_scope() as s:
         users = UsersRepository(s)
         email_otps = EmailOtpsRepository(s)
-        existing = users.get_by_email(str(req.email))
-        if (not existing or not existing["is_confirmed"]) and saas_legal.store_access_error(get_tenant_id()):
+        email = str(req.email)
+        mode = saas_legal.mode()
+        existing = users.get_by_email(email, lock=mode != "pilot")
+        confirmed = existing is not None and existing["is_confirmed"]
+        if not confirmed and saas_legal.store_access_error(get_tenant_id()):
             # This endpoint is also the OTP sign-in entry point. Keep account existence private.
             return {"status": "ok"}
 
-        # Генерируем 4-значный OTP код
-        code = f"{secrets.randbelow(10000):04d}"
-        expires_at = datetime.now(timezone.utc) + EMAIL_LINK_TTLS["signup_verification"]
+        purpose = None
+        if mode != "pilot":
+            purpose = LOGIN_CODE_PURPOSE if confirmed else saas_legal.registration_code_purpose(get_tenant_id())
+        now = datetime.now(timezone.utc)
+        if mode != "pilot" and existing and email_otps.issued_since(email, now - OTP_RESEND_INTERVAL, purpose=purpose):
+            return {"status": "ok"}
 
         if not existing:
             # Создаем нового пользователя (OTP-only режим)
             password_hash = _hash_password(req.password) if req.password else None
-            users.create(str(req.email), password_hash)
+            users.create(email, password_hash)
             _signup_total.inc()
-        email_otps.create(str(req.email), code, expires_at)
-
-        # Отправляем письмо с OTP кодом
-        hdr = (accept_language or request.headers.get("accept-language") or "").lower()
-        if "ru" in hdr:
-            loc = "ru"
-        elif "en" in hdr:
-            loc = "en"
-        else:
-            loc = accept_language or request.headers.get("accept-language") or "en"
-
-        tpl = render_signup_verification(loc, code)
-        email_outbox = EmailOutboxRepository(s)
-        email_id = email_outbox.enqueue(
-            str(req.email),
-            tpl["subject"],
-            tpl["body"],
-            loc,
-            "signup_verification",
-            {"code": code},
-            priority=1,  # Высокий приоритет для OTP кодов
-        )
+        language = accept_language or request.headers.get("accept-language") or "en"
+        code, email_id = _queue_email_code(s, email_otps, email, now, language, purpose=purpose)
         s.commit()
         
         # Синхронная попытка отправки в фоне (таймаут 3 секунды)
@@ -352,7 +447,7 @@ def signup(
         thread.start()
 
         # В dev режиме возвращаем код для тестирования
-        if saas_legal.mode() == "pilot" and os.getenv("EXPOSE_CONFIRM_CODE") == "1":
+        if mode == "pilot" and os.getenv("EXPOSE_CONFIRM_CODE") == "1":
             return {"status": "ok", "code": code}
         return {"status": "ok"}
 
@@ -416,25 +511,28 @@ def confirm(req: ConfirmRequest):
         users = UsersRepository(s)
         email_otps = EmailOtpsRepository(s)
 
-        user = users.get_by_email(str(req.email))
+        user = users.get_by_email(str(req.email), lock=True)
         if not user:
             return {"status": "not_found"}
+        purpose = None
         if not user["is_confirmed"]:
-            saas_legal.require_store_policy(get_tenant_id())
+            purpose = saas_legal.registration_code_purpose(get_tenant_id())
+        elif saas_legal.mode() != "pilot":
+            return {"status": "invalid"}
 
         # Проверяем OTP код
-        otp_data = email_otps.get_valid(str(req.email), req.code)
+        otp_data = email_otps.get_valid(str(req.email), req.code, purpose=purpose)
         if not otp_data:
             # Уменьшаем количество попыток
-            email_otps.decrement_attempts(str(req.email))
+            email_otps.decrement_attempts(str(req.email), purpose=purpose)
             s.commit()
             return {"status": "invalid"}
 
-        # Подтверждаем пользователя
-        users.confirm(int(user["id"]))
+        if not user["is_confirmed"]:
+            _confirm_new_account(s, users, user["id"])
 
         # Удаляем использованный OTP код
-        email_otps.consume(str(req.email))
+        email_otps.consume(str(req.email), purpose=purpose)
 
         s.commit()
         _confirm_total.inc()
@@ -452,23 +550,31 @@ def login(req: LoginRequest, request: Request):
         if not req.otp_code and not req.password:
             raise HTTPException(status_code=400, detail="password_or_otp_required")
 
-        user = users.get_by_email(str(req.email))
+        user = users.get_by_email(str(req.email), lock=bool(req.otp_code))
         if not user:
             raise HTTPException(status_code=401, detail="invalid_credentials")
 
         # Проверяем способ аутентификации
         if req.otp_code:
+            purpose = None
+            if saas_legal.mode() != "pilot":
+                if not _otp_sign_in_enabled() or (
+                    not user["is_confirmed"] and saas_legal.store_access_error(get_tenant_id())
+                ):
+                    raise HTTPException(status_code=401, detail="invalid_credentials")
+                purpose = LOGIN_CODE_PURPOSE if user["is_confirmed"] else saas_legal.registration_code_purpose(get_tenant_id())
             # OTP аутентификация
-            otp_data = email_otps.get_valid(str(req.email), req.otp_code)
+            otp_data = email_otps.get_valid(str(req.email), req.otp_code, purpose=purpose)
             if not otp_data:
-                email_otps.decrement_attempts(str(req.email))
-                s.commit()
-                raise HTTPException(status_code=401, detail="invalid_otp")
+                raise _invalid_otp(s, email_otps, str(req.email), purpose)
 
-            # Удаляем использованный OTP
-            email_otps.consume(str(req.email))
+            if not user["is_confirmed"]:
+                _confirm_new_account(s, users, user["id"])
+            email_otps.consume(str(req.email), purpose=purpose)
 
         elif req.password:
+            if not _account_can_authenticate(user):
+                raise HTTPException(status_code=401, detail="invalid_credentials")
             # Аутентификация по паролю
             stored_hash = user["password_hash"]
             if not _verify_password(req.password, stored_hash):
@@ -500,8 +606,10 @@ def refresh(req: RefreshRequest):
         refresh_tokens = RefreshTokensRepository(s)
 
         # Проверяем валидность refresh токена
-        token_data = refresh_tokens.get_valid(req.refresh_token)
-        if not token_data:
+        token_data = refresh_tokens.get_valid(req.refresh_token, lock=True)
+        if not token_data or (saas_legal.mode() != "pilot" and not _account_can_authenticate(
+            UsersRepository(s).get_by_id(token_data["user_id"])
+        )):
             raise HTTPException(status_code=401, detail="invalid_refresh_token")
 
         # Отзываем старый refresh токен
@@ -513,20 +621,22 @@ def refresh(req: RefreshRequest):
 
         # Используем то же семейство токенов для ротации
         family_id = token_data["family_id"]
-        refresh_ttl_seconds = _get_refresh_ttl_seconds()
-        expires_at = datetime.now(timezone.utc) + timedelta(seconds=refresh_ttl_seconds)
+        now = datetime.now(timezone.utc)
+        expires_at = now + timedelta(seconds=_get_refresh_ttl_seconds())
+        access_ttl = _get_access_ttl_seconds()
 
         # Создаем новый refresh токен
         refresh_tokens.create(
             int(token_data["user_id"]), new_refresh_token, family_id, expires_at
         )
+        AccessTokensRepository(s).create(token_data["user_id"], new_access_token, now + timedelta(seconds=access_ttl))
 
         s.commit()
 
         return TokenResponse(
             access_token=new_access_token,
             refresh_token=new_refresh_token,
-            expires_in=_get_access_ttl_seconds(),
+            expires_in=access_ttl,
         )
 
 
@@ -558,7 +668,7 @@ def password_reset_start(
     with session_scope() as s:
         users = UsersRepository(s)
         u = users.get_by_email(str(req.email))
-        if not u:
+        if not _account_can_authenticate(u):
             return {"status": "ok"}
         code = f"{secrets.randbelow(10000):04d}"
         PasswordResetsRepository(s).create(
@@ -610,7 +720,7 @@ def password_reset_confirm(req: ResetConfirmRequest):
     with session_scope() as s:
         users = UsersRepository(s)
         u = users.get_by_email(str(req.email))
-        if not u:
+        if not _account_can_authenticate(u):
             return {"status": "not_found"}
         repo = PasswordResetsRepository(s)
         rec = repo.get_valid(int(u["id"]), req.code)
