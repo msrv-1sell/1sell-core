@@ -156,16 +156,16 @@ def read_published(session, tenant_id: str) -> PublicAppearance:
         return PublicAppearance()
     settings = _read_settings(row["settings"], row["storefront_id"], row["storefront_version"])
     try:
-        preset = catalog.selectable_preset(settings.storefront_id, settings.storefront_version)
+        preset = catalog.selectable_preset(settings.storefront_id, settings.storefront_version, tenant_id=tenant_id)
     except catalog.CatalogUnavailable:
         preset = None
     return PublicAppearance(version=row["version"], settings=None if settings == Appearance() else settings,
                             layout=preset["layout"] if preset else "standard")
 
 
-def require_storefront(settings: Appearance) -> dict | None:
+def require_storefront(settings: Appearance, tenant_id: str) -> dict | None:
     try:
-        preset = catalog.selectable_preset(settings.storefront_id, settings.storefront_version)
+        preset = catalog.selectable_preset(settings.storefront_id, settings.storefront_version, tenant_id=tenant_id)
     except catalog.CatalogUnavailable:
         raise seller_error(503, "appearance_storefront_catalog_unavailable") from None
     if settings.storefront_id is not None and preset is None:
@@ -211,7 +211,7 @@ def save_draft(session, tenant_id: str, change: DraftChange) -> AppearanceState:
         settings = settings.model_copy(update={
             "storefront_id": baseline.storefront_id, "storefront_version": baseline.storefront_version,
         })
-    preset = require_storefront(settings)
+    preset = require_storefront(settings, tenant_id)
     if has_template_fields:
         defaults = {name: getattr(baseline, name) for name in Appearance.model_fields.keys() - settings.model_fields_set}
         new_pair = (settings.storefront_id, settings.storefront_version)
@@ -258,7 +258,7 @@ def publish_draft(session, tenant_id: str, user_id: int, command: PublishDraft) 
     if (state.draft_version != command.draft_version or state.published_version != command.expected_published_version
             or state.draft is None):
         raise seller_error(409, "appearance_version_changed")
-    require_storefront(state.draft)
+    require_storefront(state.draft, tenant_id)
     return state if state.published == state.draft else _publish(session, tenant_id, user_id, state.draft)
 
 
@@ -279,5 +279,5 @@ def restore(session, tenant_id: str, user_id: int, command: RestoreAppearance) -
         if snapshot is None:
             raise seller_error(404, "appearance_version_not_found")
         settings = _read_settings(*snapshot)
-    require_storefront(settings)
+    require_storefront(settings, tenant_id)
     return state if command.target_version == state.published_version else _publish(session, tenant_id, user_id, settings)

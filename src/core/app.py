@@ -9,6 +9,7 @@ import traceback
 
 from .api.oauth_demo import demo_oauth_enabled
 from .logging import TraceLoggingMiddleware, setup_json_logging
+from .versions import CORE_API_VERSION
 
 # Строгий режим импортов для CI/тестов
 STRICT_IMPORTS = os.getenv("STRICT_IMPORTS", "1") == "1"
@@ -75,7 +76,7 @@ def create_app() -> FastAPI:
             "Русский: Ядро API для заказов, товаров и интеграций."
             " Необязательные заголовки: X-Request-Id, X-Trace-Id."
         ),
-        version="0.1.13",
+        version=CORE_API_VERSION,
         lifespan=lifespan,
     )
 

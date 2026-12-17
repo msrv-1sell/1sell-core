@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Response, UploadFile
+from typing_extensions import NotRequired, TypedDict
 
 from ..db import session_scope
 from ..media_scope import media_prefix, media_public_url
@@ -21,6 +22,38 @@ public_router = APIRouter(prefix="/meta", tags=["storefront appearance"])
 
 class EditorState(appearance.AppearanceState):
     media_origin: str | None = None
+
+
+class StorefrontTranslations(TypedDict):
+    en: str
+    ru: str
+
+
+class StorefrontPreset(TypedDict):
+    theme: Literal["classic", "soft"]
+    accent: str
+    layout: catalog.Layout
+
+
+class StorefrontCard(TypedDict):
+    id: str
+    version: str
+    publisher: str
+    name: StorefrontTranslations
+    description: StorefrontTranslations
+    countries: list[str]
+    languages: list[str]
+    license: str
+    kind: Literal["template", "standalone"]
+    distribution: Literal["builtin", "community", "commercial"]
+    compatibility: str
+    preset: StorefrontPreset | None
+    selectable: NotRequired[bool]
+
+
+class StorefrontCatalog(TypedDict):
+    schema_version: Literal[1]
+    items: list[StorefrontCard]
 
 
 @public_router.get("/appearance", response_model=appearance.PublicAppearance, operation_id="getStorefrontAppearance")
@@ -44,12 +77,13 @@ def get_editor(tenant_id: TenantId, user_id: SellerUser):
     return EditorState(**state.model_dump(), media_origin=origin)
 
 
-@router.get("/storefronts", operation_id="listSellerStorefronts")
-def list_storefronts(tenant_id: TenantId, user_id: SellerUser) -> dict:
+@router.get("/storefronts", response_model=StorefrontCatalog, operation_id="listSellerStorefronts")
+def list_storefronts(tenant_id: TenantId, user_id: SellerUser, response: Response) -> dict:
     with session_scope(tenant_id=tenant_id) as session:
         sellers.require_membership(session, tenant_id, user_id, "appearance.read")
+    response.headers["Cache-Control"] = "no-store"
     try:
-        return catalog.snapshot()
+        return catalog.seller_snapshot(tenant_id)
     except catalog.CatalogUnavailable:
         raise sellers.seller_error(503, "appearance_storefront_catalog_unavailable") from None
 
@@ -79,7 +113,7 @@ def upload_draft_image(
         if state.draft_version != expected_draft_version:
             raise sellers.seller_error(409, "appearance_draft_changed")
         baseline = state.draft or state.published or appearance.Appearance()
-        appearance.require_storefront(baseline)
+        appearance.require_storefront(baseline, tenant_id)
         url = store_catalog_photo(session, tenant_id, f"{media_prefix(tenant_id)}appearance/", photo)
         settings = baseline.model_copy(update={kind: url})
         return appearance.save_draft(session, tenant_id, appearance.DraftChange(

@@ -18,7 +18,7 @@ from ..payments.service import TERMINAL_STATUSES, PaymentService
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
-from .sale_terms import SaleTermsRepository, set_acceptance_version
+from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
 
 router = APIRouter(tags=["buyer-orders"])
 PATH = "/orders/{order_id}/checkout/payment"
@@ -191,7 +191,7 @@ def start_order_payment(order_id: str, request: Request, credentials: BuyerBeare
     return _payment(order_id, request, credentials, guest_session, start=True)
 
 
-@router.get(PATH, response_model=StorefrontOrderPayment)
+@router.get(PATH, response_model=StorefrontOrderPayment, responses={200: {"headers": ORDER_ACCEPTANCE_HEADERS}})
 def get_order_payment(
     order_id: str, request: Request, response: Response, credentials: BuyerBearer, guest_session: GuestSession = None,
 ):

@@ -13,7 +13,7 @@ from ..mw.tenant import get_tenant_id
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services.email_templates import render_guest_order_link
 from ..services.saas_legal import require_store_policy
-from .sale_terms import SaleTermsRepository, set_acceptance_version
+from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
 
 
 router = APIRouter(tags=["guest-orders"])
@@ -206,6 +206,7 @@ def create_guest_order_access_link(
 
 @router.get(
     "/guest-orders/{order_id}",
+    operation_id="getGuestOrderInfo",
     response_model=GuestOrderInfo,
     summary="Get guest order info / Получить информацию о гостевом заказе",
     description=(
@@ -213,7 +214,7 @@ def create_guest_order_access_link(
         "Русский: Возвращает информацию о гостевом заказе используя токен доступа."
     ),
     responses={
-        200: {"description": "Order info returned"},
+        200: {"description": "Order info returned", "headers": ORDER_ACCEPTANCE_HEADERS},
         401: {"description": "Invalid or expired token"},
         404: {"description": "Order not found"},
     },

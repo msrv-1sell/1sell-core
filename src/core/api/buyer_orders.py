@@ -10,7 +10,7 @@ from ..mw.tenant import get_tenant_id
 from ..payments.schemas import RefundSummary
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
-from .sale_terms import SaleTermsRepository, set_acceptance_version
+from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
 
 router = APIRouter(tags=["buyer-orders"], responses={401: {"description": "Buyer session required"}})
 
@@ -77,7 +77,10 @@ def list_buyer_orders(
 @router.get(
     "/orders/{order_id}",
     response_model=BuyerOrderDetail,
-    responses={404: {"description": "Order not found in the buyer's shop"}},
+    responses={
+        200: {"headers": ORDER_ACCEPTANCE_HEADERS},
+        404: {"description": "Order not found in the buyer's shop"},
+    },
 )
 def get_buyer_order(order_id: str, response: Response, credentials: BuyerBearer):
     tenant_id = get_tenant_id()

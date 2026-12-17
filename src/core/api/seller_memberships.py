@@ -14,6 +14,7 @@ from ..repositories.users import UsersRepository
 from ..services import saas_legal
 from ..services import seller_memberships as sellers
 from ..services.order_channels import additional_order_read_channels
+from ..versions import APPEARANCE_COMPATIBILITY, CONNECTOR_API_VERSION, CORE_API_VERSION
 
 router = APIRouter(prefix=SELLER_PREFIX, tags=["seller"])
 seller_bearer = HTTPBearer(scheme_name="sellerLoginBearer", auto_error=False)
@@ -27,9 +28,16 @@ class Shop(BaseModel):
     role: sellers.Role
 
 
+class ExtensionCompatibility(BaseModel):
+    core: str = CORE_API_VERSION
+    connector_api: str = CONNECTOR_API_VERSION
+    appearance: str = APPEARANCE_COMPATIBILITY
+
+
 class ShopAccess(Shop):
     operations: tuple[sellers.Operation, ...]
     order_read_channels: list[str] | None = None
+    extension_compatibility: ExtensionCompatibility | None = None
 
 
 class InvitationRequest(BaseModel):
@@ -79,7 +87,8 @@ def check_access(tenant_id: TenantId, user_id: SellerUser, operation: sellers.Op
         channels = None
         if operation in (None, "orders.read") and "orders.read" in operations:
             channels = additional_order_read_channels(tenant_id) or None
-        return ShopAccess(**shop, operations=operations, order_read_channels=channels)
+        return ShopAccess(**shop, operations=operations, order_read_channels=channels,
+                          extension_compatibility=ExtensionCompatibility())
 
 
 @router.post("/shops/{tenant_id}/invitations", response_model=InvitationIssued, status_code=201)

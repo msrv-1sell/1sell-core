@@ -14,6 +14,13 @@ from sqlalchemy.dialects.postgresql import insert
 Version = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 AddressText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)]
+ORDER_ACCEPTANCE_HEADERS = {
+    "X-Sale-Terms-Version": {
+        "description": "Percent-encoded UTF-8 version recorded for this order, when available.",
+        "schema": {"type": "string"},
+    },
+    "Cache-Control": {"schema": {"type": "string", "enum": ["private, no-store"]}},
+}
 
 
 def check_document_url(url: HttpUrl) -> HttpUrl:

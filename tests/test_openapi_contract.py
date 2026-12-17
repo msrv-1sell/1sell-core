@@ -9,6 +9,7 @@ import yaml
 from scripts.validate_openapi import CONTRACT_VERSION, CONTRACTS, ContractError, validate_contract
 from src.core.api.cart import Cart
 from src.core.api.orders_statuses_batch import BatchError, OrderStatusUpdate
+from src.core.api.seller_memberships import ShopAccess
 from src.core.app import create_app
 from src.core.repositories.connector_jobs import MARKETPLACE_CHANNELS
 from src.core.services import storefront_catalog
@@ -52,13 +53,18 @@ def schema_ref(name):
 
 
 def test_storefront_catalog_openapi(contract):
-    api = create_app().openapi()["paths"]
+    generated = create_app().openapi()
+    api = generated["paths"]
     path = SHOP + "/appearance/storefronts"
     listing = operation(contract, path, "get")
     assert listing["operationId"] == api["/api/v1" + path]["get"]["operationId"] == "listSellerStorefronts"
     assert listing["security"] == [{"buyerBearer": []}]
     assert set(listing["responses"]) == {"200", "401", "403", "422", "503"}
     assert response_schema(listing) == schema_ref("StorefrontCatalog")
+    for spec in (contract, generated):
+        card = spec["components"]["schemas"]["StorefrontCard"]
+        assert card["properties"]["selectable"]["type"] == "boolean"
+        assert "selectable" not in card["required"]
     public = operation(contract, "/meta/appearance", "get")
     assert public["security"] == []
     assert public["operationId"] == api["/api/v1/meta/appearance"]["get"]["operationId"] == "getStorefrontAppearance"
@@ -66,6 +72,34 @@ def test_storefront_catalog_openapi(contract):
     assert schema["required"] == ["version", "settings", "layout"]
     assert schema["properties"]["layout"]["enum"] == ["standard", "editorial"]
     assert schema["properties"]["settings"] == schema_ref("Appearance")
+
+
+def test_runtime_openapi_version_matches_the_contract(contract):
+    assert create_app().openapi()["info"]["version"] == contract["info"]["version"]
+
+
+def test_seller_access_compatibility_is_additive_and_private(contract):
+    legacy = {"tenant_id": "test-shop", "name": "Test Shop", "role": "owner", "operations": ["appearance.read"]}
+    assert ShopAccess.model_validate(legacy).model_dump(mode="json", exclude_none=True) == legacy
+    path = SHOP + "/access"
+    assert path not in contract["paths"]
+    generated = create_app().openapi()
+    assert response_schema(generated["paths"]["/api/v1" + path]["get"]) == schema_ref("ShopAccess")
+    assert "extension_compatibility" not in generated["components"]["schemas"]["ShopAccess"]["required"]
+
+
+def test_order_acceptance_headers_are_documented_only_for_successful_reads(contract):
+    runtime = create_app().openapi()["paths"]
+    for path in ("/orders/{order_id}", "/guest-orders/{order_id}", PAYMENT):
+        response = operation(contract, path, "get")["responses"]
+        headers = response["200"]["headers"]
+        assert headers["X-Sale-Terms-Version"] == {"$ref": "#/components/headers/SaleTermsVersion"}
+        assert headers["Cache-Control"] == {"$ref": "#/components/headers/PrivateNoStore"}
+        assert "X-Sale-Terms-Version" in runtime[f"/api/v1{path}"]["get"]["responses"]["200"]["headers"]
+        assert all("X-Sale-Terms-Version" not in item.get("headers", {})
+                   for status, item in response.items() if status != "200")
+    assert "X-Sale-Terms-Version" not in operation(contract, PAYMENT, "post")["responses"]["200"].get("headers", {})
+    assert "X-Sale-Terms-Version" not in runtime[f"/api/v1{PAYMENT}"]["post"]["responses"]["200"].get("headers", {})
     appearance = contract["components"]["schemas"]["Appearance"]["properties"]
     assert appearance["storefront_id"]["nullable"] and appearance["storefront_version"]["nullable"]
     assert "layout" not in appearance

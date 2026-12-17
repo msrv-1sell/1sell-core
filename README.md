@@ -76,6 +76,8 @@ Storefront `price_min`, `price_max`, product cards and checkout use the `regular
 
 Core versions storefront appearance per shop. A seller can select a supported storefront template, save a draft and explicitly publish it. Public appearance metadata reflects the published version. When a template is withdrawn, the public layout falls back to `standard`. See [the storefront catalog and migration compatibility notes in Russian](README.ru.md#каталог-витрин-и-возврат-core-0141).
 
+See [offline storefront entitlements](docs/offline-storefront-entitlements.md) for the opt-in on-prem installation, seller compatibility fields and isolated example connector.
+
 ## Orders, payments and regional adapters
 
 Start or resume payment for a SaaS storefront order with `POST /api/v1/orders/{order_id}/checkout/payment`. Core uses the saved order amount, currency and payment profile. After a provider redirect, read the status with `GET` on the same path. Supported credentials are the buyer's Core session and the `X-Guest-Order-Session` for that guest order. `X-Sale-Terms-Version`, when present on an authorized order read, identifies the version accepted for that order. See [storefront payment details in Russian](README.ru.md#оплата-обычного-заказа-на-витрине-saas).

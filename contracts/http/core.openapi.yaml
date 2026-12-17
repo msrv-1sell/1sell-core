@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.44
+  version: 0.1.45
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -1873,7 +1873,10 @@ paths:
           schema: { type: string }
       responses:
         '200':
-          description: Успешный ответ
+          description: Заказ покупателя. Версия условий присутствует, если для заказа сохранён акцепт.
+          headers:
+            X-Sale-Terms-Version: { $ref: '#/components/headers/SaleTermsVersion' }
+            Cache-Control: { $ref: '#/components/headers/PrivateNoStore' }
           content:
             application/json:
               schema:
@@ -1897,6 +1900,41 @@ paths:
               schema:
                 $ref: '#/components/schemas/AgentCommerceError'
 
+  /guest-orders/{order_id}:
+    get:
+      operationId: getGuestOrderInfo
+      summary: Прочитать гостевой заказ по токену из ссылки
+      description: >-
+        Нужен действующий гостевой токен именно этого заказа. В SaaS обращение к Core
+        также требует авторизованного интеграционного ключа магазина с правом read
+        или readwrite. Режим on-prem без ключей API по-прежнему проверяет гостевой токен.
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - in: path
+          name: order_id
+          required: true
+          schema: { type: string }
+        - in: query
+          name: token
+          required: true
+          description: Токен доступа из гостевой ссылки. Отличается от X-Guest-Order-Session.
+          schema: { type: string }
+      responses:
+        '200':
+          description: Гостевой заказ. Версия условий присутствует, если для заказа сохранён акцепт.
+          headers:
+            X-Sale-Terms-Version: { $ref: '#/components/headers/SaleTermsVersion' }
+            Cache-Control: { $ref: '#/components/headers/PrivateNoStore' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GuestOrderInfo' }
+        '401': { description: Недействительный или истёкший токен либо отсутствует обязательный доступ к магазину. }
+        '403': { description: Недостаточные полномочия интеграционного ключа. }
+        '404': { description: Заказ не найден в выбранном магазине. }
+        '422': { description: Не передан гостевой токен. }
+        '429': { description: Превышен лимит запросов. }
   /orders/{order_id}/cancel:
     post:
       operationId: cancelUnpaidStorefrontOrder
@@ -2020,7 +2058,8 @@ paths:
       description: >-
         Требуется сессия продавца с правом appearance.read для указанного магазина.
         Допустим выбор встроенных и общественных шаблонов appearance-v1.
-        Коммерческие карточки и отдельные приложения доступны для просмотра.
+        Отдельные приложения доступны для просмотра. Для коммерческих шаблонов в настроенном
+        on-prem поле selectable указывает допуск к точной версии для этого магазина.
       security: [{ buyerBearer: [] }]
       parameters:
         - $ref: '#/components/parameters/SellerTenantId'
@@ -2709,6 +2748,9 @@ paths:
       responses:
         '200':
           description: Текущее состояние оплаты и резерва
+          headers:
+            X-Sale-Terms-Version: { $ref: '#/components/headers/SaleTermsVersion' }
+            Cache-Control: { $ref: '#/components/headers/PrivateNoStore' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/StorefrontOrderPayment' }
@@ -2765,8 +2807,14 @@ components:
       description: Гостевой токен при создании заказа или повторе с исходным токеном. Срок действия 48 часов.
       schema: { type: string, pattern: '^[A-Za-z0-9_-]{43}$' }
     SaleTermsVersion:
-      description: URL-кодированная версия принятой оферты. Присутствует после сохранения согласия.
+      description: >-
+        Версия условий, сохранённая при акцепте для этой операции. При чтении заказа
+        присутствует только при наличии сохранённой записи и успешной проверке доступа.
+        Байты UTF-8 кодируются процентным представлением. Декодируйте строку один раз.
       schema: { type: string }
+    PrivateNoStore:
+      description: Ответ предназначен для текущего клиента и не подлежит кешированию.
+      schema: { type: string, enum: ['private, no-store'] }
     RateLimit-Limit:
       description: Allowed requests in the current window
       schema: { type: integer }
@@ -3011,6 +3059,9 @@ components:
         kind: { type: string, enum: [template, standalone] }
         distribution: { type: string, enum: [builtin, community, commercial] }
         compatibility: { type: string, example: appearance-v1 }
+        selectable:
+          type: boolean
+          description: Допуск коммерческого шаблона для магазина. В SaaS и без офлайн-поставки отсутствует.
         preset:
           type: object
           nullable: true
@@ -3744,6 +3795,25 @@ components:
                   offer_id: { type: string }
                   qty: { type: number }
                   price: { type: number, nullable: true }
+    GuestOrderInfo:
+      type: object
+      required: [order_id, status, total, created_at, items, payment_status, payment_url]
+      properties:
+        order_id: { type: string }
+        status: { type: string }
+        total: { type: number, nullable: true }
+        created_at: { type: string, format: date-time, nullable: true }
+        items:
+          type: array
+          items:
+            type: object
+            required: [offer_id, qty, price]
+            properties:
+              offer_id: { type: string }
+              qty: { type: number }
+              price: { type: number, nullable: true }
+        payment_status: { type: string, nullable: true }
+        payment_url: { type: string, nullable: true }
     SellerPaymentDiscrepancies:
       type: object
       required: [records, has_more]
