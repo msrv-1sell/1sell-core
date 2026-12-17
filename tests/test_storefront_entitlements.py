@@ -209,7 +209,11 @@ def provision(client, label, request):
 
     def cleanup():
         with session_scope(tenant_id=tenant) as session:
+            session.execute(text("DELETE FROM order_items WHERE tenant_id = :tenant"), {"tenant": tenant})
             session.execute(text("DELETE FROM orders WHERE tenant_id = :tenant"), {"tenant": tenant})
+            session.execute(text("DELETE FROM stocks WHERE offer_id = :offer"), {"offer": tenant})
+            session.execute(text("DELETE FROM prices WHERE offer_id = :offer"), {"offer": tenant})
+            session.execute(text("DELETE FROM offers WHERE id = :offer"), {"offer": tenant})
             session.execute(text("DELETE FROM products WHERE tenant_id = :tenant"), {"tenant": tenant})
             session.execute(text("DELETE FROM tenants WHERE id = :tenant"), {"tenant": tenant})
             session.execute(text("DELETE FROM users WHERE email = :email"), {"email": email})
