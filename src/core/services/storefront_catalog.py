@@ -11,6 +11,7 @@ from jsonschema import Draft202012Validator
 
 from ..versions import APPEARANCE_COMPATIBILITY
 from . import storefront_entitlements as entitlements
+from . import saas_extension_enrollment as hosted, saas_extension_verifier as verifier
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 COMPATIBILITY = APPEARANCE_COMPATIBILITY
@@ -110,8 +111,14 @@ def installed_commercial_card() -> dict | None:
     return None
 
 
-def seller_snapshot(tenant_id: str) -> dict:
+def seller_snapshot(tenant_id: str, *, session=None) -> dict:
     bundled = snapshot()
+    if session is not None and verifier.enabled():
+        return {**bundled, "items": [
+            {**card, "selectable": hosted.runtime_allowed(session, tenant_id, hosted.STUDIO)}
+            if card["id"] == entitlements.STOREFRONT_ID and card["version"] == "1.0.0" else card
+            for card in bundled["items"]
+        ]}
     if not entitlements.configured():
         return bundled
     installed = installed_commercial_card()
@@ -124,7 +131,9 @@ def seller_snapshot(tenant_id: str) -> dict:
     return {**bundled, "items": cards}
 
 
-def selectable_preset(storefront_id: str | None, version: str | None, *, tenant_id: str | None = None) -> dict | None:
+def selectable_preset(
+    storefront_id: str | None, version: str | None, *, tenant_id: str | None = None, session=None,
+) -> dict | None:
     if storefront_id is None or version is None:
         return None
     for card in snapshot()["items"]:
@@ -133,6 +142,12 @@ def selectable_preset(storefront_id: str | None, version: str | None, *, tenant_
                 and card["distribution"] in {"builtin", "community"}):
             return card["preset"]
     if tenant_id is not None and storefront_id == entitlements.STOREFRONT_ID:
+        if session is not None and verifier.enabled() and version == "1.0.0":
+            card = next((card for card in snapshot()["items"] if card["id"] == storefront_id
+                         and card["version"] == version and card["kind"] == "template"
+                         and card["distribution"] == "commercial"), None)
+            if card is not None and hosted.runtime_allowed(session, tenant_id, hosted.STUDIO):
+                return card["preset"]
         card = installed_commercial_card()
         if card is not None and card["version"] == version and entitlements.allows(tenant_id, card):
             return card["preset"]

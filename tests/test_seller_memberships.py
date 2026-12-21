@@ -47,7 +47,13 @@ def seller_shops(monkeypatch, setup_test_database):
         )
         conn.exec_driver_sql(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON saas_connector_assignments, "
-            f"saas_connector_assignment_revocations TO {runtime_role}"
+            f"saas_connector_assignment_revocations, saas_extension_enrollments, "
+            f"saas_extension_enrollment_registered, saas_studio_purchase_shops TO {runtime_role}"
+        )
+        conn.exec_driver_sql(f"GRANT SELECT ON api_keys TO {runtime_role}")
+        conn.exec_driver_sql(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON storefront_appearance, storefront_appearance_publications, "
+            f"storefront_appearance_templates, connector_jobs TO {runtime_role}"
         )
 
     def use_role(session, transaction, connection):

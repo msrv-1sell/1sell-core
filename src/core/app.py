@@ -171,6 +171,10 @@ def create_app() -> FastAPI:
     from .api.seller_onboarding import router as seller_onboarding_router
     from .api.seller_operations import router as seller_operations_router
     app.include_router(seller_router)
+    from .api.saas_extension_enrollment import peer_router as extension_peer_router, router as seller_extension_enrollment_router
+
+    app.include_router(seller_extension_enrollment_router)
+    app.include_router(extension_peer_router)
     app.include_router(seller_onboarding_router)
     app.include_router(seller_operations_router)
     from .api.seller_shipments import shipment_router
@@ -195,8 +199,9 @@ def create_app() -> FastAPI:
     app.include_router(ai_budget_router)
     from .api.storefront_assistant import router as assistant_router
     app.include_router(assistant_router, prefix="/api/v1")
-    from .api.connector_jobs import router as connector_jobs_router
+    from .api.connector_jobs import router as connector_jobs_router, worker_router as hosted_worker_router
     app.include_router(connector_jobs_router)
+    app.include_router(hosted_worker_router)
 
     # Внутренние API
     try:

@@ -21,7 +21,7 @@ from ..table_metadata import reflected_tables
 from . import saas_legal, seller_memberships
 
 
-_PRODUCTS = frozenset({"connector.ozon", "connector.wildberries", "connector.yandex-market"})
+_PRODUCTS = frozenset({"connector.ozon", "connector.wildberries", "connector.yandex-market", "storefront.studio-pro"})
 
 
 class OwnerCheckError(ValueError):
@@ -49,11 +49,13 @@ def require_owner_scope(scope: AssignmentScope) -> None:
     if integration_access_mode() != "saas" or os.getenv("SAAS_CONNECTOR_OWNER_CHECK_ENABLED") != "1":
         raise OwnerCheckError("connector_owner_check_unavailable")
     tenant_id = scope.tenant_id
+    operations = seller_memberships.ROLE_OPERATIONS["owner"]
     if (
         not 0 < len(tenant_id) <= 128
         or "\x00" in tenant_id
         or scope.product_id not in _PRODUCTS
-        or "integrations.manage" not in seller_memberships.ROLE_OPERATIONS["owner"]
+        or "integrations.manage" not in operations
+        or (scope.product_id == "storefront.studio-pro" and "appearance.write" not in operations)
         or saas_legal.store_access_error(tenant_id) is not None
     ):
         raise OwnerCheckError("connector_owner_check_denied")
@@ -102,7 +104,7 @@ def current_owner(session, scope: AssignmentScope, *, access_token: str | None =
     return principal
 
 
-def _check_scope(scope: AssignmentScope, access_token: str) -> CurrentOwnerCheck:
+def check_scope(scope: AssignmentScope, access_token: str) -> CurrentOwnerCheck:
     require_owner_scope(scope)
     with session_scope(tenant_id=scope.tenant_id) as session:
         principal = current_owner(session, scope, access_token=access_token)
@@ -111,14 +113,14 @@ def _check_scope(scope: AssignmentScope, access_token: str) -> CurrentOwnerCheck
 
 def begin_owner_check(tenant_id: str, product_id: str, *, access_token: str) -> CurrentOwnerCheck:
     """Check a live session and allocate a fresh scope using a server-generated ID."""
-    return _check_scope(AssignmentScope(tenant_id, product_id, uuid4()), access_token)
+    return check_scope(AssignmentScope(tenant_id, product_id, uuid4()), access_token)
 
 
 def recheck_owner(previous: CurrentOwnerCheck, scope: AssignmentScope, *, access_token: str) -> None:
     """Recheck the original scope and session before continuing the same attempt."""
     if previous.scope != scope:
         raise OwnerCheckError("connector_owner_scope_changed")
-    current = _check_scope(scope, access_token)
+    current = check_scope(scope, access_token)
     if current.owner_revision != previous.owner_revision:
         raise OwnerCheckError("connector_owner_revision_changed")
     if current._principal != previous._principal:

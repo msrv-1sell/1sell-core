@@ -14,8 +14,10 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field,
 
 from ..admin import _operator_secret
 from ..db import session_scope
+from ..services.saas_extension_enrollment import runtime_allowed
 from ..services.saas_legal import require_store_policy, store_access_error
 from ..mw.auth import JOBS_PREFIX
+from ..mw.tenant import integration_access_mode
 from ..repositories.api_keys import ApiKeysRepository, CONNECTOR_CHANNEL, connector_channel
 from ..repositories.connector_jobs import ConnectorJobsRepository
 from ..repositories.tenants import TenantsRepository
@@ -129,6 +131,33 @@ def require_connector(credentials: Annotated[HTTPAuthorizationCredentials | None
 
 
 Connector = Annotated[tuple[str, str], Depends(require_connector)]
+_HOSTED_CHANNELS = {
+    "saas-v1-ozon": ("ozon", "connector.ozon"),
+    "saas-v1-ozon-sandbox": ("ozon-sandbox", "connector.ozon"),
+    "saas-v1-wildberries": ("wildberries", "connector.wildberries"),
+    "saas-v1-wildberries-sandbox": ("wildberries-sandbox", "connector.wildberries"),
+    "saas-v1-yandex-market": ("yandex-market", "connector.yandex-market"),
+    "saas-v1-yandex-market-test": ("yandex-market-test", "connector.yandex-market"),
+}
+
+
+def _require_hosted_grant(session, tenant: str, channel: str) -> None:
+    hosted = _HOSTED_CHANNELS.get(channel)
+    if hosted is not None and (integration_access_mode() != "saas" or not runtime_allowed(session, tenant, hosted[1])):
+        raise HTTPException(403, detail={"code": "extension_runtime_unavailable"})
+
+
+worker_router = APIRouter(prefix="/internal/v1/extensions/worker", include_in_schema=False)
+
+
+@worker_router.post("/check", status_code=204)
+def check_hosted_worker(response: Response, connector: Connector):
+    tenant, channel = connector
+    response.headers["Cache-Control"] = "private, no-store"
+    if channel not in _HOSTED_CHANNELS:
+        raise HTTPException(403, detail={"code": "extension_runtime_unavailable"})
+    with session_scope(tenant_id=tenant) as session:
+        _require_hosted_grant(session, tenant, channel)
 
 
 @router.post("", response_model=Job, status_code=201, dependencies=[Depends(_operator_secret)])
@@ -138,6 +167,7 @@ def enqueue_job(job: JobSubmission, response: Response):
         if not TenantsRepository(session).is_enabled(job.tenant_id):
             raise HTTPException(404, detail={"code": "active_tenant_required"})
         require_store_policy(job.tenant_id)
+        _require_hosted_grant(session, job.tenant_id, job.channel)
         queue = ConnectorJobsRepository(session, job.tenant_id, job.channel)
         row, created = queue.enqueue(job.request_key, job.type, job.payload, job.max_attempts)
         if (row["job_type"] != job.type or row["max_attempts"] != job.max_attempts
@@ -157,8 +187,9 @@ def pending_jobs(response: Response, connector: Connector, type: JobType | None 
     tenant, channel = connector
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Tenant-Id"] = tenant
-    response.headers["X-Connector-Channel"] = channel
+    response.headers["X-Connector-Channel"] = _HOSTED_CHANNELS.get(channel, (channel,))[0]
     with session_scope(tenant_id=tenant) as session:
+        _require_hosted_grant(session, tenant, channel)
         queue = ConnectorJobsRepository(session, tenant, channel)
         if store_access_error(tenant):
             if type is not None and type != "push_statuses":
@@ -172,6 +203,7 @@ def claim_job(job_id: UUID, claim: JobClaim, response: Response, connector: Conn
     response.headers["Cache-Control"] = "no-store"
     tenant, channel = connector
     with session_scope(tenant_id=tenant) as session:
+        _require_hosted_grant(session, tenant, channel)
         queue = ConnectorJobsRepository(session, tenant, channel)
         row = queue.lock_job(job_id)
         if row is None:

@@ -4,6 +4,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import ClassVar, Literal
 from uuid import UUID
 
@@ -111,7 +112,9 @@ def _check_purchase_owner(purchase: VerifiedPurchase, principal) -> None:
         raise OwnerCheckError("connector_purchase_owner_mismatch")
 
 
-def save_assignment(owner_check: CurrentOwnerCheck, purchase: VerifiedPurchase, *, access_token: str) -> ConnectorAssignment:
+def save_assignment(
+    owner_check: CurrentOwnerCheck, purchase: VerifiedPurchase, *, access_token: str, valid_until: datetime | None = None,
+) -> ConnectorAssignment:
     assignment = purchase.assignment
     if owner_check.scope != assignment.scope or str(owner_check.owner_revision) != assignment.owner_revision:
         raise OwnerCheckError("connector_assignment_conflict")
@@ -122,6 +125,18 @@ def save_assignment(owner_check: CurrentOwnerCheck, purchase: VerifiedPurchase, 
         _check_purchase_owner(purchase, principal)
         if (principal.user_id, principal.session_id) != owner_check._principal:
             raise OwnerCheckError("connector_owner_check_denied")
+        if valid_until is not None and datetime.now(timezone.utc) >= valid_until:
+            raise OwnerCheckError("extension_enrollment_expired")
+        if assignment.product_id == "storefront.studio-pro":
+            studio, = reflected_tables(session, "saas_studio_purchase_shops")
+            session.execute(insert(studio).values(
+                purchase_ref=assignment.purchase_ref, tenant_id=assignment.tenant_id,
+            ).on_conflict_do_nothing())
+            bound = session.scalar(select(studio.c.tenant_id).where(
+                studio.c.purchase_ref == assignment.purchase_ref, studio.c.tenant_id == assignment.tenant_id,
+            ))
+            if bound is None:
+                raise OwnerCheckError("connector_assignment_conflict")
         saved = session.scalar(
             insert(assignments).values(
                 assignment_id=assignment.assignment_id, tenant_id=assignment.tenant_id, product_id=assignment.product_id,
@@ -135,6 +150,18 @@ def save_assignment(owner_check: CurrentOwnerCheck, purchase: VerifiedPurchase, 
             if revoked:
                 raise OwnerCheckError("connector_assignment_revoked")
         return assignment
+
+
+def verify_runtime_projection(session, assignment: ConnectorAssignment) -> None:
+    """Verify local scope and current owner without taking out a new session or issuing a right."""
+    assignments, revocations = reflected_tables(
+        session, "saas_connector_assignments", "saas_connector_assignment_revocations",
+    )
+    if _stored_assignment(session, assignments, revocations, assignment):
+        raise OwnerCheckError("connector_assignment_revoked")
+    current = ownership.current_owner(session, assignment.scope)
+    if str(current.revision) != assignment.owner_revision:
+        raise OwnerCheckError("connector_owner_revision_changed")
 
 
 def recheck_assignment(expected: ConnectorAssignment, purchase: VerifiedPurchase) -> ConnectorAssignment:
