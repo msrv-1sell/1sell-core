@@ -344,6 +344,66 @@ def _checkout_key(user_id, key):
     return hashlib.sha256(json.dumps([user_id, key]).encode()).hexdigest() if key else None
 
 
+ORDER_CREATE_ENDPOINT = "POST /orders"
+
+
+def _legacy_idempotency_request(payload, order_id, user_id, request_hash):
+    if request_hash is not None:
+        return {"sale_terms_request_hash": request_hash}
+    data = {
+        "order_id": order_id,
+        "items": [item.model_dump() for item in payload.items],
+        "user_id": user_id,
+        "guest_email": payload.guest_email,
+        "guest_phone": payload.guest_phone,
+    }
+    if payload.shipping is not None:
+        data["shipping"] = payload.shipping.model_dump()
+    return data
+
+
+def _order_replay_conflict():
+    return HTTPException(409, detail={"code": "order_idempotency_conflict"})
+
+
+def _on_prem_order_replay(repository, key, user_id, payload, request_hash, *, caller, guest_session):
+    data = {"order": payload.model_dump(mode="json"), "caller": caller}
+    if guest_session:
+        data["guest_session_hash"] = hashlib.sha256(guest_session.encode()).hexdigest()
+
+    rows = repository.find_for_key(key, ORDER_CREATE_ENDPOINT, user_id)
+    if not rows:
+        return data, None
+    if len(rows) != 1 or (caller == "guest" and not guest_session):
+        raise _order_replay_conflict()
+
+    cached = repository.get_valid(key, ORDER_CREATE_ENDPOINT, user_id, data)
+    if cached is not None:
+        return data, cached
+    if caller == "guest":
+        # A legacy guest record has no binding to a browser session.
+        raise _order_replay_conflict()
+
+    previous = json.loads(rows[0]["response_data"] or "{}")
+    generated_id = previous.get("id")
+    length = 48 if request_hash is not None else 12
+    if (
+        not isinstance(generated_id, str)
+        or not re.fullmatch(rf"order-[0-9a-f]{{{length}}}", generated_id)
+        or previous.get("status") != payload.status
+        or previous.get("channel") != (payload.channel or "web")
+        or previous.get("shipping_address_id") != payload.shipping_address_id
+        or (payload.total is not None and previous.get("total") != payload.total)
+    ):
+        raise _order_replay_conflict()
+    # Older records included the generated ID in the hashed request.
+    legacy = _legacy_idempotency_request(payload, generated_id, user_id, request_hash)
+    cached = repository.get_valid(key, ORDER_CREATE_ENDPOINT, user_id, legacy)
+    if cached is None:
+        raise _order_replay_conflict()
+    return data, cached
+
+
 def _checkout_unavailable():
     return HTTPException(404, detail={"code": "checkout_result_not_found"})
 
@@ -425,10 +485,8 @@ def create_order(
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ) -> OrderOut:
     tenant_id = get_tenant_id()
-    storefront = (
-        integration_access_mode() == "saas"
-        and getattr(request.state, "integration_tenant_id", None) is None
-    )
+    mode = integration_access_mode()
+    storefront = mode == "saas" and getattr(request.state, "integration_tenant_id", None) is None
     carrier = payload.fulfillment_method == "carrier"
     recipient = {field: getattr(payload, field) for field in ("recipient_name", "recipient_phone", "recipient_address")
                  if getattr(payload, field) is not None}
@@ -443,19 +501,33 @@ def create_order(
         response.headers["Cache-Control"] = "private, no-store"
     idempotency_key = _tenant_idempotency_key(tenant_id, idempotency_key)
     acceptance = payload.sale_terms_acceptance
+    on_prem_generated = mode == "on-prem" and bool(idempotency_key) and payload.id is None
     order_id = payload.id or f"order-{uuid.uuid4().hex[:12]}"
     if payload.id is None and not storefront and acceptance is not None and idempotency_key:
         order_key = json.dumps([tenant_id, idempotency_key])
         order_id = f"order-{hashlib.sha256(order_key.encode()).hexdigest()[:48]}"
 
-    request_hash = None
-    if acceptance is not None and not storefront:
-        request_data = payload.model_dump(exclude={"sale_terms_acceptance", "fulfillment_method", *quote_fields})
-        request_data.update(version=acceptance.version, user_id=x_user_id)
-        request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
-
     with session_scope() as s:
+        request_hash = None
         supplied_guest_session = None
+        if on_prem_generated:
+            if getattr(request.state, "integration_authorized", False):
+                caller = "integration"
+            else:
+                buyer = _storefront_user(s, request)
+                caller = "buyer" if buyer is not None else "guest"
+                if buyer is not None:
+                    x_user_id = buyer
+                else:
+                    supplied_guest_session = request.headers.get("X-Guest-Order-Session")
+                    if supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
+                        raise HTTPException(422, detail={"code": "guest_order_session_invalid"})
+            response.headers["Cache-Control"] = "private, no-store"
+        if acceptance is not None and not storefront:
+            request_data = payload.model_dump(exclude={"sale_terms_acceptance", "fulfillment_method", *quote_fields})
+            request_data.update(version=acceptance.version, user_id=x_user_id)
+            request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
+
         if storefront:
             x_user_id = _storefront_user(s, request)
             if x_user_id is None:
@@ -496,24 +568,14 @@ def create_order(
         # Проверяем idempotency, если передан ключ
         if idempotency_key and not storefront:
             idempotency = IdempotencyRepository(s)
-            request_data = {
-                "order_id": order_id,
-                "items": [item.model_dump() for item in payload.items],
-                "user_id": x_user_id,
-                "guest_email": payload.guest_email,
-                "guest_phone": payload.guest_phone,
-            }
-
-            if request_hash is not None:
-                request_data = {"sale_terms_request_hash": request_hash}
-            elif payload.shipping is not None:
-                request_data["shipping"] = payload.shipping.model_dump()
-
-            # Проверяем, есть ли уже такой запрос
-            existing = idempotency.get_valid(
-                idempotency_key, "POST /orders", x_user_id, request_data
-            )
-
+            if on_prem_generated:
+                request_data, existing = _on_prem_order_replay(
+                    idempotency, idempotency_key, x_user_id, payload, request_hash,
+                    caller=caller, guest_session=supplied_guest_session,
+                )
+            else:
+                request_data = _legacy_idempotency_request(payload, order_id, x_user_id, request_hash)
+                existing = idempotency.get_valid(idempotency_key, ORDER_CREATE_ENDPOINT, x_user_id, request_data)
             if existing:
                 cached = OrderOut.model_validate({
                     key: value for key, value in existing["response_data"].items() if key != "currency"
@@ -548,14 +610,14 @@ def create_order(
                         set_acceptance_version(response, recorded.version)
                     return accepted_order_response(s, existing, hold.currency, include_contacts=x_user_id is not None)
                 raise HTTPException(status_code=409, detail="Order already exists")
-            if request_hash is not None and existing.user_id == x_user_id:
+            if not on_prem_generated and request_hash is not None and existing.user_id == x_user_id:
                 recorded = sale_terms.find(order_id=order_id)
                 if recorded is not None and recorded.request_hash == request_hash:
                     set_acceptance_version(response, recorded.version)
                     return accepted_order_response(s, existing)
             raise HTTPException(status_code=409, detail="Order already exists")
 
-        if supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
+        if storefront and supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
             raise HTTPException(422, detail={"code": "guest_order_session_invalid", "message": "Invalid guest order session"})
         require_store_policy(tenant_id)
         terms = sale_terms.current()
@@ -660,7 +722,7 @@ def create_order(
         if idempotency_key and not storefront:
             idempotency.create(
                 idempotency_key,
-                "POST /orders",
+                ORDER_CREATE_ENDPOINT,
                 x_user_id,
                 request_data,
                 order_result.model_dump(exclude_unset=True),

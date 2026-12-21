@@ -66,11 +66,7 @@ class IdempotencyRepository:
 
         row = (
             self.session.execute(
-                select(self._idempotency_keys).where(
-                    self._idempotency_keys.c.tenant_id == self._tenant,
-                    self._idempotency_keys.c.key == key,
-                    self._idempotency_keys.c.endpoint == endpoint,
-                    self._idempotency_keys.c.user_id == user_id,
+                self._key_query(key, endpoint, user_id).where(
                     self._idempotency_keys.c.request_hash == request_hash,
                     self._idempotency_keys.c.expires_at > now,
                 )
@@ -87,6 +83,19 @@ class IdempotencyRepository:
             return result
 
         return None
+
+    def find_for_key(self, key: str, endpoint: str, user_id: str | None):
+        """Return at most two rows so callers can reject ambiguous legacy keys."""
+        return self.session.execute(
+            self._key_query(key, endpoint, user_id).limit(2)
+        ).mappings().all()
+
+    def _key_query(self, key: str, endpoint: str, user_id: str | None):
+        table = self._idempotency_keys
+        return select(table).where(
+            table.c.tenant_id == self._tenant, table.c.key == key,
+            table.c.endpoint == endpoint, table.c.user_id == user_id,
+        )
 
     def cleanup_expired(self) -> int:
         """Удаляет истекшие записи"""
