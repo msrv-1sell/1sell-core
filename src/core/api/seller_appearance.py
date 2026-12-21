@@ -60,8 +60,9 @@ class StorefrontCatalog(TypedDict):
 def get_published(response: Response):
     response.headers["Cache-Control"] = "no-store"
     tenant_id = get_tenant_id()
-    with session_scope(tenant_id=tenant_id) as session:
-        return appearance.read_published(session, tenant_id)
+    return catalog.with_studio_grant(tenant_id, lambda session, grant: appearance.read_published(
+        session, tenant_id, studio_grant=grant,
+    ))
 
 
 @router.get("", response_model=EditorState)
@@ -80,21 +81,26 @@ def get_editor(tenant_id: TenantId, user_id: SellerUser):
 @router.get("/storefronts", response_model=StorefrontCatalog, operation_id="listSellerStorefronts")
 def list_storefronts(tenant_id: TenantId, user_id: SellerUser, response: Response) -> dict:
     response.headers["Cache-Control"] = "no-store"
+
+    def read(session, grant):
+        sellers.require_membership(session, tenant_id, user_id, "appearance.read")
+        return catalog.seller_snapshot(tenant_id, session=session, studio_grant=grant)
+
     try:
-        with session_scope(tenant_id=tenant_id) as session:
-            sellers.require_membership(session, tenant_id, user_id, "appearance.read")
-            return catalog.seller_snapshot(tenant_id, session=session)
+        return catalog.with_studio_grant(tenant_id, read)
     except catalog.CatalogUnavailable:
         raise sellers.seller_error(503, "appearance_storefront_catalog_unavailable") from None
 
 
 @router.put("/draft", response_model=appearance.AppearanceState)
 def save_draft(tenant_id: TenantId, user_id: SellerUser, change: appearance.DraftChange):
-    with session_scope(tenant_id=tenant_id) as session:
+    def save(session, grant):
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.write")
         require_unrestricted_store(tenant_id)
-        return appearance.save_draft(session, tenant_id, change)
+        return appearance.save_draft(session, tenant_id, change, studio_grant=grant)
+
+    return catalog.with_studio_grant(tenant_id, save)
 
 
 @router.post("/draft/image", response_model=appearance.AppearanceState)
@@ -104,7 +110,7 @@ def upload_draft_image(
     photo: Annotated[UploadFile, File()],
     expected_draft_version: Annotated[UUID | None, Form()] = None,
 ):
-    with session_scope(tenant_id=tenant_id) as session:
+    def save_image(session, grant):
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.write")
         require_unrestricted_store(tenant_id)
@@ -113,27 +119,33 @@ def upload_draft_image(
         if state.draft_version != expected_draft_version:
             raise sellers.seller_error(409, "appearance_draft_changed")
         baseline = state.draft or state.published or appearance.Appearance()
-        appearance.require_storefront(baseline, tenant_id, session=session)
+        appearance.require_storefront(baseline, tenant_id, session=session, studio_grant=grant)
         url = store_catalog_photo(session, tenant_id, f"{media_prefix(tenant_id)}appearance/", photo)
         settings = baseline.model_copy(update={kind: url})
         return appearance.save_draft(session, tenant_id, appearance.DraftChange(
             expected_draft_version=expected_draft_version, settings=settings,
-        ))
+        ), studio_grant=grant)
+
+    return catalog.with_studio_grant(tenant_id, save_image)
 
 
 @router.post("/publish", response_model=appearance.AppearanceState)
 def publish(tenant_id: TenantId, user_id: SellerUser, command: appearance.PublishDraft):
-    with session_scope(tenant_id=tenant_id) as session:
+    def publish_draft(session, grant):
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.publish")
         require_unrestricted_store(tenant_id)
-        return appearance.publish_draft(session, tenant_id, user_id, command)
+        return appearance.publish_draft(session, tenant_id, user_id, command, studio_grant=grant)
+
+    return catalog.with_studio_grant(tenant_id, publish_draft)
 
 
 @router.post("/restore", response_model=appearance.AppearanceState)
 def restore(tenant_id: TenantId, user_id: SellerUser, command: appearance.RestoreAppearance):
-    with session_scope(tenant_id=tenant_id) as session:
+    def restore_version(session, grant):
         sellers.lock_active_shop(session, tenant_id)
         sellers.require_membership(session, tenant_id, user_id, "appearance.publish")
         require_unrestricted_store(tenant_id)
-        return appearance.restore(session, tenant_id, user_id, command)
+        return appearance.restore(session, tenant_id, user_id, command, studio_grant=grant)
+
+    return catalog.with_studio_grant(tenant_id, restore_version)

@@ -13,7 +13,7 @@ from ..api import seller_operations
 from ..db import session_scope
 from .saas_legal import require_unrestricted_store
 from . import seller_memberships as sellers, storefront_appearance as appearance
-from . import seller_sync
+from . import seller_sync, storefront_catalog
 
 ReadBlock = Literal["catalog", "orders", "sync", "appearance"]
 READ_BLOCKS = frozenset(get_args(ReadBlock))
@@ -171,8 +171,10 @@ def report(tenant_id: str, block: ReadBlock, query: SyncQuery, *, user_id: int |
 
 def change_appearance_draft(tenant_id: str, change: appearance.DraftChange, *, user_id: int | None = None,
                             token_hash: str | None = None) -> appearance.AppearanceState:
-    with session_scope(tenant_id=tenant_id) as session:
+    def save(session, grant):
         sellers.lock_active_shop(session, tenant_id)
         authorize_blocks(session, tenant_id, "appearance_draft", user_id=user_id, token_hash=token_hash)
         require_unrestricted_store(tenant_id)
-        return appearance.save_draft(session, tenant_id, change)
+        return appearance.save_draft(session, tenant_id, change, studio_grant=grant)
+
+    return storefront_catalog.with_studio_grant(tenant_id, save)

@@ -9,6 +9,7 @@ from typing import Literal
 
 from jsonschema import Draft202012Validator
 
+from ..db import session_scope
 from ..versions import APPEARANCE_COMPATIBILITY
 from . import storefront_entitlements as entitlements
 from . import saas_extension_enrollment as hosted, saas_extension_verifier as verifier
@@ -30,6 +31,34 @@ _UNSAFE = re.compile(
 
 class CatalogUnavailable(ValueError):
     pass
+
+
+_UNCHECKED_STUDIO = object()
+
+
+class _StudioGrantRequired(Exception):
+    pass
+
+
+def with_studio_grant(tenant_id: str, operation):
+    """Retry a Studio operation after obtaining the grant outside its transaction.
+
+    The operation must resolve the template before writing or storing media. The
+    retry repeats membership and version checks under the original write locks.
+    """
+    try:
+        with session_scope(tenant_id=tenant_id) as session:
+            return operation(session, _UNCHECKED_STUDIO)
+    except _StudioGrantRequired:
+        grant = hosted.runtime_grant(tenant_id, hosted.STUDIO)
+    with session_scope(tenant_id=tenant_id) as session:
+        return operation(session, grant)
+
+
+def _studio_allowed(session, tenant_id: str, grant) -> bool:
+    if grant is _UNCHECKED_STUDIO:
+        raise _StudioGrantRequired
+    return hosted.runtime_allowed(session, tenant_id, hosted.STUDIO, grant)
 
 
 def _unique_object(pairs):
@@ -111,11 +140,11 @@ def installed_commercial_card() -> dict | None:
     return None
 
 
-def seller_snapshot(tenant_id: str, *, session=None) -> dict:
+def seller_snapshot(tenant_id: str, *, session=None, studio_grant=None) -> dict:
     bundled = snapshot()
     if session is not None and verifier.enabled():
         return {**bundled, "items": [
-            {**card, "selectable": hosted.runtime_allowed(session, tenant_id, hosted.STUDIO)}
+            {**card, "selectable": _studio_allowed(session, tenant_id, studio_grant)}
             if card["id"] == entitlements.STOREFRONT_ID and card["version"] == "1.0.0" else card
             for card in bundled["items"]
         ]}
@@ -132,7 +161,7 @@ def seller_snapshot(tenant_id: str, *, session=None) -> dict:
 
 
 def selectable_preset(
-    storefront_id: str | None, version: str | None, *, tenant_id: str | None = None, session=None,
+    storefront_id: str | None, version: str | None, *, tenant_id: str | None = None, session=None, studio_grant=None,
 ) -> dict | None:
     if storefront_id is None or version is None:
         return None
@@ -146,7 +175,7 @@ def selectable_preset(
             card = next((card for card in snapshot()["items"] if card["id"] == storefront_id
                          and card["version"] == version and card["kind"] == "template"
                          and card["distribution"] == "commercial"), None)
-            if card is not None and hosted.runtime_allowed(session, tenant_id, hosted.STUDIO):
+            if card is not None and _studio_allowed(session, tenant_id, studio_grant):
                 return card["preset"]
         card = installed_commercial_card()
         if card is not None and card["version"] == version and entitlements.allows(tenant_id, card):

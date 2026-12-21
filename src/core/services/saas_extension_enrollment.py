@@ -2,12 +2,13 @@
 
 import hashlib
 import os
-from datetime import timedelta
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from secrets import token_hex
 from uuid import UUID
 
 from sqlalchemy import String, and_, insert, or_, select, text
-from sqlalchemy.exc import NoSuchTableError
+from sqlalchemy.exc import NoSuchTableError, ProgrammingError
 
 from ..db import session_scope
 from ..table_metadata import reflected_tables
@@ -201,36 +202,107 @@ def _scope_status(scope: peer.Scope, recorded_ref: str | None, access_token: str
     return _view(scope, "confirmed", decision.purchase_expires_at)
 
 
-def runtime_allowed(session, tenant_id: str, product_id: peer.Product) -> bool:
-    """Require a current publisher grant in addition to the local projection."""
+@dataclass(frozen=True, slots=True)
+class RuntimeGrant:
+    scope: peer.Scope
+    purchase_ref: str = field(repr=False)
+    valid_until: datetime
+
+
+def _runtime_snapshot(session, tenant_id: str, *, assignment_id: UUID | None = None,
+                      product_id: peer.Product | None = None):
+    # The callback and each runtime consumer read their fixed schema in one PostgreSQL
+    # snapshot. Avoid catalog reflection and return the connection promptly.
+    try:
+        return session.execute(text("""
+            SELECT enrollment.scope, revision.revision, bound.product_id, bound.owner_revision, bound.purchase_ref,
+                   registered.assignment_id IS NOT NULL AS registered,
+                   revoked.assignment_id IS NOT NULL AS revoked,
+                   EXISTS (
+                       SELECT FROM tenants AS shop
+                       JOIN seller_memberships AS member ON member.tenant_id = shop.id
+                       JOIN users AS account ON account.id = member.user_id
+                       WHERE shop.id = enrollment.tenant_id AND shop.enabled AND account.is_confirmed
+                         AND member.role = 'owner' AND member.revoked_at IS NULL
+                   ) AS owner_active
+            FROM saas_extension_enrollments AS enrollment
+            LEFT JOIN saas_connector_owner_revisions AS revision USING (tenant_id)
+            LEFT JOIN saas_connector_assignments AS bound
+              ON bound.tenant_id = enrollment.tenant_id AND bound.assignment_id = enrollment.assignment_id
+            LEFT JOIN saas_extension_enrollment_registered AS registered
+              ON registered.tenant_id = enrollment.tenant_id AND registered.assignment_id = enrollment.assignment_id
+            LEFT JOIN saas_connector_assignment_revocations AS revoked
+              ON revoked.tenant_id = enrollment.tenant_id AND revoked.assignment_id = enrollment.assignment_id
+            WHERE enrollment.tenant_id = :tenant AND (
+                enrollment.assignment_id = :assignment OR (
+                    bound.product_id = :product AND bound.owner_revision = revision.revision
+                    AND revoked.assignment_id IS NULL
+                )
+            )
+            ORDER BY enrollment.scope->>'expires_at' DESC, enrollment.assignment_id DESC
+            LIMIT 1
+        """), {"tenant": tenant_id, "assignment": assignment_id, "product": product_id}).one_or_none()
+    except ProgrammingError as error:
+        if getattr(error.orig, "pgcode", None) != "42P01":
+            raise
+        raise peer.EnrollmentError("extension_verifier_unavailable") from None
+
+
+def _verify_witness(stored, scope: peer.Scope, purpose: str) -> None:
+    if stored is None or stored.scope != scope.model_dump(mode="json"):
+        raise peer.EnrollmentError("extension_enrollment_not_found", 404)
+    if purpose != "register" and not stored.registered:
+        raise peer.EnrollmentError("extension_enrollment_not_found", 404)
+    if stored.revision is not None and str(stored.revision) != scope.owner_revision:
+        raise ownership.OwnerCheckError("connector_owner_revision_changed")
+    if purpose == "runtime":
+        if stored.purchase_ref is None:
+            raise peer.EnrollmentError("extension_enrollment_not_found", 404)
+        if (stored.product_id, str(stored.owner_revision)) != (scope.product_id, scope.owner_revision):
+            raise ownership.OwnerCheckError("connector_assignment_conflict")
+        if stored.revoked:
+            raise ownership.OwnerCheckError("connector_assignment_revoked")
+    ownership.require_owner_scope(_scope(scope))
+    if stored.revision is None or not stored.owner_active:
+        raise ownership.OwnerCheckError("connector_owner_check_denied")
+
+
+def runtime_grant(tenant_id: str, product_id: peer.Product) -> RuntimeGrant | None:
+    """Read the local projection and release its connection before the verifier calls back."""
     try:
         service = peer.verifier()
-        table = _enrollment_table(session)
-        bound, revoked = reflected_tables(session, "saas_connector_assignments", "saas_connector_assignment_revocations")
-        rows = session.execute(select(table.c.scope, bound.c.purchase_ref).join(bound, and_(
-            bound.c.tenant_id == table.c.tenant_id, bound.c.assignment_id == table.c.assignment_id,
-        )).where(
-            table.c.tenant_id == tenant_id, bound.c.product_id == product_id,
-            ~select(revoked.c.assignment_id).where(
-                revoked.c.tenant_id == tenant_id, revoked.c.assignment_id == bound.c.assignment_id,
-            ).exists(),
-        ).order_by(table.c.scope["expires_at"].astext.desc()).limit(1)).one_or_none()
-        if rows is None:
-            return False
-        scope = peer.Scope.model_validate_json(peer.canonical_json(rows.scope))
+        with session_scope(tenant_id=tenant_id) as session:
+            stored = _runtime_snapshot(session, tenant_id, product_id=product_id)
+            if stored is None:
+                return None
+            scope = peer.Scope.model_validate_json(peer.canonical_json(stored.scope))
+            _verify_witness(stored, scope, "runtime")
+            purchase_ref = stored.purchase_ref
         if not _matches_profile(scope, service):
-            return False
-        assignment = _assignment(scope, rows.purchase_ref)
-        assignments.verify_runtime_projection(session, assignment)
-        decision = service.check(scope, "runtime", assignment.purchase_ref)
+            return None
+        decision = service.check(scope, "runtime", purchase_ref)
         if decision.status != "confirmed" or not decision.runtime_allowed or decision.grant_expires_at is None:
-            return False
-        if not peer.now() < peer.timestamp(decision.grant_expires_at) <= peer.timestamp(decision.purchase_expires_at):
-            return False
-        assignments.verify_runtime_projection(session, assignment)
-        return True
-    except (peer.EnrollmentError, ownership.OwnerCheckError, NoSuchTableError, ValueError):
+            return None
+        expires = peer.timestamp(decision.grant_expires_at)
+        if not peer.now() < expires <= peer.timestamp(decision.purchase_expires_at):
+            return None
+        return RuntimeGrant(scope, purchase_ref, min(expires, peer.timestamp(decision.checked_at) + timedelta(seconds=30)))
+    except (peer.EnrollmentError, ownership.OwnerCheckError, ValueError):
+        return None
+
+
+def runtime_allowed(session, tenant_id: str, product_id: peer.Product, grant: RuntimeGrant | None) -> bool:
+    """Apply a fresh publisher grant only to the same current local projection."""
+    if grant is None or not peer.enabled() or (grant.scope.tenant_id, grant.scope.product_id) != (
+        tenant_id, product_id,
+    ) or peer.now() >= grant.valid_until:
         return False
+    try:
+        stored = _runtime_snapshot(session, tenant_id, assignment_id=grant.scope.assignment_id)
+        _verify_witness(stored, grant.scope, "runtime")
+    except (peer.EnrollmentError, ownership.OwnerCheckError):
+        return False
+    return stored.purchase_ref == grant.purchase_ref and peer.now() < grant.valid_until
 
 
 def owner_witness(scope: peer.Scope, purpose: str) -> dict:
@@ -241,30 +313,6 @@ def owner_witness(scope: peer.Scope, purpose: str) -> dict:
     if purpose != "runtime" and peer.now() >= peer.timestamp(scope.expires_at):
         raise peer.EnrollmentError("extension_enrollment_expired", 410)
     with session_scope(tenant_id=scope.tenant_id) as session:
-        table = _enrollment_table(session)
-        bound, revisions, registered = reflected_tables(
-            session, "saas_connector_assignments", "saas_connector_owner_revisions", _REGISTERED,
-        )
-        stored = session.execute(select(table.c.scope, bound.c.purchase_ref, revisions.c.revision)
-                                 .outerjoin(bound, and_(bound.c.tenant_id == table.c.tenant_id,
-                                                        bound.c.assignment_id == table.c.assignment_id))
-                                 .outerjoin(revisions, revisions.c.tenant_id == table.c.tenant_id)
-                                 .where(table.c.tenant_id == scope.tenant_id,
-                                        table.c.assignment_id == scope.assignment_id)).one_or_none()
-        if stored is None or stored.scope != scope.model_dump(mode="json"):
-            raise peer.EnrollmentError("extension_enrollment_not_found", 404)
-        if purpose != "register" and session.scalar(select(registered.c.assignment_id).where(
-            registered.c.tenant_id == scope.tenant_id, registered.c.assignment_id == scope.assignment_id,
-        )) is None:
-            raise peer.EnrollmentError("extension_enrollment_not_found", 404)
-        if stored.revision is not None and str(stored.revision) != scope.owner_revision:
-            raise ownership.OwnerCheckError("connector_owner_revision_changed")
-        if purpose == "runtime":
-            if stored.purchase_ref is None:
-                raise peer.EnrollmentError("extension_enrollment_not_found", 404)
-            assignments.verify_runtime_projection(session, _assignment(scope, stored.purchase_ref))
-        else:
-            current = ownership.current_owner(session, _scope(scope))
-            if str(current.revision) != scope.owner_revision:
-                raise ownership.OwnerCheckError("connector_owner_revision_changed")
+        stored = _runtime_snapshot(session, scope.tenant_id, assignment_id=scope.assignment_id)
+        _verify_witness(stored, scope, purpose)
         return {"scope": scope, "checked_at": peer.stamp(peer.now())}

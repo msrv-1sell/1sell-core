@@ -14,7 +14,7 @@ from pydantic import AfterValidator, AliasChoices, BaseModel, ConfigDict, Field,
 
 from ..admin import _operator_secret
 from ..db import session_scope
-from ..services.saas_extension_enrollment import runtime_allowed
+from ..services.saas_extension_enrollment import RuntimeGrant, runtime_allowed, runtime_grant
 from ..services.saas_legal import require_store_policy, store_access_error
 from ..mw.auth import JOBS_PREFIX
 from ..mw.tenant import integration_access_mode
@@ -141,9 +141,14 @@ _HOSTED_CHANNELS = {
 }
 
 
-def _require_hosted_grant(session, tenant: str, channel: str) -> None:
+def _hosted_worker_grant(tenant: str, channel: str) -> RuntimeGrant | None:
     hosted = _HOSTED_CHANNELS.get(channel)
-    if hosted is not None and (integration_access_mode() != "saas" or not runtime_allowed(session, tenant, hosted[1])):
+    return runtime_grant(tenant, hosted[1]) if hosted is not None and integration_access_mode() == "saas" else None
+
+
+def _require_hosted_grant(session, tenant: str, channel: str, grant: RuntimeGrant | None) -> None:
+    hosted = _HOSTED_CHANNELS.get(channel)
+    if hosted is not None and not runtime_allowed(session, tenant, hosted[1], grant):
         raise HTTPException(403, detail={"code": "extension_runtime_unavailable"})
 
 
@@ -156,18 +161,20 @@ def check_hosted_worker(response: Response, connector: Connector):
     response.headers["Cache-Control"] = "private, no-store"
     if channel not in _HOSTED_CHANNELS:
         raise HTTPException(403, detail={"code": "extension_runtime_unavailable"})
+    grant = _hosted_worker_grant(tenant, channel)
     with session_scope(tenant_id=tenant) as session:
-        _require_hosted_grant(session, tenant, channel)
+        _require_hosted_grant(session, tenant, channel, grant)
 
 
 @router.post("", response_model=Job, status_code=201, dependencies=[Depends(_operator_secret)])
 def enqueue_job(job: JobSubmission, response: Response):
     response.headers["Cache-Control"] = "no-store"
+    grant = _hosted_worker_grant(job.tenant_id, job.channel)
     with session_scope(tenant_id=job.tenant_id) as session:
         if not TenantsRepository(session).is_enabled(job.tenant_id):
             raise HTTPException(404, detail={"code": "active_tenant_required"})
         require_store_policy(job.tenant_id)
-        _require_hosted_grant(session, job.tenant_id, job.channel)
+        _require_hosted_grant(session, job.tenant_id, job.channel, grant)
         queue = ConnectorJobsRepository(session, job.tenant_id, job.channel)
         row, created = queue.enqueue(job.request_key, job.type, job.payload, job.max_attempts)
         if (row["job_type"] != job.type or row["max_attempts"] != job.max_attempts
@@ -188,8 +195,9 @@ def pending_jobs(response: Response, connector: Connector, type: JobType | None 
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Tenant-Id"] = tenant
     response.headers["X-Connector-Channel"] = _HOSTED_CHANNELS.get(channel, (channel,))[0]
+    grant = _hosted_worker_grant(tenant, channel)
     with session_scope(tenant_id=tenant) as session:
-        _require_hosted_grant(session, tenant, channel)
+        _require_hosted_grant(session, tenant, channel, grant)
         queue = ConnectorJobsRepository(session, tenant, channel)
         if store_access_error(tenant):
             if type is not None and type != "push_statuses":
@@ -202,8 +210,9 @@ def pending_jobs(response: Response, connector: Connector, type: JobType | None 
 def claim_job(job_id: UUID, claim: JobClaim, response: Response, connector: Connector):
     response.headers["Cache-Control"] = "no-store"
     tenant, channel = connector
+    grant = _hosted_worker_grant(tenant, channel)
     with session_scope(tenant_id=tenant) as session:
-        _require_hosted_grant(session, tenant, channel)
+        _require_hosted_grant(session, tenant, channel, grant)
         queue = ConnectorJobsRepository(session, tenant, channel)
         row = queue.lock_job(job_id)
         if row is None:

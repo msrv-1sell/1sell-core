@@ -335,6 +335,15 @@ def test_studio_requires_exact_preset_and_live_grant_then_falls_back_without_rem
     assert submit(client, first, owner, "confirm", assignment_id=ident).json()["status"] == "unavailable"
     hub.bad_digest = False
     assert submit(client, first, owner, "confirm", assignment_id=ident).json()["status"] == "confirmed"
+    original_response = hub.respond
+    open_connections = []
+
+    def observe_runtime(path, body):
+        if body.get("purpose") == "runtime":
+            open_connections.append(db._engine.pool.checkedout())
+        return original_response(path, body)
+
+    monkeypatch.setattr(hub, "respond", observe_runtime)
     endpoint = f"/api/v1/seller/shops/{first}/appearance"
     draft = {"expected_draft_version": None, "settings": {
         "storefront_id": "studio-pro", "storefront_version": "1.0.0", "brand": "Synthetic Brand",
@@ -358,6 +367,7 @@ def test_studio_requires_exact_preset_and_live_grant_then_falls_back_without_rem
     assert submit(client, first, owner, "confirm", assignment_id=ident).json()["status"] == "revoked"
     hub.status = "confirmed"
     assert client.get("/api/v1/meta/appearance", headers={"Host": hosts[0]}).json()["layout"] == "standard"
+    assert open_connections and set(open_connections) == {0}
 
 
 def test_concurrent_confirm_and_worker_use_distinct_live_authority(installation, hub):
@@ -382,3 +392,34 @@ def test_concurrent_confirm_and_worker_use_distinct_live_authority(installation,
     hub.status = "revoked"
     assert client.post(preflight, headers=headers(worker)).status_code == 403
     assert client.get("/internal/v1/jobs", headers=headers(worker)).status_code == 403
+
+
+def test_worker_rechecks_local_owner_after_unlocked_callback(installation, hub, monkeypatch):
+    client, (first, _), accounts, tokens, _ = installation
+    owner = tokens["owner_a"]
+    ident = start(client, first, owner)["assignment_id"]
+    hub.status = "confirmed"
+    assert submit(client, first, owner, "confirm", assignment_id=ident).json()["status"] == "confirmed"
+    hub.runtime = True
+    worker = token_urlsafe(32)
+    with db._engine.begin() as conn:
+        conn.execute(text("INSERT INTO api_keys (key, role, tenant_id) VALUES (:key, 'connector:saas-v1-ozon-sandbox', :shop)"),
+                     {"key": worker, "shop": first})
+    original_response = hub.respond
+    callbacks = []
+
+    def transfer_during_callback(path, body):
+        assert body["purpose"] == "runtime"
+        callbacks.append(db._engine.pool.checkedout())
+        witness = client.post("/internal/v1/extensions/owner-check", headers=headers(CALLBACK_TOKEN), json={
+            "scope": body["scope"], "purpose": "runtime",
+        })
+        assert witness.status_code == 200
+        with db._engine.begin() as conn:
+            conn.execute(text("UPDATE seller_memberships SET user_id=:new WHERE tenant_id=:shop AND role='owner'"),
+                         {"shop": first, "new": accounts["owner_b"][1]})
+        return original_response(path, body)
+
+    monkeypatch.setattr(hub, "respond", transfer_during_callback)
+    response = client.post("/internal/v1/extensions/worker/check", headers=headers(worker))
+    assert response.status_code == 403 and callbacks == [0]
