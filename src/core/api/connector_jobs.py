@@ -229,7 +229,10 @@ def claim_job(job_id: UUID, claim: JobClaim, response: Response, connector: Conn
         if (row["status"] not in {"pending", "running"} or row["attempt"] != claim.expected_attempt
                 or row["attempt"] >= row["max_attempts"] or now < due):
             raise HTTPException(409, detail={"code": "job_unavailable"})
-        result = LeasedJob.model_validate(queue.claim(job_id, claim.claim_id, now + timedelta(seconds=claim.lease_seconds)))
+        claimed = queue.claim(job_id, claim.claim_id, now + timedelta(seconds=claim.lease_seconds))
+        if claimed is None:
+            raise HTTPException(409, detail={"code": "job_unavailable"})
+        result = LeasedJob.model_validate(claimed)
     events.labels("claimed").inc()
     wait_seconds.observe((now - due).total_seconds())
     return result

@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from secrets import token_urlsafe
-from threading import Thread
+from threading import Barrier, Thread
 from uuid import uuid4
 
 import pytest
@@ -21,6 +21,7 @@ from src.core.services import (
     saas_extension_verifier as peer, seller_memberships, storefront_catalog, storefront_entitlements,
 )
 
+from test_connector_jobs import JOBS, ack, elapse, finish, submission
 from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
 
@@ -423,3 +424,104 @@ def test_worker_rechecks_local_owner_after_unlocked_callback(installation, hub, 
     monkeypatch.setattr(hub, "respond", transfer_during_callback)
     response = client.post("/internal/v1/extensions/worker/check", headers=headers(worker))
     assert response.status_code == 403 and callbacks == [0]
+
+
+@pytest.fixture
+def hosted_jobs(installation, hub, monkeypatch):
+    client, (shop, other), _, tokens, _ = installation
+    owner = tokens["owner_a"]
+    ident = start(client, shop, owner)["assignment_id"]
+    hub.status = "confirmed"
+    assert submit(client, shop, owner, "confirm", assignment_id=ident).json()["status"] == "confirmed"
+    hub.runtime = True
+    operator = ("operator", token_urlsafe(32))
+    monkeypatch.setenv("CORE_OPERATOR_PASSWORD", operator[1])
+    keys = {channel: token_urlsafe(32) for channel in ("saas-v1-ozon-sandbox", "ozon-sandbox")}
+    with db._engine.begin() as conn:
+        conn.execute(text("INSERT INTO api_keys (key, role, tenant_id) VALUES (:key, :role, :shop)"), [
+            {"key": key, "role": f"connector:{channel}", "shop": shop} for channel, key in keys.items()
+        ])
+    return client, operator, shop, other, keys
+
+
+def test_hosted_write_with_expired_lease_is_terminal_for_two_workers(hosted_jobs):
+    client, operator, shop, other, keys = hosted_jobs
+    channel = "saas-v1-ozon-sandbox"
+    key = keys[channel]
+    body = {**submission(shop, channel=channel, attempts=3), "type": "push_statuses"}
+    created = client.post(JOBS, auth=operator, json=body)
+    assert created.status_code == 201, created.text
+    job = created.json()
+    lease = ack(client, key, job).json()
+    assert lease["attempt"] == 1 and ack(client, key, job, claim_id=lease["claim_id"]).json() == lease
+    elapse(job["id"])
+
+    for outcome in ("succeeded", "retry"):
+        late = finish(client, key, lease, outcome)
+        assert late.status_code == 409 and late.json()["error"]["code"] == "job_lease_expired"
+    same = ack(client, key, job, claim_id=lease["claim_id"])
+    assert same.status_code == 409 and same.json()["error"]["code"] == "job_claim_expired"
+    barrier = Barrier(2)
+
+    def claim_as_new_worker():
+        barrier.wait(timeout=10)
+        return ack(client, key, lease)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending_claims = [pool.submit(claim_as_new_worker) for _ in range(2)]
+        responses = [future.result(timeout=15) for future in pending_claims]
+    assert [response.status_code for response in responses] == [409, 409]
+    assert all(response.json()["error"]["code"] == "job_unavailable" for response in responses)
+    assert client.get(JOBS, headers=headers(key)).json() == []
+    assert client.get(JOBS, headers=headers(key), params={"type": "push_statuses"}).json() == []
+    assert ack(client, keys["ozon-sandbox"], lease).status_code == 404
+
+    dead_path = f"{JOBS}/dead-letter/{shop}/{channel}"
+    report, = client.get(dead_path, auth=operator).json()
+    assert report["id"] == job["id"] and report["reason"] == "lease_expired"
+    assert report["attempt"] == 1 and report["max_attempts"] == 3
+    assert client.get(f"{JOBS}/dead-letter/{other}/{channel}", auth=operator).json() == []
+    replay = client.post(JOBS, auth=operator, json=body)
+    assert replay.status_code == 200 and replay.json()["id"] == job["id"]
+    assert client.get(JOBS, headers=headers(key)).json() == []
+
+
+def test_hosted_job_explicit_retry_and_other_expired_leases(hosted_jobs):
+    client, operator, shop, _, keys = hosted_jobs
+    hosted = "saas-v1-ozon-sandbox"
+
+    def submit_job(channel, job_type):
+        response = client.post(JOBS, auth=operator, json={**submission(shop, channel=channel), "type": job_type})
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    key = keys[hosted]
+    write = submit_job(hosted, "push_statuses")
+    lease = ack(client, key, write).json()
+    # A provider preflight throttled the worker before any write was attempted.
+    safe_error = {"code": "provider_or_core_http_error", "status": 429}
+    retry = finish(client, key, lease, "retry", **safe_error)
+    assert retry.status_code == 200 and retry.json()["status"] == "retry_scheduled"
+    assert finish(client, key, lease, "retry", **safe_error).json() == retry.json()
+    assert client.get(JOBS, headers=headers(key)).json() == []
+    elapse(write["id"])
+    scheduled, = client.get(JOBS, headers=headers(key)).json()
+    assert scheduled["id"] == write["id"] and scheduled["attempt"] == 1
+    next_lease = ack(client, key, scheduled).json()
+    assert next_lease["attempt"] == 2
+    done = finish(client, key, next_lease, "succeeded", transferred=1)
+    assert done.status_code == 200 and done.json()["status"] == "succeeded"
+    with db._engine.begin() as conn:
+        conn.execute(text("UPDATE connector_jobs SET lease_end=clock_timestamp() WHERE id=:id"), {"id": write["id"]})
+    replay = finish(client, key, next_lease, "succeeded", transferred=1)
+    assert replay.status_code == 200 and replay.json() == done.json()
+
+    for channel, job_type in ((hosted, "pull_orders"), ("ozon-sandbox", "push_statuses")):
+        job = submit_job(channel, job_type)
+        assert ack(client, keys[channel], job).status_code == 200
+        elapse(job["id"])
+        listed, = client.get(JOBS, headers=headers(keys[channel])).json()
+        assert listed["id"] == job["id"] and listed["attempt"] == 1
+        reclaimed = ack(client, keys[channel], listed)
+        assert reclaimed.status_code == 200 and reclaimed.json()["attempt"] == 2
+        assert client.get(f"{JOBS}/dead-letter/{shop}/{channel}", auth=operator).json() == []

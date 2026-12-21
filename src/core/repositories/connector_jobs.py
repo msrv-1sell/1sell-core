@@ -8,6 +8,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 SCOPE = "tenant_id = :tenant AND channel = :channel"
 EXPIRED = "status = 'running' AND lease_end <= clock_timestamp()"
+# An expired hosted write may already have reached the marketplace.
+NO_LEASE_RECLAIM = "channel LIKE 'saas-v1-%' AND job_type = 'push_statuses'"
 SYNC_STATUS_JOB = "job_type = 'pull_orders' AND payload->>'operation' = 'sync_statuses'"
 MarketplaceChannel = Literal[
     "ozon", "ozon-sandbox", "wildberries", "wildberries-sandbox", "yandex-market", "yandex-market-test",
@@ -125,7 +127,7 @@ class ConnectorJobsRepository:
         return self.session.execute(text(f"""
             SELECT * FROM connector_jobs
             WHERE {SCOPE} AND attempt < max_attempts AND ((status = 'pending' AND not_before <= clock_timestamp())
-                OR ({EXPIRED})) {type_filter}
+                OR ({EXPIRED} AND NOT ({NO_LEASE_RECLAIM}))) {type_filter}
             ORDER BY CASE WHEN status = 'running' THEN lease_end ELSE not_before END, id
             LIMIT :limit
         """), {**self.scope, "type": job_type, "limit": limit}).mappings().all()
@@ -142,8 +144,9 @@ class ConnectorJobsRepository:
         return self.session.execute(text(f"""
             UPDATE connector_jobs SET status = 'running', claim_id = :claim, lease_end = :end,
                 attempt = attempt + 1, outcome = NULL
-            WHERE {SCOPE} AND id = :id RETURNING *
-        """), {**self.scope, "id": job_id, "claim": claim_id, "end": lease_end}).mappings().one()
+            WHERE {SCOPE} AND id = :id AND (status = 'pending' OR (status = 'running' AND NOT ({NO_LEASE_RECLAIM})))
+            RETURNING *
+        """), {**self.scope, "id": job_id, "claim": claim_id, "end": lease_end}).mappings().one_or_none()
 
     def finish(self, job_id, status, outcome, not_before):
         return self.session.execute(text(f"""
@@ -154,11 +157,13 @@ class ConnectorJobsRepository:
         }).mappings().one()
 
     def dead_letters(self, limit, offset):
-        # A final expired lease is terminal even without a background worker.
+        # A terminal expiry is visible even without a background worker.
         return self.session.execute(text(f"""
             SELECT id, job_type, attempt, max_attempts, created_at,
                 CASE WHEN status = 'running' THEN lease_end ELSE not_before END AS failed_at,
                 CASE WHEN status = 'running' THEN 'lease_expired' ELSE 'worker_reported' END AS reason
-            FROM connector_jobs WHERE {SCOPE} AND (status = 'failed' OR (attempt = max_attempts AND {EXPIRED}))
+            FROM connector_jobs WHERE {SCOPE} AND (
+                status = 'failed' OR ({EXPIRED} AND (attempt = max_attempts OR ({NO_LEASE_RECLAIM})))
+            )
             ORDER BY failed_at DESC, id LIMIT :limit OFFSET :offset
         """), {**self.scope, "limit": limit, "offset": offset}).mappings().all()
