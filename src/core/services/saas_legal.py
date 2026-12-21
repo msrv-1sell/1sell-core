@@ -260,7 +260,9 @@ def registration_code_purpose(tenant_id: str) -> str | None:
 
 
 def require_sale_configuration(terms):
-    if mode() != "pilot" and (terms is None or terms.settings is None):
+    from ..api.sale_terms import configured_sale_settings
+
+    if mode() != "pilot" and configured_sale_settings(terms) is None:
         raise seller_error(403, "store_legal_unavailable")
 
 

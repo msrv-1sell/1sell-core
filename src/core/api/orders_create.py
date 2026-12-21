@@ -25,7 +25,7 @@ from ..repositories.user_addresses import UserAddressesRepository
 from ..mw.tenant import get_tenant_id, integration_access_mode, storefront_tenant
 from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
-from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
+from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, configured_sale_settings, set_acceptance_version
 from ..services.saas_legal import mode as legal_mode, require_sale_configuration, require_store_policy, store_access_error
 
 
@@ -358,7 +358,7 @@ def checkout_admission(request: Request, response: Response):
         return {"allowed": True}
     with session_scope(tenant_id=tenant_id) as session:
         terms = SaleTermsRepository(session, tenant_id).current()
-        return {"allowed": terms is not None and terms.settings is not None}
+        return {"allowed": configured_sale_settings(terms) is not None}
 
 
 @storefront_internal.get("/checkout-result")

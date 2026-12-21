@@ -45,7 +45,7 @@ from ..services.seller_memberships import (
 from ..utils.slug import create_canonical_attribute
 from .offers_batch import OfferModel
 from .prices_batch import PriceModel
-from .sale_terms import SaleTermsRepository, ShopSaleSettings, Version
+from .sale_terms import SaleTermsRepository, ShopSaleSettings, Version, configured_sale_settings
 from .seller_memberships import SellerUser, TenantId
 from .stocks_batch import StockModel
 
@@ -1110,7 +1110,10 @@ class SellerSaleTerms(BaseModel):
 def seller_sale_terms(tenant_id: TenantId, user_id: SellerUser):
     with seller_session(tenant_id, user_id, "sale.manage") as session:
         current = SaleTermsRepository(session, tenant_id).current(lock=False)
-        return dict(current) if current else SellerSaleTerms()
+        if current is None:
+            return SellerSaleTerms()
+        return SellerSaleTerms(version=current.version, document_url=current.document_url,
+                               settings=configured_sale_settings(current))
 
 
 @router.put("/{tenant_id}/sale-terms", response_model=SellerSaleTerms)

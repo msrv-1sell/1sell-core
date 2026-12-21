@@ -4,7 +4,7 @@ from urllib.parse import quote
 from uuid import uuid4
 
 from fastapi import HTTPException
-from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, EmailStr, Field, HttpUrl, StringConstraints, ValidationError, model_validator
 from sqlalchemy import select, text
 
 from ..table_metadata import reflected_tables
@@ -82,6 +82,15 @@ class ShopSaleSettings(BaseModel):
     seller: SellerDetails
     documents: SaleDocuments
     shipping: FulfillmentSettings
+
+
+def configured_sale_settings(terms) -> ShopSaleSettings | None:
+    if terms is None or terms.settings is None:
+        return None
+    try:
+        return ShopSaleSettings.model_validate(terms.settings)
+    except ValidationError:
+        return None
 
 
 class SaleTermsAcceptance(BaseModel):

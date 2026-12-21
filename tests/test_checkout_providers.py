@@ -200,6 +200,60 @@ def test_provider_status_is_passive_and_shop_scoped(carrier, cdek, checkout_sell
     assert not calls
 
 
+def test_strict_checkout_discovery_requires_current_policy_and_valid_sale_settings(carrier, cdek, checkout_sellers, monkeypatch):
+    client, shop, offer, host, foreign, _, _, version = carrier
+    calls, _ = cdek
+    configure_payment(monkeypatch, {shop: payment_profile("123", FISCAL)})
+    monkeypatch.setenv("SAAS_LEGAL_MODE", "required")
+    monkeypatch.setenv("SAAS_LEGAL_STORES", "{}")
+    seller = f"/api/v1/seller/shops/{shop}"
+    owner = checkout_sellers["owner"]
+    admission = "/internal/v1/storefront/checkout-admission"
+    empty = {"payment": None, "shipping": []}
+    ready = {"payment": "yookassa-test", "shipping": [{"id": "cdek", "cities": [CITY]}]}
+
+    def assert_closed():
+        response = client.get(PROVIDERS, headers=host)
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        assert response.json() == empty
+        assert client.get(admission, headers=host).json() == {"allowed": False}
+
+    assert_closed()
+    assert client.get(seller + "/checkout-providers", headers=owner).json() == {
+        "providers": [{"id": "yookassa", "status": "test"}, {"id": "cdek", "status": "test"}],
+    }
+    policy = {"approved": True, "version": "TEST-APPROVED", "reference": "TEST-POLICY",
+              "document": {"url": "https://example.test/privacy", "sha256": "a" * 64}}
+    monkeypatch.setenv("SAAS_LEGAL_STORES", json.dumps({shop: {"policy": policy, "restriction": None}}))
+    assert client.get(PROVIDERS, headers=host).json() == ready
+    assert client.get(admission, headers=host).json() == {"allowed": True}
+    assert client.get(PROVIDERS, headers={**foreign, "X-Tenant-Id": shop}).json() == empty
+
+    for settings in (None, json.dumps({"shipping": {"pickup": "Synthetic"}})):
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("UPDATE store_sale_terms SET settings=CAST(:settings AS jsonb) WHERE tenant_id=:shop"),
+                            {"settings": settings, "shop": shop})
+        assert_closed()
+        metadata = client.get("/api/v1/meta/sale-terms", headers=host)
+        assert metadata.status_code == 200 and metadata.json()["version"] == version
+        assert "sale_settings" not in metadata.json()
+        assert client.get(seller + "/sale-terms", headers=owner).json()["settings"] is None
+        order = client.post(ORDERS, headers=host, json={
+            "items": [{"offer_id": offer, "qty": 1}], "fulfillment_method": "pickup",
+            "sale_terms_acceptance": {"version": version},
+        })
+        assert order.status_code == 403 and order.json()["error"]["code"] == "store_legal_unavailable"
+        quote = request_quote(client, host, offer)
+        assert quote.status_code == 422 and quote.json()["error"]["code"] == "shipping_sale_terms_unavailable"
+
+    repaired = client.put(seller + "/sale-terms", headers=owner,
+                          json={"expected_version": version, "settings": configured_sale()})
+    assert repaired.status_code == 200 and repaired.json()["version"] != version
+    assert client.get(PROVIDERS, headers=host).json() == ready
+    assert client.get(admission, headers=host).json() == {"allowed": True}
+    assert not calls
+
+
 def test_cdek_quote_validation_provider_errors_and_full_pickup_list(carrier, cdek, monkeypatch):
     client, shop, offer, host, foreign, *_ = carrier
     calls, controls = cdek

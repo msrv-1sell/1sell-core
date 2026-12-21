@@ -9,7 +9,7 @@ from .. import address_config as address_config_module  # type: ignore
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from .oauth_demo import demo_oauth_enabled
-from .sale_terms import SaleTermsRepository, ShopSaleSettings
+from .sale_terms import SaleTermsRepository, ShopSaleSettings, configured_sale_settings
 
 
 router = APIRouter(tags=["meta"])
@@ -44,8 +44,8 @@ def get_sale_terms(response: Response) -> SaleTermsConfig:
     config = SaleTermsConfig(
         tenant_id=tenant_id, version=terms.version if terms else None, document_url=terms.document_url if terms else None,
     )
-    if terms and terms.settings is not None:
-        config.sale_settings = ShopSaleSettings.model_validate(terms.settings)
+    if (settings := configured_sale_settings(terms)) is not None:
+        config.sale_settings = settings
     return config
 
 

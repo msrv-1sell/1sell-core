@@ -23,8 +23,8 @@ from ..services.checkout_shipping import (
 )
 from ..services.checkout_provider_profiles import profile_lock
 from ..services.checkout_provider_schemas import PositiveInt, ShippingCity
-from ..services.saas_legal import require_store_policy
-from .sale_terms import SaleTermsRepository
+from ..services.saas_legal import mode as legal_mode, require_store_policy, store_access_error
+from .sale_terms import SaleTermsRepository, configured_sale_settings
 
 router = APIRouter(tags=["checkout"])
 
@@ -70,16 +70,20 @@ class CheckoutShippingQuote(CarrierQuote):
 @router.get("/checkout/providers", operation_id="getCheckoutProviders", response_model=CheckoutProviders, response_model_exclude_unset=True)
 def checkout_providers() -> CheckoutProviders:
     tenant_id = get_tenant_id()
+    if store_access_error(tenant_id):
+        return CheckoutProviders(payment=None, shipping=[])
+    strict = legal_mode() != "pilot"
     shipping = []
     with session_scope() as session:
+        terms = SaleTermsRepository(session, tenant_id)
+        if strict and configured_sale_settings(terms.current(lock=False)) is None:
+            return CheckoutProviders(payment=None, shipping=[])
         payment = "yookassa-test" if storefront_yookassa_status(tenant_id, session=session) == "test" else None
         _, config = cdek_configuration(tenant_id, session=session)
-        if config is not None:
-            terms = SaleTermsRepository(session, tenant_id).current(lock=False)
-            if terms is not None and terms.settings is not None:
-                mode = config.profile.delivery_mode
-                shipping.append(ShippingProvider(id="cdek", cities=config.profile.cities,
-                                                 **({"delivery_mode": mode} if mode else {})))
+        if config is not None and (strict or configured_sale_settings(terms.current(lock=False)) is not None):
+            mode = config.profile.delivery_mode
+            shipping.append(ShippingProvider(id="cdek", cities=config.profile.cities,
+                                             **({"delivery_mode": mode} if mode else {})))
     return CheckoutProviders(payment=payment, shipping=shipping)
 
 
@@ -100,7 +104,7 @@ def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
             quantities[item.offer_id] = quantities.get(item.offer_id, 0) + int(item.qty)
         packages = carrier_packages(config, quantities)
         terms = SaleTermsRepository(session, tenant_id).current(lock=False)
-        if terms is None or terms.settings is None:
+        if configured_sale_settings(terms) is None:
             raise shipping_error(422, "shipping_sale_terms_unavailable")
         catalog = AgentCheckoutRepository(session, tenant_id)
         rows = {row.id: row for row in catalog.catalog_rows(quantities.keys(), [])}
