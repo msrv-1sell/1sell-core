@@ -1,7 +1,9 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from secrets import token_urlsafe
+from threading import Barrier
 
 import httpx
 import pytest
@@ -53,6 +55,102 @@ def test_buyer_cancels_only_own_unpaid_web_order(storefront, monkeypatch):
     second, payment_url = create_order(client, buyer, offer)
     assert client.post(payment_url, headers=buyer).json()["payment_status"] == "requires_action"
     assert client.post(f"{ORDERS}/{second.json()['id']}/cancel", headers=buyer).status_code == 409
+
+
+def test_guest_cancel_requires_live_own_session_and_releases_stock_once(storefront):
+    client, shop, offer, host, foreign, integration, buyer_token = storefront
+    created, payment_url = create_order(client, host, offer)
+    order_id = created.json()["id"]
+    cancel_url = f"{ORDERS}/{order_id}/cancel"
+    guest = {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
+    for rejected, expected in (
+        (host, 401), ({**guest, **integration}, 401), ({**guest, **foreign}, 404),
+        ({**guest, "Authorization": f"Bearer {buyer_token}"}, 404),
+        ({**host, GUEST_SESSION: token_urlsafe(32)}, 404),
+    ):
+        response = client.post(cancel_url, headers=rejected)
+        assert response.status_code == expected and order_id not in response.text
+    duplicate = [("Host", host["Host"]), (GUEST_SESSION, guest[GUEST_SESSION]), (GUEST_SESSION, token_urlsafe(32))]
+    assert client.post(cancel_url, headers=duplicate).status_code == 401
+    assert tuple(state(order_id)) == ("held", 1, 1, shop)
+
+    barrier = Barrier(2)
+
+    def cancel():
+        barrier.wait(timeout=10)
+        return client.post(cancel_url, headers=guest)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [pool.submit(cancel) for _ in range(2)]
+        for future in responses:
+            cancelled = future.result(timeout=15)
+            assert cancelled.status_code == 200 and cancelled.headers["Cache-Control"] == "private, no-store"
+            assert cancelled.json() == {"id": order_id, "status": "cancelled"}
+    assert tuple(state(order_id)) == ("released", 1, 1, shop)
+    assert client.get(payment_url, headers=guest).json()["reservation_state"] == "released"
+
+    next_order, _ = create_order(client, host, offer)
+    next_id = next_order.json()["id"]
+    assert client.post(cancel_url, headers=guest).status_code == 200
+    assert tuple(state(next_id)) == ("held", 1, 1, shop)
+    no_stock = client.post(ORDERS, headers=host, json=order_body(offer))
+    assert no_stock.status_code == 422 and no_stock.json()["error"]["code"] == "insufficient_stock"
+    with session_scope(tenant_id=shop) as session:
+        session.execute(text("UPDATE agent_stock_reservations SET guest_session_expires_at = now() WHERE order_id=:id"),
+                        {"id": next_id})
+    assert client.post(f"{ORDERS}/{next_id}/cancel", headers={**host, GUEST_SESSION: next_order.headers[GUEST_SESSION]}).status_code == 404
+    assert tuple(state(next_id)) == ("held", 1, 1, shop)
+
+
+def test_guest_cannot_cancel_expired_packed_or_payment_started_order(storefront, monkeypatch):
+    client, shop, offer, host, _, integration, _ = storefront
+    monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {"provider": "dev"}}))
+    expired, expired_url = create_order(client, host, offer)
+    expired_id = expired.json()["id"]
+    guest = {**host, GUEST_SESSION: expired.headers[GUEST_SESSION]}
+    expire(expired_id)
+    assert client.post(f"{ORDERS}/{expired_id}/cancel", headers=guest).status_code == 409
+    assert client.get(expired_url, headers=guest).json()["reservation_state"] == "expired"
+
+    created, payment_url = create_order(client, host, offer)
+    order_id = created.json()["id"]
+    guest = {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
+    cancel_url = f"{ORDERS}/{order_id}/cancel"
+    barrier = Barrier(2)
+
+    def post(url):
+        barrier.wait(timeout=10)
+        return client.post(url, headers=guest)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        payment, cancel = (pool.submit(post, url) for url in (payment_url, cancel_url))
+        payment_result, cancel_result = payment.result(timeout=15), cancel.result(timeout=15)
+    assert payment_result.status_code == 200
+    if cancel_result.status_code == 200:
+        assert payment_result.json()["payment_status"] == "cancelled"
+        assert tuple(state(order_id)) == ("released", 1, 1, shop)
+        with session_scope(tenant_id=shop) as session:
+            assert PaymentsRepository(session).latest_id_for_order(order_id) is None
+        created, payment_url = create_order(client, host, offer)
+        order_id = created.json()["id"]
+        guest = {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
+        cancel_url = f"{ORDERS}/{order_id}/cancel"
+        payment_result = client.post(payment_url, headers=guest)
+    else:
+        assert cancel_result.status_code == 409
+    payment = payment_result.json()
+    assert payment["payment_status"] == "requires_action"
+    assert client.post(cancel_url, headers=guest).status_code == 409
+    assert tuple(state(order_id)) == ("held", 1, 1, shop)
+    assert client.post("/api/v1/payments/webhook/dev", headers=integration, json={
+        "payment_id": payment["payment_id"], "status": "succeeded",
+    }).status_code == 200
+    assert client.post(cancel_url, headers=guest).status_code == 409
+    with session_scope(tenant_id=shop) as session:
+        session.execute(text("UPDATE orders SET status='packed' WHERE id=:id AND tenant_id=:shop"),
+                        {"id": order_id, "shop": shop})
+    assert client.post(cancel_url, headers=guest).status_code == 409
+    assert tuple(state(order_id)) == ("consumed", 1, 0, shop)
 
 
 def test_only_order_owner_can_start_and_read(storefront, monkeypatch):
@@ -259,12 +357,14 @@ def test_guest_scope_and_reversible_unavailability(storefront, monkeypatch):
     assert client.get(url, headers={**guest, **foreign}).status_code == 404
     assert client.get(url, headers={**guest, "Authorization": f"Bearer {buyer_token}"}).status_code == 404
 
-    unavailable = client.post(url, headers=guest).json()
+    unavailable = client.get(url, headers=guest).json()
     assert unavailable["payment_status"] == "unavailable"
     assert unavailable["next_action"] is unavailable["payment_id"] is None
+    assert client.post(url, headers=guest).json() == unavailable
     assert tuple(state(order_id)) == ("held", 1, 1, shop)
 
     monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {"provider": "dev"}}))
+    assert client.get(url, headers=guest).json() == {**unavailable, "payment_status": "not_started"}
     started = client.post(url, headers=guest).json()
     assert started["payment_status"] == "requires_action"
     refused = client.post("/api/v1/payments/webhook/dev", headers=integration, json={
@@ -301,18 +401,21 @@ def test_guest_checkout_can_recover_after_losing_initial_order_response(storefro
     rejected = client.post(ORDERS, headers={**headers, GUEST_SESSION: token_urlsafe(32)}, json=order_body(offer))
     assert rejected.status_code == 409
     status = client.get(url, headers={**host, GUEST_SESSION: session})
-    assert status.status_code == 200 and status.json()["payment_status"] == "not_started"
+    assert status.status_code == 200 and status.json()["payment_status"] == "unavailable"
     assert status.headers["Cache-Control"] == "private, no-store"
 
 
 @pytest.mark.parametrize("final_status", ["succeeded", "canceled"])
-def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypatch, final_status):
+@pytest.mark.parametrize("guest_checkout", [False, True])
+def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypatch, final_status, guest_checkout):
     client, shop, offer, host, _, _, buyer_token = storefront
     with session_scope(tenant_id=shop) as session:
         session.execute(text("UPDATE prices SET currency = 'RUB' WHERE offer_id = :offer"), {"offer": offer})
-    buyer = {**host, "Authorization": f"Bearer {buyer_token}"}
+    buyer = host if guest_checkout else {**host, "Authorization": f"Bearer {buyer_token}"}
     response, url = create_order(client, buyer, offer)
     order_id = response.json()["id"]
+    if guest_checkout:
+        buyer = {**host, GUEST_SESSION: response.headers[GUEST_SESSION]}
     monkeypatch.setenv("STOREFRONT_TEST_SECRET", "synthetic")
     monkeypatch.setenv("AGENT_TENANT_PAYMENT_CONFIG", json.dumps({shop: {
         "provider": "yookassa-test", "shop_id": "123", "secret_ref": "STOREFRONT_TEST_SECRET",
@@ -320,10 +423,12 @@ def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypa
     }}))
 
     attempts = []
+    provider_calls = []
     payment = {}
     controls = {"test_shop": False, "lost_response": True}
 
     def handle(request):
+        provider_calls.append(request.url.path)
         with session_scope(tenant_id=shop) as session:
             reserved = session.execute(text("""
                 SELECT payment_id, payment_shop_id, dispatch_started FROM agent_stock_reservations
@@ -355,6 +460,9 @@ def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypa
         return httpx.Client(base_url="https://sandbox.invalid/v3/", transport=httpx.MockTransport(handle))
 
     monkeypatch.setattr(YooKassaTestConnector, "_client", mock_client)
+    before = client.get(url, headers=buyer).json()
+    assert before["payment_status"] == "not_started" and before["payment_id"] is None
+    assert provider_calls == []
     refused = client.post(url, headers=buyer).json()
     assert refused["payment_status"] == "unavailable"
     assert not attempts
@@ -364,6 +472,7 @@ def test_sandbox_recovers_lost_response_with_frozen_profile(storefront, monkeypa
     assert pending["payment_status"] == "pending"
     assert pending["payment_id"] == attempts[0][0]
     assert client.get(url, headers=buyer).json() == pending
+    assert client.post(f"{ORDERS}/{order_id}/cancel", headers=buyer).status_code == 409
 
     expire(order_id)
     cleanup_agent_stock_once()

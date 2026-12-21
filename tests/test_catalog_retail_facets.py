@@ -147,7 +147,7 @@ def test_retail_filter_preserves_actual_order_and_payment_price(stores):
     created, payment = checkout(shop, product["id"], client_price=1000)
     assert created.status_code == 201 and payment.status_code == 200
     assert created.json()["total"] == 7999 and created.json()["items"][0]["price"] == 7999
-    assert payment.json()["amount"] == "7999.00" and payment.json()["payment_status"] == "not_started"
+    assert payment.json()["amount"] == "7999.00" and payment.json()["payment_status"] == "unavailable"
     retail_only = next(product for product in get("products", selected=["do-1000"]) if product["id"] == f"{shop}-0")
     assert retail_only["min_price"] is None
     declined, no_payment = checkout(shop, retail_only["id"], client_price=0)

@@ -9,6 +9,7 @@ from pydantic import BaseModel
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id, integration_access_mode
 from ..payments.checkout_config import require_new_yookassa_dispatch, reserved_yookassa, resolve_storefront_payment
+from ..payments.connectors import get_connector
 from ..payments.connectors.yookassa import IDEMPOTENCY_WINDOW, YOOKASSA_TEST_PROVIDER_NAME
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundSummary
@@ -122,6 +123,25 @@ def _dispatch(service, stock, order, hold, *, preferred_host):
     return None
 
 
+def _unstarted_status(session, order, hold, *, preferred_host) -> Literal["not_started", "unavailable"]:
+    if order["total"] <= 0 or hold.due:
+        return "unavailable"
+    try:
+        if hold.payment_id is None:
+            resolve_storefront_payment(hold.tenant_id, order_id=order["id"], currency=hold.currency,
+                                       session=session, preferred_host=preferred_host)
+        elif hold.payment_provider == YOOKASSA_TEST_PROVIDER_NAME:
+            if datetime.now(timezone.utc) >= hold.payment_reserved_at + IDEMPOTENCY_WINDOW:
+                return "unavailable"
+            require_new_yookassa_dispatch(session, hold)
+            reserved_yookassa(hold, session=session)
+        else:
+            get_connector(hold.payment_provider)
+    except (ValueError, KeyError):
+        return "unavailable"
+    return "not_started"
+
+
 def _payment(order_id, request, credentials, guest_session, *, start, response: Response | None = None):
     if integration_access_mode() != "saas":
         fail(404, "order_not_found", "Order not found")
@@ -162,7 +182,9 @@ def _payment(order_id, request, credentials, guest_session, *, start, response: 
         elif hold.dispatch_started and datetime.now(timezone.utc) >= hold.payment_reserved_at + IDEMPOTENCY_WINDOW:
             status = "reconciliation_required"
         elif status is None:
-            status = "pending" if hold.dispatch_started else "not_started"
+            status = "pending" if hold.dispatch_started else _unstarted_status(
+                session, order, hold, preferred_host=request.url.hostname,
+            )
 
         result = StorefrontOrderPayment(
             order_id=order_id, payment_id=payment_id or hold.payment_id, payment_status=status,
@@ -204,18 +226,27 @@ def cancel_unpaid_order(order_id: str, request: Request, response: Response, cre
         stock = AgentStockRepository(session, tenant_id)
         if on_prem and not is_on_prem_checkout_hold(stock.get(order_id)):
             fail(404, "order_not_found", "Order not found")
-        guest_session = request.headers.get("X-Guest-Order-Session") if on_prem else None
+        guest_session = request.headers.get("X-Guest-Order-Session")
+        saas_guest = not on_prem and request.headers.get("Authorization") is None
+        if saas_guest and len(request.headers.getlist("X-Guest-Order-Session")) > 1:
+            fail(401, "unauthorized", "Buyer token or guest order session required")
         order, hold = _owned_order(
             service, stock, order_id, request, credentials, guest_session, lock=True,
         )
-        if order["status"] != "cancelled":
+        if saas_guest and not guest_session_matches(hold, guest_session):
+            fail(404, "order_not_found", "Order not found")
+        already_cancelled = order["status"] == "cancelled"
+        if not already_cancelled or saas_guest:
             manual = snapshot_for_hold(session, hold) if on_prem else None
             if (
-                order["status"] != "new" or hold.state != "held"
+                order["status"] not in {"new", "cancelled"}
+                or hold.state != ("released" if already_cancelled else "held")
+                or (saas_guest and not already_cancelled and hold.due)
                 or hold.dispatch_started or service.repo.latest_id_for_order(order_id) is not None
                 or (manual is not None and manual["confirmed_at"] is not None)
             ):
                 fail(409, "order_cannot_be_cancelled", "Only unpaid orders can be cancelled")
+        if not already_cancelled:
             service.cancel_unpaid_storefront_order(
                 order_id, stock, stock_state="expired" if on_prem and hold.due else "released",
             )
