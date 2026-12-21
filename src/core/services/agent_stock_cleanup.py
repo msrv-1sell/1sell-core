@@ -13,9 +13,13 @@ logger = logging.getLogger(__name__)
 def cleanup_agent_stock_once():
     with session_scope() as session:
         due_orders = session.execute(text("""
-            SELECT order_id, tenant_id, currency FROM agent_stock_reservations
-            WHERE state = 'held' AND expires_at <= clock_timestamp()
-            ORDER BY expires_at
+            SELECT hold.order_id, hold.tenant_id, hold.currency FROM agent_stock_reservations hold
+            WHERE hold.state = 'held' AND hold.expires_at <= clock_timestamp()
+            AND NOT EXISTS (
+                SELECT FROM on_prem_manual_payment_confirmations confirmation
+                WHERE confirmation.tenant_id = hold.tenant_id AND confirmation.order_id = hold.order_id
+            )
+            ORDER BY hold.expires_at
         """)).all()
 
     for order_id, tenant_id, currency in due_orders:

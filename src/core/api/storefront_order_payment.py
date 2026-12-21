@@ -15,6 +15,7 @@ from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundS
 from ..payments.service import TERMINAL_STATUSES, PaymentService
 from ..repositories.agent_stock import AgentStockRepository, guest_session_matches, is_on_prem_checkout_hold
 from ..repositories.payments import get_refund_summary
+from ..services.on_prem_manual_payment import snapshot_for_hold
 from .agent_checkout import BuyerBearer, fail, require_buyer
 from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
 
@@ -208,9 +209,11 @@ def cancel_unpaid_order(order_id: str, request: Request, response: Response, cre
             service, stock, order_id, request, credentials, guest_session, lock=True,
         )
         if order["status"] != "cancelled":
+            manual = snapshot_for_hold(session, hold) if on_prem else None
             if (
                 order["status"] != "new" or hold.state != "held"
                 or hold.dispatch_started or service.repo.latest_id_for_order(order_id) is not None
+                or (manual is not None and manual["confirmed_at"] is not None)
             ):
                 fail(409, "order_cannot_be_cancelled", "Only unpaid orders can be cancelled")
             service.cancel_unpaid_storefront_order(

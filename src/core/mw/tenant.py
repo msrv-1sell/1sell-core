@@ -151,7 +151,7 @@ class TenantMiddleware(BaseHTTPMiddleware):
         tenant_id = getattr(request.state, "integration_tenant_id", None)
         path = request.url.path
         if integration_access_mode() == "on-prem":
-            if path.rstrip("/") == ON_PREM_CHECKOUT_PATH:
+            if path.startswith("/internal/on-prem/"):
                 tenant_id = "default"
             elif path == STOREFRONT_MCP_PATH:
                 tenant_id = os.getenv("STOREFRONT_MCP_TENANT", "default")

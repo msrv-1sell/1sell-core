@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from ..mw.tenant import on_prem_checkout_enabled
 Role = Literal["owner", "staff"]
 Operation = Literal[
     "catalog.read", "catalog.write", "orders.read", "orders.write",
@@ -24,6 +25,11 @@ ROLE_OPERATIONS: dict[Role, tuple[Operation, ...]] = {
     ),
 }
 INVITATION_TTL = timedelta(hours=24)
+MANUAL_PAYMENT_CONFIRM = "orders.manual_payment.confirm"
+
+
+def manual_payment_capabilities(tenant_id: str, role: Role) -> dict[str, bool]:
+    return {MANUAL_PAYMENT_CONFIRM: tenant_id == "default" and role == "owner" and on_prem_checkout_enabled()}
 
 
 def seller_error(status: int, code: str) -> HTTPException:

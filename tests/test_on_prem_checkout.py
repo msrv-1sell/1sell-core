@@ -201,7 +201,7 @@ def test_worker_and_replay_expire_offline_hold_without_payments(offline):
         assert submit(client, secret, body, who["buyer"]).status_code == 201
         with session_scope(tenant_id="default") as session:
             valid_window = session.scalar(text("""
-                SELECT hold.expires_at - orders.created_at = interval '15 minutes'
+                SELECT hold.expires_at - orders.created_at = interval '24 hours'
                 FROM agent_stock_reservations hold JOIN orders ON orders.id=hold.order_id
                 WHERE hold.order_id=:id
             """), {"id": body["id"]})

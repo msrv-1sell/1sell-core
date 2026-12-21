@@ -9,7 +9,7 @@ from ..admin import OPERATOR_PATHS
 from ..repositories.access_tokens import AccessTokensRepository
 from ..db import session_scope
 from .auth import BILLING_PREFIX, SELLER_PREFIX, is_buyer_order_request
-from .tenant import ON_PREM_CHECKOUT_PATH, integration_access_mode, is_storefront_checkout, is_storefront_payment
+from .tenant import integration_access_mode, is_storefront_checkout, is_storefront_payment
 
 
 class UserIdMiddleware(BaseHTTPMiddleware):
@@ -19,7 +19,7 @@ class UserIdMiddleware(BaseHTTPMiddleware):
         path = request.url.path
         if (
             getattr(request.state, "integration_tenant_id", None) is not None
-            or path.rstrip("/") == ON_PREM_CHECKOUT_PATH
+            or path.startswith("/internal/on-prem/")
             or path.rstrip("/") in OPERATOR_PATHS
             or path.rstrip("/") == "/api/v1/account/addresses"
             or path.startswith("/api/v1/account/addresses/")

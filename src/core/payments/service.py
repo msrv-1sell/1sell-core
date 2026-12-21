@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from ..repositories import payment_discrepancies
 from ..repositories.agent_stock import AgentStockRepository, is_on_prem_checkout_hold
 from ..repositories.payments import PaymentsRepository
+from ..services.on_prem_manual_payment import snapshot_for_hold
 from .schemas import (
     NextAction,
     PaymentIntentCreateSchema,
@@ -256,6 +257,9 @@ class PaymentService:
         if hold is None or hold.currency is None or hold.state != "held" or not hold.due:
             return
         if is_on_prem_checkout_hold(hold):
+            snapshot = snapshot_for_hold(self.session, hold)
+            if snapshot is not None and snapshot["confirmed_at"] is not None:
+                return
             self.cancel_unpaid_storefront_order(order_id, stock, stock_state="expired")
             return
 

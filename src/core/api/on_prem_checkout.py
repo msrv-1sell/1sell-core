@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from pydantic import Field, model_validator
 from sqlalchemy import select
 
 from ..db import session_scope
@@ -16,9 +17,10 @@ from ..repositories.agent_stock import (
     AgentStockRepository,
     GUEST_SESSION_PATTERN,
     ON_PREM_CHECKOUT_KEY_PREFIX,
-    STOCK_HOLD_TTL,
+    ON_PREM_MANUAL_CHECKOUT_PREFIX,
     guest_session_matches,
 )
+from ..services import on_prem_manual_payment as manual
 from ..table_metadata import reflected_tables
 from .orders_create import (
     OrderIn,
@@ -41,6 +43,21 @@ SECRET_FORMAT = re.compile(r"[0-9a-f]{64}")
 ORDER_ID_FORMAT = re.compile(r"web-[A-Za-z0-9_-]{1,60}")
 TENANT = "default"
 UNSUPPORTED_FIELDS = {"shipping_quote_id", "pickup_point_code", "recipient_name", "recipient_phone", "recipient_address"}
+
+
+class CheckoutOrderIn(OrderIn):
+    payment_method: manual.Method | None = None
+    payment_settings_version: manual.Version | None = None
+
+    @model_validator(mode="after")
+    def complete_payment_selection(self):
+        if (self.payment_method is None) != (self.payment_settings_version is None):
+            raise ValueError("Send both fields of the payment selection")
+        return self
+
+
+class CheckoutOrderOut(OrderOut):
+    manual_payment: dict | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 def require_checkout_service(request: Request):
@@ -80,8 +97,41 @@ def _manual_shipping(payload, shipping):
     return {**shipping, "method": "delivery"} if shipping is not None else None
 
 
-@router.post(ON_PREM_CHECKOUT_PATH, response_model=OrderOut, status_code=201, dependencies=[Depends(require_checkout_service)])
-def on_prem_checkout(payload: OrderIn, request: Request, response: Response) -> OrderOut:
+@router.get("/internal/on-prem/checkout-options", dependencies=[Depends(require_checkout_service)])
+def on_prem_checkout_options():
+    with session_scope(tenant_id=TENANT) as session:
+        settings = manual.settings(session)
+    return {
+        "version": settings.version,
+        "methods": [
+            {"method": method, "reserve_hours": option.reserve_hours}
+            for method, option in (("on_receipt", settings.on_receipt), ("bank_transfer", settings.bank_transfer))
+            if option.enabled
+        ],
+    }
+
+
+@router.get("/internal/on-prem/orders/{order_id}/manual-payment", dependencies=[Depends(require_checkout_service)])
+def read_on_prem_payment(order_id: str, request: Request):
+    with session_scope(tenant_id=TENANT) as session:
+        buyer, guest = checkout_identity(session, request)
+        stock = AgentStockRepository(session, TENANT)
+        orders, = reflected_tables(session, "orders")
+        order = session.execute(select(orders.c.user_id).where(
+            orders.c.id == order_id, orders.c.tenant_id == TENANT, orders.c.channel == "web",
+        )).one_or_none()
+        hold = stock.get(order_id)
+        if order is None or order.user_id != buyer or (buyer is None and not guest_session_matches(hold, guest)):
+            raise HTTPException(404, detail={"code": "order_not_found"})
+        snapshot = manual.snapshot_for_hold(session, hold)
+        if snapshot is None:
+            raise HTTPException(404, detail={"code": "order_not_found"})
+        return {"order_id": order_id, "manual_payment": manual.payment_view(snapshot, hold, include_instructions=True)}
+
+
+@router.post(ON_PREM_CHECKOUT_PATH, response_model=CheckoutOrderOut, status_code=201,
+             dependencies=[Depends(require_checkout_service)])
+def on_prem_checkout(payload: CheckoutOrderIn, request: Request, response: Response) -> CheckoutOrderOut:
     key = request.headers.getlist("Idempotency-Key")
     if payload.id is None or not ORDER_ID_FORMAT.fullmatch(payload.id) or key != [payload.id]:
         raise HTTPException(422, detail={"code": "on_prem_checkout_attempt_invalid"})
@@ -94,8 +144,13 @@ def on_prem_checkout(payload: OrderIn, request: Request, response: Response) -> 
         buyer, guest = checkout_identity(session, request)
         lock_order_attempt(session, TENANT, payload.id, payload.id)
         key_hash = _checkout_key(buyer, payload.id)
-        checkout_key = ON_PREM_CHECKOUT_KEY_PREFIX + key_hash[:64 - len(ON_PREM_CHECKOUT_KEY_PREFIX)]
-        data = payload.model_dump(mode="json", exclude={"status", "channel", "total", "items"})
+        legacy_key = ON_PREM_CHECKOUT_KEY_PREFIX + key_hash[:64 - len(ON_PREM_CHECKOUT_KEY_PREFIX)]
+        checkout_key = ON_PREM_MANUAL_CHECKOUT_PREFIX + key_hash[:64 - len(ON_PREM_MANUAL_CHECKOUT_PREFIX)]
+        data = payload.model_dump(
+            mode="json", exclude={"status", "channel", "total", "items", "payment_method", "payment_settings_version"},
+        )
+        if payload.payment_method is not None:
+            data.update(payment_method=payload.payment_method, payment_settings_version=payload.payment_settings_version)
         data["items"] = [item.model_dump(exclude={"price"}) for item in payload.items]
         request_hash = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
 
@@ -109,21 +164,26 @@ def on_prem_checkout(payload: OrderIn, request: Request, response: Response) -> 
         if previous is not None:
             hold = stock.get(payload.id)
             if (
-                hold is None or hold.checkout_key != checkout_key or hold.request_hash != request_hash
+                hold is None or hold.checkout_key not in (legacy_key, checkout_key) or hold.request_hash != request_hash
                 or previous.user_id != buyer or (buyer is None and not guest_session_matches(hold, guest))
             ):
                 raise HTTPException(409, detail={"code": "on_prem_checkout_conflict"})
-            if hold.state == "held" and hold.due:
+            snapshot = manual.snapshot_for_hold(session, hold)
+            if hold.state == "held" and hold.due and (snapshot is None or snapshot["confirmed_at"] is None):
                 PaymentService(session).cancel_unpaid_storefront_order(payload.id, stock, stock_state="expired")
                 previous = session.execute(existing_order).mappings().one()
+                hold = stock.get(payload.id)
             recorded = terms.find(order_id=payload.id)
             if recorded is not None:
                 set_acceptance_version(response, recorded.version)
             result = accepted_order_response(session, previous, hold.currency, include_contacts=buyer is not None)
             if guest:
                 response.headers["X-Guest-Order-Session"] = guest
-            return result
+            return CheckoutOrderOut(
+                **result.model_dump(), manual_payment=manual.payment_view(snapshot, hold, include_instructions=True) if snapshot else None,
+            )
 
+        method, version, option = manual.checkout_method(session, payload.payment_method, payload.payment_settings_version)
         current = terms.current()
         terms.validate(payload.sale_terms_acceptance, current)
         shipping = order_shipping(session, payload, buyer, TENANT)
@@ -140,16 +200,20 @@ def on_prem_checkout(payload: OrderIn, request: Request, response: Response) -> 
                 raise HTTPException(422, detail={"code": "invalid_order_total"})
         else:
             shipping = _manual_shipping(payload, shipping)
+        if method == "bank_transfer" and total <= 0:
+            raise manual.payment_error(409, "manual_payment_method_unavailable")
         result = persist_order(
             session, order_id=payload.id, tenant_id=TENANT, user_id=buyer, final_total=total, items=items,
             guest_email=payload.guest_email, guest_phone=payload.guest_phone, shipping=shipping,
             shipping_address_id=payload.shipping_address_id,
         )
         created_at = datetime.fromisoformat(result.created_at)
+        expiry = created_at + timedelta(hours=option.reserve_hours)
         stock.hold(
-            payload.id, quantities, created_at + STOCK_HOLD_TTL, currency=currency,
+            payload.id, quantities, expiry, currency=currency,
             request_hash=request_hash, checkout_key=checkout_key,
         )
+        manual.record_snapshot(session, payload.id, method, version, option, expiry, total, currency)
         if current is not None:
             terms.record(current, created_at, order_id=payload.id, request_hash=request_hash)
             set_acceptance_version(response, current.version)
@@ -160,9 +224,11 @@ def on_prem_checkout(payload: OrderIn, request: Request, response: Response) -> 
         ]
         if guest:
             stock.bind_guest_session(
-                payload.id, hashlib.sha256(guest.encode()).hexdigest(), created_at + timedelta(days=2),
+                payload.id, hashlib.sha256(guest.encode()).hexdigest(), expiry + timedelta(days=2),
             )
             response.headers["X-Guest-Order-Session"] = guest
             result.guest_email = None
             result.guest_phone = None
-        return result
+        hold = stock.get(payload.id)
+        snapshot = manual.snapshot_for_hold(session, hold)
+        return CheckoutOrderOut(**result.model_dump(), manual_payment=manual.payment_view(snapshot, hold, include_instructions=True))

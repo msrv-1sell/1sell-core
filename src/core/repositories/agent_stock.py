@@ -10,6 +10,7 @@ WAREHOUSE = "main"
 STOCK_HOLD_TTL = timedelta(minutes=15)
 GUEST_SESSION_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 ON_PREM_CHECKOUT_KEY_PREFIX = "onprem:"
+ON_PREM_MANUAL_CHECKOUT_PREFIX = ON_PREM_CHECKOUT_KEY_PREFIX + "manual:"
 
 
 def is_on_prem_checkout_hold(hold):

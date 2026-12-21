@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, Query, Response, UploadFile
+from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
 from PIL import Image, ImageOps
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StrictInt, StringConstraints, model_validator
 from sqlalchemy import and_, func, select, text
@@ -34,11 +34,14 @@ from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscre
 from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
 from ..services import ai_packs, hosting, paid_legal, saas_legal, seller_sync
+from ..services import on_prem_manual_payment as manual
 from ..services.checkout_shipping import ProviderStatus, cdek_configuration
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
+    MANUAL_PAYMENT_CONFIRM,
     ROLE_OPERATIONS,
     lock_active_shop,
+    manual_payment_capabilities,
     require_membership,
     seller_error,
 )
@@ -863,12 +866,19 @@ def _offline_packing_enabled(tenant_id):
 
 def _packable_offline_hold(session, stock, order_id):
     hold = stock.get(order_id)
-    if not is_on_prem_checkout_hold(hold) or hold.state != "held" or hold.due or hold.payment_id is not None:
+    if not is_on_prem_checkout_hold(hold) or hold.state != "held" or _has_provider_payment(session, hold):
         return None
-    has_payment = session.scalar(text("""
+    snapshot = manual.snapshot_for_hold(session, hold)
+    if snapshot is None or snapshot["confirmed_at"] is None:
+        if hold.due or (snapshot is not None and snapshot["require_confirmation_before_packing"]):
+            return None
+    return hold, snapshot
+
+
+def _has_provider_payment(session, hold):
+    return hold.payment_id is not None or session.scalar(text("""
         SELECT EXISTS (SELECT FROM payments WHERE tenant_id=:tenant AND order_id=:id)
-    """), {"tenant": stock.tenant_id, "id": order_id})
-    return None if has_payment else hold
+    """), {"tenant": hold.tenant_id, "id": hold.order_id})
 
 
 @router.get("/{tenant_id}/orders/packing-eligibility", include_in_schema=False)
@@ -882,10 +892,85 @@ def offline_packing_eligibility(tenant_id: TenantId, user_id: SellerUser, order_
         """), {"tenant": tenant_id, "id": order_id})
         if order is None:
             raise seller_error(404, "seller_order_not_found")
-        hold = _packable_offline_hold(session, AgentStockRepository(session, tenant_id), order_id)
-        if hold is None:
+        packing = _packable_offline_hold(session, AgentStockRepository(session, tenant_id), order_id)
+        if packing is None:
             raise seller_error(404, "seller_order_not_found")
-        return {"can_pack": True, "expires_at": hold.expires_at.astimezone(timezone.utc).isoformat()}
+        hold, snapshot = packing
+        expires = None if snapshot is not None and snapshot["confirmed_at"] is not None else hold.expires_at
+        return {"can_pack": True, "expires_at": expires.astimezone(timezone.utc).isoformat() if expires is not None else None}
+
+
+def _require_manual_checkout(tenant_id):
+    if not _offline_packing_enabled(tenant_id):
+        raise seller_error(404, "manual_payment_unavailable")
+
+
+@router.get("/{tenant_id}/checkout/manual-payment-settings", include_in_schema=False)
+def read_manual_payment_settings(tenant_id: TenantId, user_id: SellerUser):
+    _require_manual_checkout(tenant_id)
+    with seller_session(tenant_id, user_id, "sale.manage", owner_only=True) as session:
+        return manual.settings(session)
+
+
+@router.put("/{tenant_id}/checkout/manual-payment-settings", include_in_schema=False)
+def update_manual_payment_settings(tenant_id: TenantId, user_id: SellerUser, update: manual.SettingsUpdate):
+    _require_manual_checkout(tenant_id)
+    with seller_session(tenant_id, user_id, "sale.manage", owner_only=True, write=True) as session:
+        return manual.publish_settings(session, update)
+
+
+def _manual_payment_order(session, tenant_id, order_id, *, lock=False):
+    lock_clause = " FOR UPDATE" if lock else ""
+    order_status = session.scalar(text("""
+        SELECT status FROM orders WHERE tenant_id=:tenant AND id=:id AND channel='web'
+    """ + lock_clause), {"tenant": tenant_id, "id": order_id})
+    if order_status is None:
+        raise seller_error(404, "seller_order_not_found")
+    hold = AgentStockRepository(session, tenant_id).get(order_id)
+    snapshot = manual.snapshot_for_hold(session, hold)
+    if snapshot is None:
+        raise seller_error(404, "seller_order_not_found")
+    return order_status, hold, snapshot
+
+
+@router.get("/{tenant_id}/orders/{order_id}/manual-payment", include_in_schema=False)
+def read_manual_payment(tenant_id: TenantId, order_id: str, user_id: SellerUser):
+    _require_manual_checkout(tenant_id)
+    with session_scope(tenant_id=tenant_id) as session:
+        membership = require_membership(session, tenant_id, user_id, "orders.read")
+        capabilities = manual_payment_capabilities(tenant_id, membership["role"])
+        status, hold, snapshot = _manual_payment_order(session, tenant_id, order_id)
+        return {
+            "order_id": order_id, "manual_payment": manual.payment_view(snapshot, hold),
+            "capabilities": capabilities,
+            "can_confirm": capabilities[MANUAL_PAYMENT_CONFIRM] and manual.can_confirm(status, hold, snapshot)
+            and not _has_provider_payment(session, hold),
+        }
+
+
+@router.post("/{tenant_id}/orders/{order_id}/manual-payment/confirm", include_in_schema=False)
+def confirm_manual_payment(tenant_id: TenantId, order_id: str, user_id: SellerUser,
+                           payment: manual.PaymentConfirmation, request: Request):
+    _require_manual_checkout(tenant_id)
+    with session_scope(tenant_id=tenant_id) as session:
+        lock_active_shop(session, tenant_id)
+        membership = require_membership(session, tenant_id, user_id, "orders.read")
+        capabilities = manual_payment_capabilities(tenant_id, membership["role"])
+        if not capabilities[MANUAL_PAYMENT_CONFIRM]:
+            raise seller_error(403, "seller_operation_forbidden")
+        keys = request.headers.getlist("Idempotency-Key")
+        if len(keys) != 1 or re.fullmatch(r"[ -~]{1,128}", keys[0]) is None or not keys[0].strip():
+            raise seller_error(422, "manual_payment_idempotency_key_required")
+        status, hold, snapshot = _manual_payment_order(session, tenant_id, order_id, lock=True)
+        if snapshot["confirmed_at"] is None and (not manual.can_confirm(status, hold, snapshot) or _has_provider_payment(session, hold)):
+            raise seller_error(409, "manual_payment_not_confirmable")
+        confirmed_at = manual.record_confirmation(session, snapshot, user_id, sha256(keys[0].encode()).hexdigest(), payment)
+        return {
+            "order_id": order_id,
+            "manual_payment": manual.payment_view({**snapshot, "confirmed_at": confirmed_at}, hold),
+            "capabilities": capabilities,
+            "can_confirm": False,
+        }
 
 
 @router.patch("/{tenant_id}/orders/{order_id}/fulfillment")
