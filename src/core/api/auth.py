@@ -16,7 +16,7 @@ from argon2.exceptions import InvalidHashError, VerificationError
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Header, Request, Depends, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, constr
-from sqlalchemy import MetaData, Table, select, update, delete, func
+from sqlalchemy import MetaData, Table, select, update, delete, func, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -26,7 +26,7 @@ from ..repositories.email_otps import EmailOtpsRepository
 from ..repositories.refresh_tokens import RefreshTokensRepository
 from ..repositories.access_tokens import AccessTokensRepository
 from .health import Counter, _registry  # reuse prometheus registry
-from ..mw.tenant import get_tenant_id, integration_access_mode
+from ..mw.tenant import get_tenant_id, integration_access_mode, storefront_tenant
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services.email_templates import render_login_code, render_signup_verification, render_password_reset
 from ..services.email_sender import EmailSender
@@ -37,9 +37,11 @@ from ..repositories.tenants import TenantsRepository
 
 router = APIRouter()
 seller_auth_router = APIRouter(prefix="/internal/v1/seller", include_in_schema=False)
+storefront_auth_router = APIRouter(prefix="/internal/v1/storefront", include_in_schema=False)
 OTP_RESEND_INTERVAL = timedelta(minutes=1)
 LOGIN_CODE_PURPOSE = "account-login"
 SELLER_LOGIN_CODE_PURPOSE = "seller-cabinet-login"
+ORDER_LOGIN_CODE_PURPOSE = "storefront-order-login:"
 logger = logging.getLogger(__name__)
 
 
@@ -314,7 +316,9 @@ def _queue_email_code(
     code = f"{secrets.randbelow(10000):04d}"
     email_otps.create(email, code, now + EMAIL_LINK_TTLS["signup_verification"], purpose=purpose)
     locale = "ru" if "ru" in language.lower() else "en" if "en" in language.lower() else language or "en"
-    render = render_login_code if purpose in {LOGIN_CODE_PURPOSE, SELLER_LOGIN_CODE_PURPOSE} else render_signup_verification
+    login_code = purpose is not None and (purpose in {LOGIN_CODE_PURPOSE, SELLER_LOGIN_CODE_PURPOSE}
+                                          or purpose.startswith(ORDER_LOGIN_CODE_PURPOSE))
+    render = render_login_code if login_code else render_signup_verification
     message = render(locale, code)
     email_id = EmailOutboxRepository(session).enqueue(
         email, message["subject"], message["body"], locale, "signup_verification", {"code": code}, priority=1,
@@ -394,6 +398,63 @@ def seller_otp_login(data: SellerLoginRequest, response: Response):
         return _issue_tokens(s, user["id"])
 
 
+def _confirmed_order_owner(session: Session, tenant_id: str, email: str):
+    user = UsersRepository(session).get_by_email(email, lock=True)
+    if user and user["is_confirmed"] and session.scalar(text("""
+        SELECT EXISTS (SELECT 1 FROM orders WHERE tenant_id=:tenant AND user_id=:buyer AND channel IN ('web', 'agent'))
+    """), {"tenant": tenant_id, "buyer": str(user["id"])}):
+        return user
+    return None
+
+
+@storefront_auth_router.post("/login-code", status_code=202)
+def send_storefront_order_login_code(data: SellerLoginCodeRequest, request: Request, background: BackgroundTasks):
+    if saas_legal.mode() != "required":
+        raise HTTPException(404, detail="not_found")
+    accepted = {"status": "accepted"}
+    tenant_id = storefront_tenant(request)
+    if not tenant_id or not _otp_sign_in_enabled():
+        return accepted
+    try:
+        with session_scope(tenant_id=tenant_id) as session:
+            email = str(data.email)
+            user = _confirmed_order_owner(session, tenant_id, email)
+            if user is None:
+                return accepted
+            purpose = f"{ORDER_LOGIN_CODE_PURPOSE}{tenant_id}:{user['id']}"
+            email_otps = EmailOtpsRepository(session)
+            now = datetime.now(timezone.utc)
+            if email_otps.issued_since(email, now - OTP_RESEND_INTERVAL, purpose=purpose):
+                return accepted
+            _, email_id = _queue_email_code(session, email_otps, email, now,
+                                           request.headers.get("accept-language", "en"), purpose=purpose)
+    except SQLAlchemyError:
+        logger.warning("Storefront order sign-in email could not be queued")
+        return accepted
+    background.add_task(_send_otp_email_sync, email_id, tenant_id)
+    return accepted
+
+
+@storefront_auth_router.post("/login", response_model=TokenResponse)
+def storefront_order_otp_login(data: SellerLoginRequest, request: Request):
+    if saas_legal.mode() != "required":
+        raise HTTPException(404, detail="not_found")
+    tenant_id = storefront_tenant(request)
+    if not tenant_id or not _otp_sign_in_enabled():
+        raise HTTPException(401, detail="invalid_otp")
+    email = str(data.email)
+    with session_scope(tenant_id=tenant_id) as session:
+        user = _confirmed_order_owner(session, tenant_id, email)
+        if user is None:
+            raise HTTPException(401, detail="invalid_otp")
+        purpose = f"{ORDER_LOGIN_CODE_PURPOSE}{tenant_id}:{user['id']}"
+        email_otps = EmailOtpsRepository(session)
+        if not email_otps.get_valid(email, data.otp_code, purpose=purpose):
+            raise _invalid_otp(session, email_otps, email, purpose)
+        email_otps.consume(email, purpose=purpose)
+        return _issue_tokens(session, user["id"])
+
+
 @router.post("/auth/signup")
 def signup(
     req: SignupRequest,
@@ -414,8 +475,7 @@ def signup(
         mode = saas_legal.mode()
         existing = users.get_by_email(email, lock=mode != "pilot")
         confirmed = existing is not None and existing["is_confirmed"]
-        if not confirmed and saas_legal.store_access_error(get_tenant_id()):
-            # This endpoint is also the OTP sign-in entry point. Keep account existence private.
+        if saas_legal.store_access_error(get_tenant_id()):
             return {"status": "ok"}
 
         purpose = None

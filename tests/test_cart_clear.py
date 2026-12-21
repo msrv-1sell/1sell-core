@@ -78,7 +78,11 @@ def test_clear_cart_after_checkout_and_checkout_another_sku(stores, signed_in):
         cleared = browser.delete(CART, headers={"If-Match": snapshot.headers["ETag"]})
         assert cleared.status_code == 204 and not cleared.content
         assert browser.delete(CART, headers={"If-Match": snapshot.headers["ETag"]}).status_code == 409
-        replay = browser.post(ORDERS, json=order_body, headers={"Idempotency-Key": "first-order"})
+        replay_headers = {"Idempotency-Key": "first-order"}
+        if not signed_in:
+            replay_headers["X-Guest-Order-Session"] = order.headers["X-Guest-Order-Session"]
+        replay = browser.post(ORDERS, json=order_body, headers=replay_headers)
+        assert replay.status_code == 201
         assert replay.json()["id"] == order.json()["id"]
 
         with TestClient(create_app(), base_url="https://first.example.test", headers=headers, cookies=browser.cookies) as reopened:

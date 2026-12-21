@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import re
 import secrets
@@ -20,14 +19,14 @@ from ..db import session_scope
 from ..table_metadata import reflected_tables
 from ..repositories.access_tokens import AccessTokensRepository
 from ..repositories.agent_checkout import AgentCheckoutRepository
-from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
+from ..repositories.agent_stock import AgentStockRepository, GUEST_SESSION_PATTERN, STOCK_HOLD_TTL, guest_session_matches
 from ..repositories.idempotency import IdempotencyRepository
 from ..repositories.user_addresses import UserAddressesRepository
-from ..mw.tenant import get_tenant_id, integration_access_mode
+from ..mw.tenant import get_tenant_id, integration_access_mode, storefront_tenant
 from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
-from ..services.saas_legal import require_sale_configuration, require_store_policy
+from ..services.saas_legal import mode as legal_mode, require_sale_configuration, require_store_policy, store_access_error
 
 
 class OrderItemIn(BaseModel):
@@ -80,6 +79,7 @@ class OrderOut(BaseModel):
 
 
 router = APIRouter(tags=["orders"])  # security добавляется middleware-ом
+storefront_internal = APIRouter(prefix="/internal/v1/storefront", include_in_schema=False)
 
 
 def _validate_offers_and_prices(session, items: List[OrderItemIn]) -> Dict[str, Any]:
@@ -309,18 +309,22 @@ def persist_order(
     )
 
 
-def accepted_order_response(session, order, currency=None):
+def accepted_order_response(session, order, currency=None, *, include_contacts=True):
     items, delivery = reflected_tables(session, "order_items", "order_deliveries")
-    address_id = session.scalar(select(delivery.c.shipping_address_id).where(
-        delivery.c.tenant_id == order.tenant_id, delivery.c.order_id == order.id,
-    ))
+    address_id = None
+    if include_contacts:
+        address_id = session.scalar(select(delivery.c.shipping_address_id).where(
+            delivery.c.tenant_id == order.tenant_id, delivery.c.order_id == order.id,
+        ))
     lines = session.execute(select(items.c.offer_id, items.c.qty, items.c.price).where(
         items.c.tenant_id == order.tenant_id, items.c.order_id == order.id,
     ).order_by(items.c.id)).all()
     return OrderOut(
         **({"currency": currency} if currency is not None else {}),
         id=order.id, status=order.status, channel=order.channel, total=order.total,
-        user_id=order.user_id, guest_email=order.guest_email, guest_phone=order.guest_phone,
+        user_id=order.user_id if include_contacts else None,
+        guest_email=order.guest_email if include_contacts else None,
+        guest_phone=order.guest_phone if include_contacts else None,
         shipping_address_id=address_id, created_at=order.created_at.astimezone(timezone.utc).isoformat(),
         items=[{
             "offer_id": line.offer_id, "qty": float(line.qty), "price": float(line.price),
@@ -330,6 +334,65 @@ def accepted_order_response(session, order, currency=None):
             ),
         } for line in lines],
     )
+
+
+def _tenant_idempotency_key(tenant_id, key):
+    return hashlib.sha256(json.dumps([tenant_id, key]).encode()).hexdigest() if key and tenant_id != "default" else key
+
+
+def _checkout_key(user_id, key):
+    return hashlib.sha256(json.dumps([user_id, key]).encode()).hexdigest() if key else None
+
+
+def _checkout_unavailable():
+    return HTTPException(404, detail={"code": "checkout_result_not_found"})
+
+
+@storefront_internal.get("/checkout-admission")
+def checkout_admission(request: Request, response: Response):
+    tenant_id = storefront_tenant(request) if integration_access_mode() == "saas" else None
+    response.headers["Cache-Control"] = "private, no-store"
+    if not tenant_id or store_access_error(tenant_id):
+        return {"allowed": False}
+    if legal_mode() == "pilot":
+        return {"allowed": True}
+    with session_scope(tenant_id=tenant_id) as session:
+        terms = SaleTermsRepository(session, tenant_id).current()
+        return {"allowed": terms is not None and terms.settings is not None}
+
+
+@storefront_internal.get("/checkout-result")
+def checkout_result(request: Request, response: Response, idempotency_key: Optional[str] = Header(alias="Idempotency-Key", default=None)):
+    tenant_id = storefront_tenant(request) if integration_access_mode() == "saas" else None
+    if not tenant_id or not idempotency_key:
+        raise _checkout_unavailable()
+    with session_scope(tenant_id=tenant_id) as session:
+        try:
+            buyer = _storefront_user(session, request)
+        except HTTPException:
+            raise _checkout_unavailable() from None
+        guest_session = request.headers.get("X-Guest-Order-Session")
+        if buyer is None and (not guest_session or not GUEST_SESSION_PATTERN.fullmatch(guest_session)):
+            raise _checkout_unavailable()
+        key = _checkout_key(buyer, _tenant_idempotency_key(tenant_id, idempotency_key))
+        stock = AgentStockRepository(session, tenant_id)
+        order_id = stock.find_checkout(key)
+        hold = stock.get(order_id) if order_id is not None else None
+        if hold is None or hold.currency is None or (buyer is None and not guest_session_matches(hold, guest_session)):
+            raise _checkout_unavailable()
+        orders, = reflected_tables(session, "orders")
+        order = session.execute(select(orders).where(
+            orders.c.id == order_id, orders.c.tenant_id == tenant_id, orders.c.channel == "web",
+            orders.c.user_id == buyer,
+        )).mappings().one_or_none()
+        if order is None:
+            raise _checkout_unavailable()
+        recorded = SaleTermsRepository(session, tenant_id).find(order_id=order_id)
+        if recorded is not None:
+            set_acceptance_version(response, recorded.version)
+        response.headers["Cache-Control"] = "private, no-store"
+        result = accepted_order_response(session, order, hold.currency, include_contacts=False)
+        return result.model_dump(include={"id", "status", "channel", "total", "currency", "created_at", "items"})
 
 
 @router.post(
@@ -378,9 +441,7 @@ def create_order(
         raise HTTPException(422, detail={"code": "unexpected_shipping_quote"})
     if storefront:
         response.headers["Cache-Control"] = "private, no-store"
-    if idempotency_key and tenant_id != "default":
-        scope = json.dumps([tenant_id, idempotency_key])
-        idempotency_key = hashlib.sha256(scope.encode()).hexdigest()
+    idempotency_key = _tenant_idempotency_key(tenant_id, idempotency_key)
     acceptance = payload.sale_terms_acceptance
     order_id = payload.id or f"order-{uuid.uuid4().hex[:12]}"
     if payload.id is None and not storefront and acceptance is not None and idempotency_key:
@@ -399,8 +460,6 @@ def create_order(
             x_user_id = _storefront_user(s, request)
             if x_user_id is None:
                 supplied_guest_session = request.headers.get("X-Guest-Order-Session")
-                if supplied_guest_session is not None and not re.fullmatch(r"[A-Za-z0-9_-]{43}", supplied_guest_session):
-                    raise HTTPException(422, detail={"code": "guest_order_session_invalid", "message": "Invalid guest order session"})
             request_data = payload.model_dump(exclude={
                 "sale_terms_acceptance", "status", "channel", "total", "items", "fulfillment_method", *quote_fields,
             })
@@ -425,10 +484,7 @@ def create_order(
         if acceptance is not None and acceptance.tenant_id not in (None, tenant_id):
             sale_terms.validate(acceptance, None)
         stock = AgentStockRepository(s, tenant_id) if storefront else None
-        checkout_key = (
-            hashlib.sha256(json.dumps([x_user_id, idempotency_key]).encode()).hexdigest()
-            if storefront and idempotency_key else None
-        )
+        checkout_key = _checkout_key(x_user_id, idempotency_key) if storefront else None
         if checkout_key:
             previous_id = stock.find_checkout(checkout_key)
             if previous_id is not None:
@@ -483,17 +539,14 @@ def create_order(
                     and hold.request_hash == request_hash
                     and (checkout_key is None or hold.checkout_key == checkout_key)
                     and existing.user_id == x_user_id
+                    and (x_user_id is not None or guest_session_matches(hold, supplied_guest_session))
                 ):
-                    if supplied_guest_session is not None:
-                        supplied_hash = hashlib.sha256(supplied_guest_session.encode()).hexdigest()
-                        if not hold.guest_session_hash or not hmac.compare_digest(hold.guest_session_hash, supplied_hash):
-                            raise HTTPException(status_code=409, detail="Order already exists")
-                        if hold.guest_session_valid:
-                            response.headers["X-Guest-Order-Session"] = supplied_guest_session
+                    if x_user_id is None:
+                        response.headers["X-Guest-Order-Session"] = supplied_guest_session
                     recorded = sale_terms.find(order_id=order_id)
                     if recorded is not None:
                         set_acceptance_version(response, recorded.version)
-                    return accepted_order_response(s, existing, hold.currency)
+                    return accepted_order_response(s, existing, hold.currency, include_contacts=x_user_id is not None)
                 raise HTTPException(status_code=409, detail="Order already exists")
             if request_hash is not None and existing.user_id == x_user_id:
                 recorded = sale_terms.find(order_id=order_id)
@@ -502,6 +555,8 @@ def create_order(
                     return accepted_order_response(s, existing)
             raise HTTPException(status_code=409, detail="Order already exists")
 
+        if supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
+            raise HTTPException(422, detail={"code": "guest_order_session_invalid", "message": "Invalid guest order session"})
         require_store_policy(tenant_id)
         terms = sale_terms.current()
         if storefront:

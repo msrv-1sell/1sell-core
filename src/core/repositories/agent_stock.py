@@ -1,10 +1,20 @@
 from datetime import timedelta
+from hashlib import sha256
+from hmac import compare_digest
+import re
 
 from sqlalchemy import literal_column, text
 
 
 WAREHOUSE = "main"
 STOCK_HOLD_TTL = timedelta(minutes=15)
+GUEST_SESSION_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+
+
+def guest_session_matches(hold, supplied):
+    return bool(hold and hold.guest_session_valid and hold.guest_session_hash and supplied
+                and GUEST_SESSION_PATTERN.fullmatch(supplied)
+                and compare_digest(hold.guest_session_hash, sha256(supplied.encode()).hexdigest()))
 
 
 class AgentStockRepository:

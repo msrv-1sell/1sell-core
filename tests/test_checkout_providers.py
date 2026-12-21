@@ -291,7 +291,7 @@ def test_carrier_quote_binds_cart_terms_profile_and_tenant_and_survives_cleanup(
             **expected, "city_code": 44, "tariff_code": 136, "min_days": 1, "max_days": 2, "currency": "RUB",
         }
         assert session.scalar(text("SELECT total FROM orders WHERE id = :order"), fields) == Decimal("1596.00")
-    assert client.post(ORDERS, headers=headers, json=body).json() == created.json()
+    assert client.post(ORDERS, headers=headers, json=body).json() == {**created.json(), "guest_email": None}
     assert client.post(ORDERS, headers=host, json=body).status_code == 409
     seller = f"/api/v1/seller/shops/{shop}/orders"
     details = client.get(f"{seller}/detail", params={"order_id": order_id}, headers=checkout_sellers["staff"])

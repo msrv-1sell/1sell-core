@@ -118,7 +118,7 @@ def test_paid_order_to_label_and_independent_refund(dispatch, versioned_yookassa
     order = created.json()["id"]
     guest = {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
     repeat = client.post(ORDERS, headers={**headers, **guest}, json=data)
-    assert repeat.status_code == 201 and repeat.json() == created.json()
+    assert repeat.status_code == 201 and repeat.json() == {**created.json(), "guest_email": None}
     assert (
         client.post(
             ORDERS, headers={**headers, **guest}, json={**data, "recipient_name": "Other"}

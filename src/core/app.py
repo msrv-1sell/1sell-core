@@ -148,8 +148,9 @@ def create_app() -> FastAPI:
     try:
         from .api.orders_list import router as orders_router  # type: ignore
         app.include_router(orders_router, prefix="/api/v1")
-        from .api.orders_create import router as orders_create_router  # type: ignore
+        from .api.orders_create import router as orders_create_router, storefront_internal as storefront_checkout_router
         app.include_router(orders_create_router, prefix="/api/v1")
+        app.include_router(storefront_checkout_router)
         from .api.orders_statuses_batch import router as orders_statuses_router  # type: ignore
         app.include_router(orders_statuses_router, prefix="/api/v1")
         from .api.orders_export import router as orders_export_router  # type: ignore
@@ -232,9 +233,10 @@ def create_app() -> FastAPI:
 
     # Публичные эндпоинты аутентификации
     try:
-        from .api.auth import router as auth_router, seller_auth_router  # type: ignore
+        from .api.auth import router as auth_router, seller_auth_router, storefront_auth_router  # type: ignore
         app.include_router(auth_router, prefix="/api/v1")
         app.include_router(seller_auth_router)
+        app.include_router(storefront_auth_router)
         from .api.meta import router as meta_router  # type: ignore
         app.include_router(meta_router, prefix="/api/v1")
         if demo_oauth_enabled():

@@ -120,7 +120,9 @@ def legal_storefront_refusal(request: Request, tenant_id: str) -> JSONResponse |
     if saas_legal.mode() == "pilot":
         return None
     path = request.url.path.rstrip("/")
-    if path.startswith(("/api/v1/auth/google/", "/api/v1/auth/vk/", "/api/v1/auth/oauth/", "/api/v1/utils/address/")):
+    if path.startswith("/api/v1/guest-orders/"):
+        code = "guest_order_link_unavailable"
+    elif path.startswith(("/api/v1/auth/google/", "/api/v1/auth/vk/", "/api/v1/auth/oauth/", "/api/v1/utils/address/")):
         code = "store_legal_unavailable"
     elif (path.startswith(("/api/v1/catalog/", "/media/")) or path == "/api/v1/meta/appearance"
             or ((path == "/api/v1/cart" or path.startswith("/api/v1/cart/")) and request.method != "DELETE")

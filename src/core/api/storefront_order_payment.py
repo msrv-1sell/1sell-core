@@ -1,7 +1,5 @@
 from datetime import datetime, timezone
 from decimal import Decimal
-from hashlib import sha256
-from hmac import compare_digest
 from typing import Annotated, Literal
 from uuid import uuid4
 
@@ -15,7 +13,7 @@ from ..payments.connectors.yookassa import IDEMPOTENCY_WINDOW, YOOKASSA_TEST_PRO
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundSummary
 from ..payments.service import TERMINAL_STATUSES, PaymentService
-from ..repositories.agent_stock import AgentStockRepository
+from ..repositories.agent_stock import AgentStockRepository, guest_session_matches
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
 from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
@@ -59,11 +57,7 @@ def _owned_order(service, stock, order_id, request, credentials, guest_session, 
     if buyer is not None:
         owned = order["user_id"] == buyer
     else:
-        owned = (
-            order["user_id"] is None and len(guest_session) == 43
-            and hold.guest_session_valid and hold.guest_session_hash
-            and compare_digest(hold.guest_session_hash, sha256(guest_session.encode()).hexdigest())
-        )
+        owned = order["user_id"] is None and guest_session_matches(hold, guest_session)
     if not owned:
         fail(404, "order_not_found", "Order not found")
     if lock:

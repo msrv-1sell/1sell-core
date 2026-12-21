@@ -250,8 +250,8 @@ def test_guest_scope_and_reversible_unavailability(storefront, monkeypatch):
     response, url = create_order(client, checkout_headers, offer)
     order_id = response.json()["id"]
     guest = {**host, GUEST_SESSION: response.headers[GUEST_SESSION]}
-    replay, _ = create_order(client, checkout_headers, offer)
-    assert replay.json() == response.json()
+    replay = client.post(ORDERS, headers=checkout_headers, json=order_body(offer))
+    assert replay.status_code == 409 and order_id not in replay.text
     assert GUEST_SESSION not in replay.headers
 
     assert client.post(url, headers=host).status_code == 401

@@ -5,17 +5,23 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from .tenant import PUBLIC_CHECKOUT_PATHS, integration_access_mode, is_sensitive_checkout_profile_path, is_storefront_checkout, is_storefront_payment
+from ..services.saas_legal import mode as legal_mode
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         response = await call_next(request)
+        path = request.url.path
         if (getattr(request.state, "operator_panel", False) or getattr(request.state, "seller_private", False)
                 or request.url.path.rstrip("/") in PUBLIC_CHECKOUT_PATHS
                 or is_sensitive_checkout_profile_path(request.url.path)):
             if response.headers.get("Cache-Control") != "private, no-store":
                 response.headers["Cache-Control"] = "no-store"
         if integration_access_mode() == "saas" and (is_storefront_checkout(request) or is_storefront_payment(request)):
+            response.headers["Cache-Control"] = "private, no-store"
+        if (path.rstrip("/") in {"/internal/v1/storefront/checkout-admission", "/internal/v1/storefront/checkout-result",
+                                "/internal/v1/storefront/login-code", "/internal/v1/storefront/login"}
+                or (path.startswith("/api/v1/guest-orders/") and legal_mode() != "pilot")):
             response.headers["Cache-Control"] = "private, no-store"
         # Базовые безопасные заголовки
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
@@ -24,7 +30,6 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         # CSP: по-умолчанию строгая политика
         csp = "default-src 'self'; frame-ancestors 'none'"
         # Для Swagger UI на /docs разрешаем CDN jsdelivr и inline-стили
-        path = request.url.path
         if path.startswith("/docs"):
             csp = (
                 "default-src 'self'; "

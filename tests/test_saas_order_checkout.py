@@ -71,6 +71,7 @@ def test_configured_delivery_is_priced_and_snapshotted_by_core(storefront):
     headers = {**guest, "Idempotency-Key": "delivery"}
     created = client.post(ORDERS, headers=headers, json=delivery)
     assert created.status_code == 201, created.text
+    headers["X-Guest-Order-Session"] = created.headers["X-Guest-Order-Session"]
     order_id = created.json()["id"]
     assert created.json()["total"] == 269.99
 
@@ -91,7 +92,7 @@ def test_configured_delivery_is_priced_and_snapshotted_by_core(storefront):
                         total=Decimal("269.99"), currency="RUB", **receipt_args)
         item = load_receipt(session, **receipt_args)["items"][1]
         assert (item["payment_subject"], item["vat_code"], item["amount"]["value"]) == ("service", 2, "250.00")
-    assert client.post(ORDERS, headers=headers, json=delivery).json() == created.json()
+    assert client.post(ORDERS, headers=headers, json=delivery).json() == {**created.json(), "guest_email": None}
     assert client.post(ORDERS, headers=guest, json=delivery).status_code == 409
 
     pickup = {**body, "fulfillment_method": "pickup", "sale_terms_acceptance": {"version": current.version}}
@@ -150,6 +151,7 @@ def test_guest_checkout_records_server_terms_and_replays_original_order(storefro
     body["sale_terms_acceptance"] = {"tenantId": shop, "version": "v1"}
     first = client.post(ORDERS, headers=headers, json=body)
     assert first.status_code == 201, first.text
+    headers["X-Guest-Order-Session"] = first.headers["X-Guest-Order-Session"]
     result = first.json()
     order_id = result["id"]
     assert first.headers["X-Sale-Terms-Version"] == "v1"
@@ -176,7 +178,7 @@ def test_guest_checkout_records_server_terms_and_replays_original_order(storefro
     body["total"] = body["items"][0]["price"] = 2
     repeated = client.post(ORDERS, headers=headers, json=body)
     assert repeated.status_code == 201, repeated.text
-    assert repeated.json() == result
+    assert repeated.json() == {**result, "guest_email": None}
     assert repeated.headers["X-Sale-Terms-Version"] == "v1"
     assert tuple(state(order_id)) == ("held", 1, 1, shop)
     assert client.post(ORDERS, headers=headers, json={**body, "guest_email": "other@example.test"}).status_code == 409
@@ -231,7 +233,8 @@ def test_explicit_order_id_cannot_be_replayed_with_an_unbound_key(storefront):
     body = {**order_body(offer), "id": f"order-{shop}"}
     original = client.post(ORDERS, headers={**guest, "Idempotency-Key": "original"}, json=body)
     assert original.status_code == 201, original.text
-    repeated = client.post(ORDERS, headers={**guest, "Idempotency-Key": "original"}, json=body)
+    session = {"X-Guest-Order-Session": original.headers["X-Guest-Order-Session"]}
+    repeated = client.post(ORDERS, headers={**guest, **session, "Idempotency-Key": "original"}, json=body)
     assert repeated.status_code == 201, repeated.text
     assert repeated.json() == original.json()
     unbound = client.post(ORDERS, headers={**guest, "Idempotency-Key": "unbound"}, json=body)

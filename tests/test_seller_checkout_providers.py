@@ -171,7 +171,7 @@ def test_cdek_rotation_disabling_fallback_quote_and_erp_snapshot(management, cde
     }]}).status_code == 422
     assert client.post(ORDERS, headers=host, json=body).status_code == 409
     order_headers[GUEST_SESSION] = created.headers[GUEST_SESSION]
-    assert client.post(ORDERS, headers=order_headers, json=body).json() == created.json()
+    assert client.post(ORDERS, headers=order_headers, json=body).json() == {**created.json(), "guest_email": None}
     detail = client.get(f"/api/v1/seller/shops/{shop}/orders/detail", headers=headers, params={"order_id": delivery["id"]}).json()
     assert (detail["shipping"]["pickup_point_code"], detail["shipping"]["fee"]) == (PICKUP["code"], "345.50")
     assert CONFIG_KEY in os.environ
