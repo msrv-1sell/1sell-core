@@ -6,22 +6,24 @@ import os
 from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, HTTPException, Path, Security
+from fastapi import APIRouter, HTTPException, Path, Request, Response, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..db import session_scope
 from ..mw.auth import BILLING_PREFIX
 from ..mw.tenant import integration_access_mode
-from ..services import ai_packs, saas_legal
+from ..services import ai_packs, paid_legal, saas_legal
 from ..services.hosting import (
     AiUsageTotals, HostingPeriodStatus, HostingPlan, ai_usage, hosting_period_status, hosting_plan,
     lock_hosting, order_usage, resource_limits, sku_usage, utc_month,
 )
+from ..services.seller_memberships import lock_active_shop, seller_error
 
 router = APIRouter(
     prefix=BILLING_PREFIX,
@@ -298,6 +300,78 @@ def get_hosting_invoice(tenant_id: TenantId, invoice_id: UUID, credentials: Bill
     require_operator(credentials)
     with session_scope(tenant_id=tenant_id) as session:
         return invoice_response(read_invoice(session, tenant_id, invoice_id))
+
+
+async def _signed_body(request: Request) -> bytes:
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media_type != "application/pkcs7-mime":
+        raise seller_error(415, "seller_paid_evidence_media_type")
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > paid_legal.MAX_EVIDENCE_BYTES:
+            raise seller_error(413, "seller_paid_evidence_too_large")
+        body.extend(chunk)
+    return bytes(body)
+
+
+def _record_signed_offer(tenant_id, plan, config, signer, claims, document):
+    with session_scope(tenant_id=tenant_id) as session:
+        lock_hosting(session, tenant_id)
+        lock_active_shop(session, tenant_id)
+        now = datetime.now(timezone.utc)
+        latest_config = paid_legal.configuration()
+        if config != latest_config or signer != paid_legal.offer_signer(latest_config, now):
+            raise seller_error(403, "seller_paid_legal_unavailable")
+        paid_legal.validate_binding(claims, config, tenant_id, now)
+        paid_legal.record_offer(session, claims, config, signer, document, now)
+        return paid_legal.seller_status(session, tenant_id, plan, config, signer, now)
+
+
+@router.post("/tenants/{tenant_id}/legal/{plan}/verify", response_model=paid_legal.OfferStatus, include_in_schema=False)
+async def verify_hosting_offer(tenant_id: TenantId, plan: paid_legal.Plan, request: Request, response: Response,
+                               credentials: BillingCredentials):
+    require_operator(credentials)
+    config = paid_legal.configuration()
+    signer = paid_legal.offer_signer(config, datetime.now(timezone.utc))
+    if not signer or not paid_legal.current_revision(config, plan):
+        raise seller_error(403, "seller_paid_legal_unavailable")
+    document = await _signed_body(request)
+    claims = await run_in_threadpool(paid_legal.verify_cms, document, signer, paid_legal.Offer)
+    if claims.plan != plan:
+        raise seller_error(422, "seller_paid_evidence_invalid")
+    result = await run_in_threadpool(_record_signed_offer, tenant_id, plan, config, signer, claims, document)
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
+
+
+def _record_signed_settlement(tenant_id, invoice_id, config, signer, claims, document):
+    with session_scope(tenant_id=tenant_id) as session:
+        lock_hosting(session, tenant_id)
+        invoice = read_invoice(session, tenant_id, invoice_id, lock=True)
+        now = datetime.now(timezone.utc)
+        latest_config = paid_legal.configuration()
+        if config != latest_config or signer != paid_legal.settlement_signer(latest_config, now):
+            raise seller_error(403, "seller_paid_legal_unavailable")
+        paid_legal.validate_binding(claims, config, tenant_id, now)
+        return paid_legal.record_settlement(session, invoice, claims, signer, document)
+
+
+@router.post("/tenants/{tenant_id}/invoices/{invoice_id}/settlement", response_model=paid_legal.SettlementResult,
+             include_in_schema=False)
+async def reconcile_hosting_invoice(tenant_id: TenantId, invoice_id: UUID, request: Request, response: Response,
+                                    credentials: BillingCredentials):
+    require_operator(credentials)
+    config = paid_legal.configuration()
+    signer = paid_legal.settlement_signer(config, datetime.now(timezone.utc))
+    if not signer:
+        raise seller_error(403, "seller_paid_legal_unavailable")
+    document = await _signed_body(request)
+    claims = await run_in_threadpool(paid_legal.verify_cms, document, signer, paid_legal.Settlement)
+    if claims.invoice_id != invoice_id:
+        raise seller_error(422, "seller_paid_evidence_invalid")
+    result = await run_in_threadpool(_record_signed_settlement, tenant_id, invoice_id, config, signer, claims, document)
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
 
 
 @router.post("/tenants/{tenant_id}/invoices/{invoice_id}/receipt", response_model=HostingInvoice)

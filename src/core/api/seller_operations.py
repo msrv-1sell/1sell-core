@@ -12,7 +12,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from fastapi import APIRouter, File, Form, Query, UploadFile
+from fastapi import APIRouter, File, Form, Query, Response, UploadFile
 from PIL import Image, ImageOps
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StrictInt, StringConstraints, model_validator
 from sqlalchemy import and_, func, select, text
@@ -33,7 +33,7 @@ from ..repositories.offer_batch import OfferBatchRepository
 from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscrepancies, list_discrepancies
 from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
-from ..services import ai_packs, hosting, saas_legal, seller_sync
+from ..services import ai_packs, hosting, paid_legal, saas_legal, seller_sync
 from ..services.checkout_shipping import ProviderStatus, cdek_configuration
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
@@ -1241,6 +1241,17 @@ def hosting_summary(tenant_id: TenantId, user_id: SellerUser):
             "ai_pack_offers": ai_packs.pack_offers(tenant_id),
             "ai_pack_invoices": ai_packs.invoice_history(session, tenant_id),
         }
+
+
+@router.get("/{tenant_id}/hosting/legal", response_model=paid_legal.SellerLegalStatus, include_in_schema=False)
+def hosting_legal_status(tenant_id: TenantId, user_id: SellerUser, response: Response):
+    with seller_session(tenant_id, user_id, "billing.manage", owner_only=True) as session:
+        now = datetime.now(timezone.utc)
+        config = paid_legal.configuration()
+        signer = paid_legal.offer_signer(config, now)
+        response.headers["Cache-Control"] = "private, no-store"
+        return {plan: paid_legal.seller_status(session, tenant_id, plan, config, signer, now)
+                for plan in ("pro", "enterprise")}
 
 
 @router.post("/{tenant_id}/hosting/invoices", response_model=SellerHostingInvoice, status_code=201,

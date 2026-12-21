@@ -13,7 +13,8 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         if (getattr(request.state, "operator_panel", False) or getattr(request.state, "seller_private", False)
                 or request.url.path.rstrip("/") in PUBLIC_CHECKOUT_PATHS
                 or is_sensitive_checkout_profile_path(request.url.path)):
-            response.headers["Cache-Control"] = "no-store"
+            if response.headers.get("Cache-Control") != "private, no-store":
+                response.headers["Cache-Control"] = "no-store"
         if integration_access_mode() == "saas" and (is_storefront_checkout(request) or is_storefront_payment(request)):
             response.headers["Cache-Control"] = "private, no-store"
         # Базовые безопасные заголовки
