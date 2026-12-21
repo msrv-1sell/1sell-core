@@ -151,6 +151,8 @@ def create_app() -> FastAPI:
         from .api.orders_create import router as orders_create_router, storefront_internal as storefront_checkout_router
         app.include_router(orders_create_router, prefix="/api/v1")
         app.include_router(storefront_checkout_router)
+        from .api.on_prem_checkout import router as on_prem_checkout_router
+        app.include_router(on_prem_checkout_router)
         from .api.orders_statuses_batch import router as orders_statuses_router  # type: ignore
         app.include_router(orders_statuses_router, prefix="/api/v1")
         from .api.orders_export import router as orders_export_router  # type: ignore

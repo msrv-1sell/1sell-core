@@ -24,10 +24,10 @@ from ..media_client import get_media_client
 from ..media_config import media_config
 from ..media_scope import lock_media_store, media_prefix, media_public_url, owns_media_key
 from ..mw.auth import SELLER_PREFIX
-from ..mw.tenant import integration_access_mode, managed_storefront_hostname, verified_domains
+from ..mw.tenant import integration_access_mode, managed_storefront_hostname, on_prem_checkout_enabled, verified_domains
 from ..payments.checkout_config import resolve_checkout_payment, storefront_yookassa_status
 from ..payments.schemas import RefundSummary
-from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE
+from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE, is_on_prem_checkout_hold
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS, ConnectorJobsRepository
 from ..repositories.offer_batch import OfferBatchRepository
 from ..repositories.payment_discrepancies import DiscrepancyState, PaymentDiscrepancies, list_discrepancies
@@ -857,6 +857,37 @@ class FulfillmentUpdate(BaseModel):
 FULFILLMENT_PREDECESSOR = {"packed": "paid", "shipped": "packed", "delivered": "shipped"}
 
 
+def _offline_packing_enabled(tenant_id):
+    return tenant_id == "default" and on_prem_checkout_enabled()
+
+
+def _packable_offline_hold(session, stock, order_id):
+    hold = stock.get(order_id)
+    if not is_on_prem_checkout_hold(hold) or hold.state != "held" or hold.due or hold.payment_id is not None:
+        return None
+    has_payment = session.scalar(text("""
+        SELECT EXISTS (SELECT FROM payments WHERE tenant_id=:tenant AND order_id=:id)
+    """), {"tenant": stock.tenant_id, "id": order_id})
+    return None if has_payment else hold
+
+
+@router.get("/{tenant_id}/orders/packing-eligibility", include_in_schema=False)
+def offline_packing_eligibility(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
+    if not _offline_packing_enabled(tenant_id):
+        raise seller_error(404, "seller_order_not_found")
+    with seller_session(tenant_id, user_id, "orders.read") as session:
+        require_membership(session, tenant_id, user_id, "orders.write")
+        order = session.scalar(text("""
+            SELECT id FROM orders WHERE tenant_id=:tenant AND id=:id AND channel='web' AND status='new'
+        """), {"tenant": tenant_id, "id": order_id})
+        if order is None:
+            raise seller_error(404, "seller_order_not_found")
+        hold = _packable_offline_hold(session, AgentStockRepository(session, tenant_id), order_id)
+        if hold is None:
+            raise seller_error(404, "seller_order_not_found")
+        return {"can_pack": True, "expires_at": hold.expires_at.astimezone(timezone.utc).isoformat()}
+
+
 @router.patch("/{tenant_id}/orders/{order_id}/fulfillment")
 def update_fulfillment(tenant_id: TenantId, order_id: str, user_id: SellerUser, change: FulfillmentUpdate):
     params = {"tenant": tenant_id, "id": order_id, "channels": list(BUILTIN_ORDER_CHANNELS)}
@@ -874,6 +905,14 @@ def update_fulfillment(tenant_id: TenantId, order_id: str, user_id: SellerUser, 
             allowed = change.status == "packed" and order.status in {"new", "processing", "paid"}
         else:
             allowed = order.status == FULFILLMENT_PREDECESSOR[change.status]
+            if _offline_packing_enabled(tenant_id) and order.channel == "web" and (
+                order.status, change.status
+            ) == ("new", "packed"):
+                stock = AgentStockRepository(session, tenant_id)
+                allowed = _packable_offline_hold(session, stock, order_id) is not None
+                if allowed:
+                    require_membership(session, tenant_id, user_id, "orders.read")
+                    stock.settle(order_id, "consumed")
         if not allowed:
             raise seller_error(409, "seller_fulfillment_transition_conflict")
         session.execute(text("""

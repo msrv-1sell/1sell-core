@@ -14,6 +14,7 @@ from starlette.responses import JSONResponse, Response
 
 tenant_var: ContextVar[str] = ContextVar("tenant_id", default="default")
 STOREFRONT_MCP_PATH = "/mcp/storefront"
+ON_PREM_CHECKOUT_PATH = "/internal/on-prem/checkout"
 PUBLIC_CHECKOUT_PATHS = ("/api/v1/checkout/providers", "/api/v1/checkout/shipping/quote")
 _SELLER_CHECKOUT_PROFILE_PATH = re.compile(r"/api/v1/seller/shops/[^/]+/checkout-providers/[^/]+(?:/(?:check|disable))?/?")
 
@@ -31,6 +32,10 @@ def integration_access_mode() -> str:
     if mode not in {"on-prem", "saas"}:
         raise RuntimeError("INTEGRATION_ACCESS_MODE must be on-prem or saas")
     return mode
+
+
+def on_prem_checkout_enabled() -> bool:
+    return integration_access_mode() == "on-prem" and os.getenv("ON_PREM_CHECKOUT_ENABLED") == "1"
 
 
 STOREFRONT_PREFIXES = (
@@ -146,7 +151,9 @@ class TenantMiddleware(BaseHTTPMiddleware):
         tenant_id = getattr(request.state, "integration_tenant_id", None)
         path = request.url.path
         if integration_access_mode() == "on-prem":
-            if path == STOREFRONT_MCP_PATH:
+            if path.rstrip("/") == ON_PREM_CHECKOUT_PATH:
+                tenant_id = "default"
+            elif path == STOREFRONT_MCP_PATH:
                 tenant_id = os.getenv("STOREFRONT_MCP_TENANT", "default")
             else:
                 tenant_id = tenant_id or request.headers.get("X-Tenant-Id") or "default"

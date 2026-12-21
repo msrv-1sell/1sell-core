@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
+from ..repositories.agent_stock import ON_PREM_CHECKOUT_KEY_PREFIX
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS
 from .integration_orders import _parse_utc
@@ -158,9 +159,15 @@ def orders_statuses_batch(items: List[OrderStatusUpdate]) -> Dict[str, Any]:
             SELECT id, status, updated_at FROM orders
             WHERE tenant_id=:tenant AND id=ANY(:ids)
               AND (channel IS NULL OR channel=ANY(:channels))
+              AND NOT EXISTS (
+                  SELECT 1 FROM agent_stock_reservations hold
+                  WHERE hold.tenant_id=orders.tenant_id AND hold.order_id=orders.id
+                    AND starts_with(hold.checkout_key, :offline_checkout_prefix)
+              )
             ORDER BY id FOR UPDATE
         """), {"tenant": tenant_id, "ids": list({item.id for item in items}),
-               "channels": list(BUILTIN_ORDER_CHANNELS)})
+               "channels": list(BUILTIN_ORDER_CHANNELS),
+               "offline_checkout_prefix": ON_PREM_CHECKOUT_KEY_PREFIX})
         versions = {row.id: (row.status, row.updated_at) for row in rows}
         for idx, item in enumerate(items):
             if item.id not in versions:

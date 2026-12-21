@@ -9,6 +9,11 @@ from sqlalchemy import literal_column, text
 WAREHOUSE = "main"
 STOCK_HOLD_TTL = timedelta(minutes=15)
 GUEST_SESSION_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
+ON_PREM_CHECKOUT_KEY_PREFIX = "onprem:"
+
+
+def is_on_prem_checkout_hold(hold):
+    return bool(hold and hold.checkout_key and hold.checkout_key.startswith(ON_PREM_CHECKOUT_KEY_PREFIX))
 
 
 def guest_session_matches(hold, supplied):

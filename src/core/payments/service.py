@@ -11,7 +11,7 @@ from sqlalchemy import MetaData, Table, select, text, update
 from sqlalchemy.orm import Session
 
 from ..repositories import payment_discrepancies
-from ..repositories.agent_stock import AgentStockRepository
+from ..repositories.agent_stock import AgentStockRepository, is_on_prem_checkout_hold
 from ..repositories.payments import PaymentsRepository
 from .schemas import (
     NextAction,
@@ -60,6 +60,8 @@ class PaymentService:
 
         stock = AgentStockRepository(self.session, order_row["tenant_id"])
         hold = stock.get(payload.order_id)
+        if is_on_prem_checkout_hold(hold):
+            raise ValueError("payment_provider_unavailable")
         storefront_hold = hold is not None and hold.currency is not None
         reservation = None
         if storefront_hold:
@@ -249,8 +251,12 @@ class PaymentService:
         if order is None or order["tenant_id"] != tenant_id:
             return
 
-        hold = AgentStockRepository(self.session, tenant_id).get(order_id)
+        stock = AgentStockRepository(self.session, tenant_id)
+        hold = stock.get(order_id)
         if hold is None or hold.currency is None or hold.state != "held" or not hold.due:
+            return
+        if is_on_prem_checkout_hold(hold):
+            self.cancel_unpaid_storefront_order(order_id, stock, stock_state="expired")
             return
 
         payment_id = self.repo.latest_id_for_order(order_id)
@@ -277,13 +283,15 @@ class PaymentService:
             raise ValueError("payment_not_found")
         return self._build_intent_model(row)
 
-    def cancel_unpaid_storefront_order(self, order_id: str, stock: AgentStockRepository) -> None:
+    def cancel_unpaid_storefront_order(
+        self, order_id: str, stock: AgentStockRepository, *, stock_state: str = "released",
+    ) -> None:
         self.session.execute(
             update(self._orders)
             .where(self._orders.c.id == order_id, self._orders.c.tenant_id == stock.tenant_id)
             .values(status="cancelled", updated_at=datetime.now(timezone.utc))
         )
-        stock.settle(order_id, "released")
+        stock.settle(order_id, stock_state)
 
     def cancel_intent(
         self, payment_id: str, *, stock_state: str | None = None,

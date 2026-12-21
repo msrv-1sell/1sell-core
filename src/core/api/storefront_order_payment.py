@@ -13,7 +13,7 @@ from ..payments.connectors.yookassa import IDEMPOTENCY_WINDOW, YOOKASSA_TEST_PRO
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import PaymentIntentCreateSchema, PaymentStatus, RefundSummary
 from ..payments.service import TERMINAL_STATUSES, PaymentService
-from ..repositories.agent_stock import AgentStockRepository, guest_session_matches
+from ..repositories.agent_stock import AgentStockRepository, guest_session_matches, is_on_prem_checkout_hold
 from ..repositories.payments import get_refund_summary
 from .agent_checkout import BuyerBearer, fail, require_buyer
 from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsRepository, set_acceptance_version
@@ -196,18 +196,25 @@ def get_order_payment(
 @router.post("/orders/{order_id}/cancel")
 def cancel_unpaid_order(order_id: str, request: Request, response: Response, credentials: BuyerBearer):
     """Cancel the buyer's unpaid storefront order and release its stock."""
-    if integration_access_mode() != "saas":
-        fail(404, "order_not_found", "Order not found")
-    with session_scope() as session:
+    on_prem = integration_access_mode() == "on-prem"
+    tenant_id = "default" if on_prem else get_tenant_id()
+    with session_scope(tenant_id=tenant_id) as session:
         service = PaymentService(session)
-        stock = AgentStockRepository(session, get_tenant_id())
-        order, hold = _owned_order(service, stock, order_id, request, credentials, None, lock=True)
+        stock = AgentStockRepository(session, tenant_id)
+        if on_prem and not is_on_prem_checkout_hold(stock.get(order_id)):
+            fail(404, "order_not_found", "Order not found")
+        guest_session = request.headers.get("X-Guest-Order-Session") if on_prem else None
+        order, hold = _owned_order(
+            service, stock, order_id, request, credentials, guest_session, lock=True,
+        )
         if order["status"] != "cancelled":
             if (
                 order["status"] != "new" or hold.state != "held"
                 or hold.dispatch_started or service.repo.latest_id_for_order(order_id) is not None
             ):
                 fail(409, "order_cannot_be_cancelled", "Only unpaid orders can be cancelled")
-            service.cancel_unpaid_storefront_order(order_id, stock)
+            service.cancel_unpaid_storefront_order(
+                order_id, stock, stock_state="expired" if on_prem and hold.due else "released",
+            )
     response.headers["Cache-Control"] = "private, no-store"
     return {"id": order_id, "status": "cancelled"}

@@ -247,6 +247,30 @@ def _storefront_user(session, request):
     return str(buyer["user_id"])
 
 
+def order_shipping(session, payload, user_id, tenant_id):
+    shipping = payload.shipping.model_dump() if payload.shipping else None
+    if payload.shipping_address_id is None:
+        return shipping
+    if not user_id:
+        raise HTTPException(status_code=400, detail="address_requires_user")
+    try:
+        user_id_int = int(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="invalid_user_id") from exc
+    addresses = UserAddressesRepository(session)
+    address = addresses.get_for_user(payload.shipping_address_id, user_id_int, tenant_id)
+    if not address:
+        raise HTTPException(status_code=404, detail="address_not_found")
+    addresses.touch_last_used(payload.shipping_address_id, user_id_int, tenant_id)
+    if shipping is not None:
+        return shipping
+    fields = ("country", "postal_code", "region", "city", "street", "house", "block", "apartment")
+    return {
+        "address": {"display": address["display"]},
+        "meta": {**address["meta"], **{field: address[field] for field in fields if address[field] is not None}},
+    }
+
+
 def persist_order(
     s, *, order_id, tenant_id, user_id, final_total, items,
     status="new", channel="web", guest_email=None, guest_phone=None, shipping_address_id=None,
@@ -342,6 +366,15 @@ def _tenant_idempotency_key(tenant_id, key):
 
 def _checkout_key(user_id, key):
     return hashlib.sha256(json.dumps([user_id, key]).encode()).hexdigest() if key else None
+
+
+def lock_order_attempt(session, tenant_id, key, order_id):
+    if key:
+        lock_key = json.dumps(["create_order", tenant_id, key])
+        session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+    if order_id is not None:
+        lock_key = json.dumps(["order_id", order_id])
+        session.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
 
 
 ORDER_CREATE_ENDPOINT = "POST /orders"
@@ -545,12 +578,7 @@ def create_order(
             if carrier:
                 request_data.update(shipping_quote_id=payload.shipping_quote_id, pickup_point_code=payload.pickup_point_code, **recipient)
             request_hash = hashlib.sha256(json.dumps(request_data, sort_keys=True).encode()).hexdigest()
-        if idempotency_key:
-            lock_key = json.dumps(["create_order", tenant_id, idempotency_key])
-            s.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
-        if payload.id is not None:
-            lock_key = json.dumps(["order_id", payload.id])
-            s.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(lock_key, 0))))
+        lock_order_attempt(s, tenant_id, idempotency_key, payload.id)
 
         sale_terms = SaleTermsRepository(s, tenant_id)
         if acceptance is not None and acceptance.tenant_id not in (None, tenant_id):
@@ -646,30 +674,7 @@ def create_order(
 
         # Определяем user_id для заказа
         order_user_id = x_user_id if x_user_id else None
-        shipping = payload.shipping.model_dump() if payload.shipping else None
-        if payload.shipping_address_id is not None:
-            if not x_user_id:
-                raise HTTPException(status_code=400, detail="address_requires_user")
-            try:
-                user_id_int = int(x_user_id)
-            except ValueError as exc:  # pragma: no cover
-                raise HTTPException(status_code=400, detail="invalid_user_id") from exc
-
-            addresses = UserAddressesRepository(s)
-            address = addresses.get_for_user(payload.shipping_address_id, user_id_int, tenant_id)
-            if not address:
-                raise HTTPException(status_code=404, detail="address_not_found")
-            addresses.touch_last_used(payload.shipping_address_id, user_id_int, tenant_id)
-            address_fields = (
-                "country", "postal_code", "region", "city", "street", "house", "block", "apartment",
-            )
-            if shipping is None:
-                shipping = {
-                    "address": {"display": address["display"]},
-                    "meta": {**address["meta"], **{
-                        field: address[field] for field in address_fields if address[field] is not None
-                    }},
-                }
+        shipping = order_shipping(s, payload, order_user_id, tenant_id)
 
         if storefront:
             if carrier:
