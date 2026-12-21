@@ -16,7 +16,8 @@ from src.core import db
 from src.core.db import session_scope
 from src.core.payments.checkout_config import resolve_checkout_payment
 from src.core.payments.connectors.yookassa_backend import yookassa_connector_type
-from src.core.services.payment_reconciliation import _sweeps, reconcile_once
+from src.core.repositories.tenants import maintenance_tenants
+from src.core.services import payment_reconciliation
 
 from test_agent_checkout import checkout
 from test_checkout_providers import (
@@ -296,7 +297,7 @@ def versioned_yookassa(monkeypatch):
 
     monkeypatch.setattr(connector, "_client", local_client)
     yield calls, payments, refunds, controls
-    _sweeps.clear()
+    payment_reconciliation._sweeps.clear()
 
 
 def test_previous_payment_reconciles_and_refunds_after_rotation_disable_and_outages(
@@ -304,6 +305,15 @@ def test_previous_payment_reconciles_and_refunds_after_rotation_disable_and_outa
 ):
     (client, shop, offer, host, foreign, integration, _, terms), sellers = management
     calls, payments, refunds, controls = versioned_yookassa
+
+    def fixture_tenants():
+        # Keep the real database discovery check and reserve this pass for the test's shop.
+        assert shop in maintenance_tenants()
+        return [shop]
+
+    monkeypatch.setattr(payment_reconciliation, "maintenance_tenants", fixture_tenants)
+    monkeypatch.setattr(payment_reconciliation, "_sweeps", {})
+    monkeypatch.setattr(payment_reconciliation, "_last_tenant", "")
     configure_payment(monkeypatch, {shop: payment_profile("123", {**FISCAL, "delivery_vat_code": 2})})
     ui = endpoint(shop, "yookassa")
     first = client.put(ui, headers=sellers["owner"], json=draft_yk())
@@ -369,19 +379,21 @@ def test_previous_payment_reconciles_and_refunds_after_rotation_disable_and_outa
                          json={"event": "payment.succeeded", "object": {"id": "verified-payment-1", "status": "succeeded"}})
     assert forged.status_code == 400
     assert client.get(checkout, headers=guest).json()["payment_status"] == "requires_action"
+    payment_read = ("GET", "/v3/payments/verified-payment-1", record["account"])
     controls["payment_network_error"] = True
-    _sweeps.clear()
-    reconcile_once()
+    before = len(calls)
+    assert payment_reconciliation.reconcile_once() == 1
+    assert payment_read in calls[before:]
     assert client.get(checkout, headers=guest).json()["payment_status"] == "requires_action"
     controls["payment_network_error"] = False
     record["response"].update(status="succeeded", receipt_registration="succeeded")
     monkeypatch.delenv(PROFILE_ALLOW)
     # Remove the operator profile entirely to prove the background sweep can find its own persisted history.
     monkeypatch.delenv("AGENT_TENANT_PAYMENT_CONFIG")
-    _sweeps.clear()
     before = len(calls)
-    reconcile_once()
-    assert len(calls) > before and all(method == "GET" and account == record["account"] for method, _, account in calls[before:])
+    assert payment_reconciliation.reconcile_once() == 1
+    assert payment_read in calls[before:]
+    assert all(method == "GET" and account == record["account"] for method, _, account in calls[before:])
     assert client.get(checkout, headers=guest).json()["payment_status"] == "succeeded"
     with session_scope(tenant_id=shop) as session:
         registration = session.scalar(text("SELECT registration_status FROM yookassa_payment_receipts WHERE payment_id=:payment"),
@@ -397,8 +409,9 @@ def test_previous_payment_reconciles_and_refunds_after_rotation_disable_and_outa
     assert client.post(REFUNDS, **args).status_code == 400
     controls["refund_network_error"] = False
     refunds["refund-result-1"]["response"].update(status="succeeded", receipt_registration="succeeded")
-    _sweeps.clear()
-    reconcile_once()
+    before = len(calls)
+    assert payment_reconciliation.reconcile_once() == 1
+    assert ("GET", "/v3/refunds/refund-result-1", record["account"]) in calls[before:]
     confirmed = client.get(f"{REFUNDS}/{refund_id}", headers=integration)
     assert confirmed.status_code == 200 and confirmed.json()["status"] == "succeeded"
     assert "receipt_registration" not in confirmed.json()
