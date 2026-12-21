@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from src.core import db
@@ -38,6 +39,7 @@ def test_current_ownership_has_a_fresh_immutable_scope_and_cannot_authorize_issu
     check = begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"])
     assert check.scope.tenant_id == first and check.scope.product_id == PRODUCT
     assert check.scope.assignment_id.version == 4
+    assert check.owner_revision > 0
     assert check.issuance_ready is False
     assert check.scope != begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"]).scope
     assert begin_owner_check(second, "connector.wildberries", access_token=tokens["owner_b"]).scope.tenant_id == second
@@ -135,8 +137,70 @@ def test_owner_transfer_invalidates_the_old_principal_and_does_not_move_the_assi
         conn.execute(text("""
             INSERT INTO seller_memberships (tenant_id, user_id, role) VALUES (:shop, :user, 'owner')
         """), {"shop": first, "user": accounts["owner_b"][1]})
-    for token in (tokens["owner_a"], tokens["owner_b"]):
-        with pytest.raises(OwnerCheckError, match="connector_owner_check_denied"):
-            recheck_owner(previous, previous.scope, access_token=token)
-    assert begin_owner_check(first, PRODUCT, access_token=tokens["owner_b"]).scope != previous.scope
+    with pytest.raises(OwnerCheckError, match="connector_owner_check_denied"):
+        recheck_owner(previous, previous.scope, access_token=tokens["owner_a"])
+    with pytest.raises(OwnerCheckError, match="connector_owner_revision_changed"):
+        recheck_owner(previous, previous.scope, access_token=tokens["owner_b"])
+    transferred = begin_owner_check(first, PRODUCT, access_token=tokens["owner_b"])
+    assert transferred.owner_revision > previous.owner_revision
+    assert transferred.scope != previous.scope
     recheck_owner(elsewhere, elsewhere.scope, access_token=tokens["owner_b"])
+
+    with db._engine.begin() as conn:
+        for account, role in (("owner_b", "staff"), ("owner_a", "owner")):
+            conn.execute(text("""
+                UPDATE seller_memberships SET role = :role WHERE tenant_id = :shop AND user_id = :user
+            """), {"shop": first, "user": accounts[account][1], "role": role})
+    restored = begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"])
+    assert restored.owner_revision > transferred.owner_revision
+    assert restored.issuance_ready is False
+    with pytest.raises(OwnerCheckError, match="connector_owner_revision_changed"):
+        recheck_owner(previous, previous.scope, access_token=tokens["owner_a"])
+
+
+def test_staff_and_noop_owner_updates_leave_revision_and_runtime_cannot_write_it(owners):
+    (first, second), accounts, tokens = owners
+    current = begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"])
+    with db._engine.begin() as conn:
+        conn.execute(text("""
+            UPDATE seller_memberships SET revoked_at = now() WHERE tenant_id = :shop AND user_id = :user
+        """), {"shop": first, "user": accounts["active"][1]})
+        conn.execute(text("""
+            UPDATE seller_memberships SET role = 'owner' WHERE tenant_id = :shop AND user_id = :user
+        """), {"shop": first, "user": accounts["owner_a"][1]})
+    recheck_owner(current, current.scope, access_token=tokens["owner_a"])
+    with db.session_scope(tenant_id=first) as session:
+        assert session.execute(text("SELECT tenant_id, revision FROM saas_connector_owner_revisions")).all() == [
+            (first, current.owner_revision)
+        ]
+        assert session.execute(text("UPDATE saas_connector_owner_revisions SET revision = 42")).rowcount == 0
+        assert session.execute(text("DELETE FROM saas_connector_owner_revisions")).rowcount == 0
+        with pytest.raises(DBAPIError) as denied, session.begin_nested():
+            session.execute(text("INSERT INTO saas_connector_owner_revisions VALUES (:tenant, 42)"), {"tenant": second})
+        assert denied.value.orig.pgcode == "42501"
+    with db.session_scope(tenant_id="") as session:
+        assert session.execute(text("SELECT tenant_id FROM saas_connector_owner_revisions")).all() == []
+    recheck_owner(current, current.scope, access_token=tokens["owner_a"])
+
+
+def test_removing_and_reappointing_the_same_owner_advances_only_on_commit(owners):
+    (first, _), accounts, tokens = owners
+    current = begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"])
+    with db._engine.connect() as conn:
+        for commit in (False, True):
+            with conn.begin() as transaction:
+                scope = {"shop": first, "user": accounts["owner_a"][1]}
+                conn.execute(text("DELETE FROM seller_memberships WHERE tenant_id = :shop AND user_id = :user"), scope)
+                conn.execute(text("""
+                    INSERT INTO seller_memberships (tenant_id, user_id, role) VALUES (:shop, :user, 'owner')
+                """), scope)
+                assert conn.scalar(text("""
+                    SELECT revision FROM saas_connector_owner_revisions WHERE tenant_id = :shop
+                """), scope) > current.owner_revision
+                # Another transaction reads the committed version and owner together.
+                recheck_owner(current, current.scope, access_token=tokens["owner_a"])
+                if not commit:
+                    transaction.rollback()
+    with pytest.raises(OwnerCheckError, match="connector_owner_revision_changed"):
+        recheck_owner(current, current.scope, access_token=tokens["owner_a"])
+    assert begin_owner_check(first, PRODUCT, access_token=tokens["owner_a"]).owner_revision > current.owner_revision

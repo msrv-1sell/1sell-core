@@ -42,6 +42,9 @@ def seller_shops(monkeypatch, setup_test_database):
         conn.exec_driver_sql(
             f"GRANT SELECT, INSERT, UPDATE ON seller_memberships, seller_invitations TO {runtime_role}"
         )
+        conn.exec_driver_sql(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON saas_connector_owner_revisions TO {runtime_role}"
+        )
 
     def use_role(session, transaction, connection):
         connection.exec_driver_sql(f"SET LOCAL ROLE {runtime_role}")
