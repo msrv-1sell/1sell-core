@@ -38,12 +38,16 @@ def seller_shops(monkeypatch, setup_test_database):
         conn.exec_driver_sql(
             f"GRANT SELECT, UPDATE ON tenants, users TO {runtime_role}"
         )
-        conn.exec_driver_sql(f"GRANT SELECT ON access_tokens TO {runtime_role}")
+        conn.exec_driver_sql(f"GRANT SELECT, UPDATE ON access_tokens TO {runtime_role}")
         conn.exec_driver_sql(
             f"GRANT SELECT, INSERT, UPDATE ON seller_memberships, seller_invitations TO {runtime_role}"
         )
         conn.exec_driver_sql(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON saas_connector_owner_revisions TO {runtime_role}"
+        )
+        conn.exec_driver_sql(
+            f"GRANT SELECT, INSERT, UPDATE, DELETE ON saas_connector_assignments, "
+            f"saas_connector_assignment_revocations TO {runtime_role}"
         )
 
     def use_role(session, transaction, connection):
