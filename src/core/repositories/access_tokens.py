@@ -32,23 +32,17 @@ class AccessTokensRepository:
         )
         return int(res.inserted_primary_key[0])
 
-    def get_valid(self, token: str) -> dict | None:
-        """Получает валидный access токен"""
-        token_hash = self._hash_token(token)
-        now = datetime.now(timezone.utc)
-
-        row = (
-            self.session.execute(
-                select(self._access_tokens).where(
-                    self._access_tokens.c.token_hash == token_hash,
-                    self._access_tokens.c.expires_at > now,
-                    self._access_tokens.c.revoked_at.is_(None),
-                )
-            )
-            .mappings()
-            .first()
+    def valid_query(self, token: str):
+        """Select current sessions so callers can add authorization checks in one statement."""
+        return select(self._access_tokens).where(
+            self._access_tokens.c.token_hash == self._hash_token(token),
+            self._access_tokens.c.expires_at > datetime.now(timezone.utc),
+            self._access_tokens.c.revoked_at.is_(None),
         )
 
+    def get_valid(self, token: str) -> dict | None:
+        """Получает валидный access токен"""
+        row = self.session.execute(self.valid_query(token)).mappings().first()
         return dict(row) if row else None
 
     def revoke_token(self, token: str) -> bool:
