@@ -13,6 +13,7 @@ from src.core.app import create_app
 from src.core.db import session_scope
 from src.core.repositories.access_tokens import AccessTokensRepository
 
+from test_payment_reconciliation import runtime_role
 
 pytestmark = pytest.mark.skipif(os.getenv("RUN_DB_TESTS") != "1", reason="DB tests are optional")
 ORDERS = "/api/v1/orders"
@@ -23,6 +24,7 @@ def local_orders(monkeypatch):
     monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
     monkeypatch.setenv("ENV", "production")
     monkeypatch.setenv("ENVIRONMENT", "production")
+    monkeypatch.delenv("ON_PREM_CHECKOUT_ENABLED", raising=False)
     monkeypatch.delenv("API_KEYS", raising=False)
     monkeypatch.delenv("TEST_TENANT_ID", raising=False)
     tenants = [f"replay-{uuid4().hex}" for _ in range(2)]
@@ -154,3 +156,87 @@ def test_integration_key_preserves_imported_order_fields(local_orders, monkeypat
     repeat = client.post(ORDERS, headers=request, json=body)
     assert repeat.status_code == 201 and repeat.json() == first.json()
     assert client.post(ORDERS, headers={**request, "Authorization": "Bearer invalid"}, json=body).status_code == 401
+
+
+@pytest.mark.parametrize("role", ["write", "readwrite"])
+def test_enabled_checkout_allows_authenticated_import_only(local_orders, runtime_role, monkeypatch, role):  # noqa: F811
+    client, (tenant, other_tenant), (buyer, _) = local_orders
+    integration_key, read_key = token_urlsafe(32), token_urlsafe(32)
+    monkeypatch.setenv("API_KEYS", f"{integration_key}:{role},{read_key}:read,:write")
+    monkeypatch.setenv("ON_PREM_CHECKOUT_ENABLED", "1")
+    body = {**order(tenant), "id": uuid4().hex, "channel": "import-052", "status": "processing", "total": 20}
+    for request in (
+        headers(tenant, uuid4().hex),
+        headers(tenant, uuid4().hex, buyer=buyer),
+        {**headers(tenant, uuid4().hex), "X-User-Id": "123", "X-1sell-Checkout-Secret": "a" * 64},
+    ):
+        denied = client.post(ORDERS, headers=request, json=body)
+        assert denied.status_code == 409
+        assert denied.json()["error"]["code"] == "on_prem_checkout_required"
+    denied = client.post(ORDERS, headers=headers(other_tenant, uuid4().hex), json=order(other_tenant))
+    assert denied.status_code == 409
+    assert client.post(ORDERS, headers=headers(tenant, uuid4().hex, buyer=read_key), json=body).status_code == 403
+    assert client.post(ORDERS, headers=headers(tenant, uuid4().hex, buyer="invalid"), json=body).status_code == 401
+    assert client.post(ORDERS, headers=headers(tenant, uuid4().hex, buyer=""), json=body).status_code == 401
+    duplicate = [*headers(tenant, uuid4().hex, buyer=integration_key).items(), ("Authorization", "Bearer invalid")]
+    assert client.post(ORDERS, headers=duplicate, json=body).status_code == 401
+    with session_scope(tenant_id=tenant) as session:
+        assert session.scalar(text("SELECT count(*) FROM orders WHERE tenant_id=:tenant"), {"tenant": tenant}) == 0
+
+    request = headers(tenant, uuid4().hex, buyer=integration_key)
+    created = client.post(ORDERS, headers=request, json=body)
+    assert created.status_code == 201
+    assert {field: created.json()[field] for field in ("status", "channel", "total")} == {
+        "status": "processing", "channel": "import-052", "total": 20,
+    }
+    repeat = client.post(ORDERS, headers=request, json=body)
+    assert repeat.status_code == 201 and repeat.json() == created.json()
+    with session_scope(tenant_id=tenant) as session:
+        assert session.scalar(text("SELECT count(*) FROM orders WHERE tenant_id=:tenant"), {"tenant": tenant}) == 1
+        assert session.scalar(text("SELECT count(*) FROM agent_stock_reservations WHERE order_id=:id"), {"id": body["id"]}) == 0
+
+
+@pytest.mark.parametrize("identity", ["buyer", "guest", "unbound_guest"])
+@pytest.mark.parametrize("explicit_id", [False, True])
+def test_enabled_checkout_replays_only_with_the_previous_identity(
+    local_orders, runtime_role, monkeypatch, identity, explicit_id,  # noqa: F811
+):
+    client, (tenant, other_tenant), (buyer, other_buyer) = local_orders
+    key = uuid4().hex
+    request = headers(
+        tenant, key, buyer=buyer if identity == "buyer" else None,
+        guest=token_urlsafe(32) if identity == "guest" else None,
+    )
+    body = order(tenant)
+    if explicit_id:
+        body["id"] = uuid4().hex
+    original = client.post(ORDERS, headers=request, json=body)
+    assert original.status_code == 201
+
+    monkeypatch.setenv("ON_PREM_CHECKOUT_ENABLED", "1")
+    monkeypatch.setenv("API_KEYS", f"{token_urlsafe(32)}:write")
+    replay = client.post(ORDERS, headers=request, json=body)
+    if identity == "buyer" or (identity == "guest" and not explicit_id):
+        assert replay.status_code == 201 and replay.json() == original.json()
+        assert replay.headers["Cache-Control"] == "private, no-store"
+        changed = client.post(ORDERS, headers=request, json={**body, "status": "delivered"})
+        assert changed.status_code == 409
+    else:
+        assert replay.status_code == 409
+        assert replay.json()["error"]["code"] == "on_prem_checkout_required"
+
+    for attempt in (
+        {**headers(tenant, key), "X-User-Id": "123"},
+        headers(tenant, key, buyer=other_buyer),
+        headers(tenant, key, guest=token_urlsafe(32)),
+        {**request, "X-Tenant-Id": other_tenant},
+    ):
+        denied = client.post(ORDERS, headers=attempt, json=body)
+        assert denied.status_code == 409
+        assert denied.json()["error"]["code"] == "on_prem_checkout_required"
+        assert original.json()["id"] not in denied.text
+        assert "contact@example.com" not in denied.text
+    with session_scope(tenant_id=tenant) as session:
+        assert session.scalar(text("SELECT count(*) FROM orders WHERE tenant_id=:tenant"), {"tenant": tenant}) == 1
+    with session_scope(tenant_id=other_tenant) as session:
+        assert session.scalar(text("SELECT count(*) FROM orders WHERE tenant_id=:tenant"), {"tenant": other_tenant}) == 0

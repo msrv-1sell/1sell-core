@@ -22,7 +22,7 @@ from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository, GUEST_SESSION_PATTERN, STOCK_HOLD_TTL, guest_session_matches
 from ..repositories.idempotency import IdempotencyRepository
 from ..repositories.user_addresses import UserAddressesRepository
-from ..mw.tenant import get_tenant_id, integration_access_mode, storefront_tenant
+from ..mw.tenant import get_tenant_id, integration_access_mode, on_prem_checkout_enabled, storefront_tenant
 from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, configured_sale_settings, set_acceptance_version
@@ -399,6 +399,10 @@ def _order_replay_conflict():
     return HTTPException(409, detail={"code": "order_idempotency_conflict"})
 
 
+def _on_prem_checkout_required():
+    return HTTPException(409, detail={"code": "on_prem_checkout_required"})
+
+
 def _on_prem_order_replay(repository, key, user_id, payload, request_hash, *, caller, guest_session):
     data = {"order": payload.model_dump(mode="json"), "caller": caller}
     if guest_session:
@@ -520,6 +524,8 @@ def create_order(
     tenant_id = get_tenant_id()
     mode = integration_access_mode()
     storefront = mode == "saas" and getattr(request.state, "integration_tenant_id", None) is None
+    integration_authorized = getattr(request.state, "integration_authorized", False)
+    replay_only = on_prem_checkout_enabled() and not integration_authorized
     carrier = payload.fulfillment_method == "carrier"
     recipient = {field: getattr(payload, field) for field in ("recipient_name", "recipient_phone", "recipient_address")
                  if getattr(payload, field) is not None}
@@ -530,7 +536,7 @@ def create_order(
         raise HTTPException(422, detail={"code": "carrier_has_shipping_address"})
     if not carrier and (recipient or payload.shipping_quote_id is not None or payload.pickup_point_code is not None):
         raise HTTPException(422, detail={"code": "unexpected_shipping_quote"})
-    if storefront:
+    if storefront or replay_only:
         response.headers["Cache-Control"] = "private, no-store"
     idempotency_key = _tenant_idempotency_key(tenant_id, idempotency_key)
     acceptance = payload.sale_terms_acceptance
@@ -543,16 +549,18 @@ def create_order(
     with session_scope() as s:
         request_hash = None
         supplied_guest_session = None
-        if on_prem_generated:
-            if getattr(request.state, "integration_authorized", False):
+        if on_prem_generated or replay_only:
+            if integration_authorized:
                 caller = "integration"
             else:
                 buyer = _storefront_user(s, request)
                 caller = "buyer" if buyer is not None else "guest"
-                if buyer is not None:
+                if buyer is not None or replay_only:
                     x_user_id = buyer
-                else:
+                if buyer is None:
                     supplied_guest_session = request.headers.get("X-Guest-Order-Session")
+                    if replay_only and (not on_prem_generated or not supplied_guest_session):
+                        raise _on_prem_checkout_required()
                     if supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
                         raise HTTPException(422, detail={"code": "guest_order_session_invalid"})
             response.headers["Cache-Control"] = "private, no-store"
@@ -597,10 +605,15 @@ def create_order(
         if idempotency_key and not storefront:
             idempotency = IdempotencyRepository(s)
             if on_prem_generated:
-                request_data, existing = _on_prem_order_replay(
-                    idempotency, idempotency_key, x_user_id, payload, request_hash,
-                    caller=caller, guest_session=supplied_guest_session,
-                )
+                try:
+                    request_data, existing = _on_prem_order_replay(
+                        idempotency, idempotency_key, x_user_id, payload, request_hash,
+                        caller=caller, guest_session=supplied_guest_session,
+                    )
+                except HTTPException as error:
+                    if replay_only and caller == "guest" and error.status_code == 409:
+                        raise _on_prem_checkout_required() from None
+                    raise
             else:
                 request_data = _legacy_idempotency_request(payload, order_id, x_user_id, request_hash)
                 existing = idempotency.get_valid(idempotency_key, ORDER_CREATE_ENDPOINT, x_user_id, request_data)
@@ -608,6 +621,13 @@ def create_order(
                 cached = OrderOut.model_validate({
                     key: value for key, value in existing["response_data"].items() if key != "currency"
                 })
+                if replay_only and (
+                    cached.status != payload.status
+                    or cached.channel != (payload.channel or "web")
+                    or cached.shipping_address_id != payload.shipping_address_id
+                    or (payload.total is not None and cached.total != payload.total)
+                ):
+                    raise _on_prem_checkout_required()
                 if acceptance is not None:
                     recorded = sale_terms.find(order_id=cached.id)
                     if recorded is None or recorded.request_hash != request_hash:
@@ -643,8 +663,12 @@ def create_order(
                 if recorded is not None and recorded.request_hash == request_hash:
                     set_acceptance_version(response, recorded.version)
                     return accepted_order_response(s, existing)
+            if replay_only:
+                raise _on_prem_checkout_required()
             raise HTTPException(status_code=409, detail="Order already exists")
 
+        if replay_only:
+            raise _on_prem_checkout_required()
         if storefront and supplied_guest_session is not None and not GUEST_SESSION_PATTERN.fullmatch(supplied_guest_session):
             raise HTTPException(422, detail={"code": "guest_order_session_invalid", "message": "Invalid guest order session"})
         require_store_policy(tenant_id)
@@ -652,7 +676,7 @@ def create_order(
         if storefront:
             require_sale_configuration(terms)
         if (terms is not None and terms.settings is not None and not storefront
-                and getattr(request.state, "integration_authorized", False) and acceptance is None):
+                and integration_authorized and acceptance is None):
             terms = None
         sale_terms.validate(acceptance, terms)
 

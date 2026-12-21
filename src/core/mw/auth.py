@@ -12,7 +12,14 @@ from ..admin import OPERATOR_PATHS
 from ..db import session_scope
 from ..repositories.api_keys import ApiKeysRepository
 from ..services.one_c_exchange import OPERATIONS, record_exchange
-from .tenant import PUBLIC_CHECKOUT_PATHS, STOREFRONT_MCP_PATH, integration_access_mode, is_storefront_checkout, is_storefront_payment
+from .tenant import (
+    PUBLIC_CHECKOUT_PATHS,
+    STOREFRONT_MCP_PATH,
+    integration_access_mode,
+    is_storefront_checkout,
+    is_storefront_payment,
+    on_prem_checkout_enabled,
+)
 
 
 SELLER_PREFIX = "/api/v1/seller"
@@ -72,6 +79,11 @@ class AuthMiddleware(BaseHTTPMiddleware):
         bound_only = path.rstrip("/") == INTEGRATION_ORDERS_PATH
         mode = integration_access_mode()
         keys = _load_keys() if mode == "on-prem" else {}
+        protected_checkout = is_storefront_checkout(request) and on_prem_checkout_enabled()
+        if protected_checkout:
+            credentials = request.headers.getlist("Authorization")
+            if credentials and (len(credentials) != 1 or not credentials[0].strip()):
+                return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "invalid_token"}})
         if mode == "on-prem" and not keys and not bound_only:
             return await call_next(request)
 
@@ -99,11 +111,13 @@ class AuthMiddleware(BaseHTTPMiddleware):
         required = _required_role_for_path(request.method, path)
         auth = request.headers.get("Authorization", "")
         checkout = mode == "saas" and is_storefront_checkout(request)
-        if checkout and not auth:
+        if (checkout or protected_checkout) and not auth:
             return await call_next(request)
         if not auth.startswith("Bearer "):
             return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "missing_bearer"}})
         token = auth[7:]
+        if protected_checkout and not token:
+            return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "invalid_token"}})
         binding = None
         if mode == "saas" or bound_only:
             binding = await run_in_threadpool(_active_binding, token)
@@ -112,6 +126,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             role = binding.role if binding else None
         else:
             role = keys.get(token)
+            if protected_checkout and role is None:
+                # The handler checks buyer credentials and only allows replays on this path.
+                return await call_next(request)
         if not role:
             return JSONResponse(status_code=401, content={"error": {"code": "unauthorized", "message": "invalid_token"}})
         if (mode == "saas" or bound_only or required == "write") and role not in (required, "readwrite"):

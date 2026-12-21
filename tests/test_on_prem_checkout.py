@@ -114,6 +114,22 @@ def test_internal_path_requires_exact_service_configuration_and_buyer_identity(o
     assert state(body["id"], offer) == (None, None, 1, 0)
 
 
+def test_empty_api_keys_do_not_allow_ordinary_orders_to_skip_the_reserve(offline):
+    client, secret, who, offer = offline
+    body = attempt(offer, fulfillment_method="pickup")
+    key = {"Idempotency-Key": body["id"]}
+    guest = {"X-Guest-Order-Session": token_urlsafe(32)}
+    for request in (guest, who["buyer"]):
+        response = client.post(ORDERS, headers={**key, **request}, json={**body, "channel": "import-052"})
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "on_prem_checkout_required"
+        assert state(body["id"], offer) == (None, None, 1, 0)
+    checkout = submit(client, secret, body, guest)
+    assert checkout.status_code == 201
+    assert submit(client, secret, body, guest).json() == checkout.json()
+    assert state(body["id"], offer) == ("new", "held", 1, 0)
+
+
 def test_last_available_unit_is_held_exactly_once_and_cancel_releases_it(offline):
     client, secret, who, offer = offline
     buyer = who["buyer"]
