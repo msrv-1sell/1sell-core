@@ -22,6 +22,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt \
 
 # Project files mounted via volume in compose; copy for image completeness
 COPY . .
+RUN python scripts/sync_storefront_policies.py
 
 # Default command is a no-op; compose will override
 CMD ["sleep", "infinity"]

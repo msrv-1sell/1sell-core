@@ -41,6 +41,9 @@ jobs:
       - name: Verify the Core OpenAPI contract
         run: python scripts/validate_openapi.py
 
+      - name: Verify the bundled storefront policy snapshot
+        run: python scripts/sync_storefront_policies.py
+
       - name: Ensure media dir
         run: mkdir -p /tmp/test_media
 

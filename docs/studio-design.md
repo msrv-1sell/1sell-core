@@ -43,6 +43,13 @@ a switch or restore. If either exact entry is absent, its data lifecycle is unkn
 storage characteristics, while the editor and license APIs establish the choice and current authority. The snapshot
 does not install an application, invoke author code, change shop data or extend an entitlement.
 
+The policy snapshot and schema are copied from one reviewed 1sell Registry commit. To update the
+bundle, record the commit and both SHA-256 values in `scripts/storefront-policy-source.json`, then run
+`python scripts/sync_storefront_policies.py --registry /path/to/1sell-registry`. The command reads the
+pinned Git objects regardless of the registry checkout. Review the pin and both files together. CI and
+the image build check them offline. Supplier declarations enter through registry review, so Core needs
+neither GitSell credentials nor network access to serve the snapshot.
+
 Studio drafts and published designs remain in Core after switching or losing display rights. A selected design can be
 copied as JSON from the authorized editor. It contains presentation settings and product references. Export of the full
 history, images, orders or third-party data has a separate lifecycle.
