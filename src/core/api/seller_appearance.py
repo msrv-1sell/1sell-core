@@ -58,6 +58,26 @@ class StorefrontCatalog(TypedDict):
     items: list[StorefrontCard]
 
 
+class StorefrontPolicy(TypedDict):
+    id: str
+    version: str
+    saas: bool
+    self_hosted: bool
+    ai_ready: bool
+    verified: bool
+    storage: Literal["core_only", "external", "unknown"]
+    additional_data: StorefrontTranslations
+    on_switch: StorefrontTranslations
+    on_expiry: StorefrontTranslations
+    retention: StorefrontTranslations
+    export_instructions: StorefrontTranslations
+
+
+class StorefrontPolicies(TypedDict):
+    schema_version: Literal[1]
+    items: list[StorefrontPolicy]
+
+
 @public_router.get("/appearance", response_model=appearance.PublicAppearance, operation_id="getStorefrontAppearance")
 def get_published(response: Response):
     response.headers["Cache-Control"] = "no-store"
@@ -97,6 +117,25 @@ def list_storefronts(tenant_id: TenantId, user_id: SellerUser, response: Respons
         return catalog.with_studio_grant(tenant_id, read)
     except catalog.CatalogUnavailable:
         raise sellers.seller_error(503, "appearance_storefront_catalog_unavailable") from None
+
+
+@router.get(
+    "/storefront-policies", response_model=StorefrontPolicies, operation_id="listSellerStorefrontPolicies",
+    responses={
+        200: {"headers": {"Cache-Control": {"schema": {"type": "string", "enum": ["no-store"]}}}},
+        401: {"description": "Seller session required"},
+        403: {"description": "Store appearance permission required"},
+        503: {"description": "The trusted policy snapshot is unavailable"},
+    },
+)
+def list_storefront_policies(tenant_id: TenantId, user_id: SellerUser, response: Response) -> dict:
+    response.headers["Cache-Control"] = "no-store"
+    with session_scope(tenant_id=tenant_id) as session:
+        sellers.require_membership(session, tenant_id, user_id, "appearance.read")
+    try:
+        return catalog.policy_snapshot()
+    except catalog.CatalogUnavailable:
+        raise sellers.seller_error(503, "appearance_storefront_policies_unavailable") from None
 
 
 @router.put("/draft", response_model=appearance.AppearanceState)

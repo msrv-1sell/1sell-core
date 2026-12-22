@@ -84,6 +84,8 @@ class RestoreAppearance(BaseModel):
 class Publication(BaseModel):
     version: UUID
     published_at: datetime
+    storefront_id: str | None
+    storefront_version: str | None
 
 
 class AppearanceState(BaseModel):
@@ -132,8 +134,11 @@ def read_state(session, tenant_id: str) -> AppearanceState:
     if row is None:
         return AppearanceState()
     history = session.execute(text("""
-        SELECT version, published_at FROM storefront_appearance_publications
-        WHERE tenant_id = :tenant ORDER BY published_at DESC, version LIMIT 20
+        SELECT p.version, p.published_at, template.storefront_id, template.storefront_version
+        FROM storefront_appearance_publications AS p
+        LEFT JOIN storefront_appearance_templates AS template
+          ON template.tenant_id = p.tenant_id AND template.version = p.version AND NOT template.is_draft
+        WHERE p.tenant_id = :tenant ORDER BY p.published_at DESC, p.version LIMIT 20
     """), {"tenant": tenant_id}).mappings().all()
     return AppearanceState(
         draft_version=row["draft_version"],

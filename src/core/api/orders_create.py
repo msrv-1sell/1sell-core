@@ -378,6 +378,11 @@ def lock_order_attempt(session, tenant_id, key, order_id):
 
 
 ORDER_CREATE_ENDPOINT = "POST /orders"
+ON_PREM_GUEST_RESULT_ENDPOINT = "GET /internal/on-prem/orders/checkout-result"
+
+
+def on_prem_guest_result_binding(guest_session: str) -> dict:
+    return {"guest_session_hash": hashlib.sha256(guest_session.encode()).hexdigest()}
 
 
 def _legacy_idempotency_request(payload, order_id, user_id, request_hash):
@@ -633,6 +638,13 @@ def create_order(
                     if recorded is None or recorded.request_hash != request_hash:
                         raise HTTPException(status_code=409, detail="Order acceptance unavailable")
                     set_acceptance_version(response, recorded.version)
+                if (
+                    tenant_id == "default" and not integration_authorized and cached.user_id is None
+                    and supplied_guest_session and idempotency.get_valid(
+                        cached.id, ON_PREM_GUEST_RESULT_ENDPOINT, None, on_prem_guest_result_binding(supplied_guest_session),
+                    )
+                ):
+                    response.headers["X-Guest-Order-Session"] = supplied_guest_session
                 return cached
 
         t_orders, = reflected_tables(s, "orders")
@@ -740,6 +752,15 @@ def create_order(
                 {**line, "price": float(line["price"]), "qty": float(line["qty"]), "total": float(line["total"])}
                 for line in items
             ]
+        elif (
+            on_prem_generated and tenant_id == "default" and not integration_authorized
+            and order_user_id is None and supplied_guest_session and (payload.channel or "web") == "web"
+        ):
+            idempotency.create(
+                order_id, ON_PREM_GUEST_RESULT_ENDPOINT, None, on_prem_guest_result_binding(supplied_guest_session),
+                {"id": order_id}, 200,
+            )
+            response.headers["X-Guest-Order-Session"] = supplied_guest_session
 
         if terms is not None:
             sale_terms.record(

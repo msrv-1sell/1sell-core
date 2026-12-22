@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from src.core import db
 from src.core.app import create_app
 from src.core.repositories.access_tokens import AccessTokensRepository
-from src.core.services import assistant_model, hosting, studio_design, studio_release as licenses
+from src.core.services import assistant_model, hosting, storefront_catalog, studio_design, studio_release as licenses
 
 from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
@@ -267,6 +267,20 @@ def test_publish_restore_two_stores_grace_expiry_refund_and_owner_revision(studi
         import_decision(studio, first, request_a, initial_token)
     assert get_public(first, 0)["layout"] == "standard"
     assert client.get(route, headers=owner_headers(studio)).json()["published"] == designs[0]
+    standard = client.post(route + "/restore", headers=owner_headers(studio), json={
+        "confirmed": True, "target_version": None, "expected_published_version": active,
+    })
+    assert standard.status_code == 200 and standard.json()["published"] is None
+    history = {entry["version"]: entry for entry in standard.json()["history"]}
+    assert history[active]["storefront_id"] == "studio-pro"
+    assert history[active]["storefront_version"] == studio.pin["version"]
+    switched = history[standard.json()["published_version"]]
+    assert switched["storefront_id"] is switched["storefront_version"] is None
+    assert standard.json()["draft"] == alternative
+    denied = client.post(route + "/restore", headers=owner_headers(studio), json={
+        "confirmed": True, "target_version": active, "expected_published_version": switched["version"],
+    })
+    assert denied.status_code == 422
     import_decision(studio, second, request_b, signed(studio, scope_b, sequence=2, term=False))
     assert get_public(second, 1)["version"] == published_b
     assert get_public(second, 1)["studio_design"] == designs[1]
@@ -348,3 +362,39 @@ def test_assignment_confirmation_is_session_scoped_and_wrong_signed_pin_is_rejec
         with pytest.raises(ValueError):
             import_decision(studio, shop, enrollment, document)
     assert studio.client.post(license_path + "/confirm", json=body, headers=owner_headers(studio)).status_code == 409
+
+
+def test_storefront_policies_are_read_only_scoped_and_tied_to_an_exact_release(studio, monkeypatch, tmp_path):
+    client, (first, second) = studio.client, studio.shops
+    root = "/api/v1/seller/shops/{}/appearance"
+    path = root.format(first) + "/storefront-policies"
+    assert client.get(path).status_code == 401
+    for role in ("owner_b", "active"):
+        assert client.get(path, headers=owner_headers(studio, role)).status_code == 403
+    before = client.get(root.format(first), headers=owner_headers(studio)).json()
+    reply = client.get(path, headers={**owner_headers(studio), "X-Tenant-Id": second})
+    assert reply.status_code == 200 and reply.headers["Cache-Control"] == "no-store"
+    assert client.get(root.format(second) + "/storefront-policies", headers=owner_headers(studio, "owner_b")).json() == reply.json()
+    assert client.get(root.format(first), headers=owner_headers(studio)).json() == before
+    policies = {(item["id"], item["version"]): item for item in reply.json()["items"]}
+    assert policies["studio-pro", "1.0.0"]["storage"] == "core_only"
+    assert ("studio-pro", "2.4.0") not in policies
+    external = policies["independent-demo", "1.0.0"]
+    assert external["storage"] == "external" and external["verified"] is False
+    rejected = client.put(root.format(first) + "/draft", headers=owner_headers(studio), json={
+        "expected_draft_version": None, "settings": {"storefront_id": external["id"], "storefront_version": external["version"]},
+    })
+    assert rejected.status_code == 422
+
+    fixture = tmp_path / "storefront-policies.json"
+    monkeypatch.setattr(storefront_catalog, "policy_snapshot", lambda: storefront_catalog.load_policy_snapshot(fixture))
+    for changed in (
+        {"schema_version": 1, "items": [external, {**external, "verified": True}]},
+        {"schema_version": 1, "items": [{**external, "on_switch": {"ru": "<script>", "en": "Safe"}}]},
+        {"schema_version": 1, "items": [{**external, "on_switch": {"ru": "Форма", "en": "See fixture.example"}}]},
+    ):
+        fixture.write_text(json.dumps(changed))
+        refused = client.get(path, headers=owner_headers(studio))
+        assert refused.status_code == 503
+        assert refused.json()["error"]["code"] == "appearance_storefront_policies_unavailable"
+        assert "fixture.example" not in refused.text and "<script>" not in refused.text

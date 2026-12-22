@@ -74,6 +74,23 @@ def test_storefront_catalog_openapi(contract):
     assert schema["properties"]["settings"] == schema_ref("Appearance")
 
 
+def test_storefront_policy_contract_is_separate_and_matches_runtime(contract):
+    generated = create_app().openapi()
+    path = SHOP + "/appearance/storefront-policies"
+    listing = operation(contract, path, "get")
+    runtime = operation(generated, "/api/v1" + path, "get")
+    assert listing["operationId"] == runtime["operationId"] == "listSellerStorefrontPolicies"
+    assert set(listing["responses"]) == set(runtime["responses"]) == {"200", "401", "403", "422", "503"}
+    assert listing["security"] == [{"buyerBearer": []}]
+    for op in (listing, runtime):
+        assert response_schema(op) == schema_ref("StorefrontPolicies")
+        assert op["responses"]["200"]["headers"]["Cache-Control"]["schema"]["enum"] == ["no-store"]
+    pinned = storefront_catalog.policy_snapshot()
+    for spec in (contract, generated):
+        assert set(spec["components"]["schemas"]["StorefrontPolicy"]["required"]) == set(pinned["items"][0])
+    assert all("/checkout-result" not in path for path in generated["paths"])
+
+
 def test_runtime_openapi_version_matches_the_contract(contract):
     assert create_app().openapi()["info"]["version"] == contract["info"]["version"]
 

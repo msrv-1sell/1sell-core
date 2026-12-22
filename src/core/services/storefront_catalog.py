@@ -19,6 +19,7 @@ COMPATIBILITY = APPEARANCE_COMPATIBILITY
 STOREFRONT_ID = r"^[a-z][a-z0-9-]{2,63}$"
 STOREFRONT_VERSION = r"^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"
 Layout = Literal["standard", "editorial"]
+_POLICY_TEXT_FIELDS = ("additional_data", "on_switch", "on_expiry", "retention", "export_instructions")
 
 # Keep the publisher's plain-text lint alongside the bundled schema.
 _PUNCTUATION = frozenset(" .,!?'-+&\"·–—‑«»“”’")
@@ -116,6 +117,28 @@ def _validate_snapshot(snapshot: dict) -> dict:
 @lru_cache(maxsize=1)
 def snapshot() -> dict:
     return load_snapshot(DATA / "storefronts.json")
+
+
+def load_policy_snapshot(path: Path) -> dict:
+    try:
+        policy = _read_json(path)
+        schema = _read_json(DATA / "storefront-policies.schema.json")
+        if not Draft202012Validator(schema).is_valid(policy) or type(policy["schema_version"]) is not int:
+            raise CatalogUnavailable("Invalid storefront policy schema")
+        identities = {(item["id"], item["version"]) for item in policy["items"]}
+        if len(identities) != len(policy["items"]):
+            raise CatalogUnavailable("Duplicate storefront policy identity")
+        if any(not _safe_text(value) for item in policy["items"]
+               for field in _POLICY_TEXT_FIELDS for value in item[field].values()):
+            raise CatalogUnavailable("Invalid storefront policy display text")
+        return policy
+    except (OSError, ValueError, RecursionError):
+        raise CatalogUnavailable("Cannot read bundled storefront policies") from None
+
+
+@lru_cache(maxsize=1)
+def policy_snapshot() -> dict:
+    return load_policy_snapshot(DATA / "storefront-policies.json")
 
 
 def installed_commercial_card() -> dict | None:

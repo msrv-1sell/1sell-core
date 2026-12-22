@@ -86,7 +86,7 @@ def read_draft(session, tenant_id: str):
 
 
 def read_publication(session, tenant_id: str, version: UUID | None):
-    if version is None:
+    if version is None or session.scalar(text("SELECT to_regclass('public.storefront_studio_designs')")) is None:
         return None
     return session.execute(text("""
         SELECT design, release_sha256, assignment_id, release_id
@@ -172,7 +172,7 @@ def save_publication(session, tenant_id: str, version: UUID, design: dict, decis
 def published_design(session, tenant_id: str, publication, version: str) -> dict | None:
     from . import studio_release_peer
 
-    if not enabled():
+    if not enabled() or not studio_release.schema_ready(session):
         return None
     trust = studio_release.trust_configuration()
     if studio_release_peer.enabled() and studio_release_peer.configured(trust) is None:

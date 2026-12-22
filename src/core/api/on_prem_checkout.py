@@ -11,7 +11,7 @@ from pydantic import Field, model_validator
 from sqlalchemy import select
 
 from ..db import session_scope
-from ..mw.tenant import ON_PREM_CHECKOUT_PATH, on_prem_checkout_enabled
+from ..mw.tenant import ON_PREM_CHECKOUT_PATH, integration_access_mode, on_prem_checkout_enabled
 from ..payments.service import PaymentService
 from ..repositories.agent_stock import (
     AgentStockRepository,
@@ -19,28 +19,35 @@ from ..repositories.agent_stock import (
     ON_PREM_CHECKOUT_KEY_PREFIX,
     ON_PREM_MANUAL_CHECKOUT_PREFIX,
     guest_session_matches,
+    is_on_prem_checkout_hold,
 )
+from ..repositories.idempotency import IdempotencyRepository
 from ..services import on_prem_manual_payment as manual
 from ..table_metadata import reflected_tables
 from .orders_create import (
     OrderIn,
     OrderOut,
+    ON_PREM_GUEST_RESULT_ENDPOINT,
     _checkout_key,
+    _checkout_unavailable,
     _storefront_quantities,
     _storefront_terms,
     _storefront_user,
     accepted_order_response,
     configured_shipping,
     lock_order_attempt,
+    on_prem_guest_result_binding,
     order_shipping,
     persist_order,
 )
 from .sale_terms import SaleTermsRepository, configured_sale_settings, set_acceptance_version
+from .storefront_order_payment import unpaid_cancel_allowed
 
 
 router = APIRouter(include_in_schema=False)
 SECRET_FORMAT = re.compile(r"[0-9a-f]{64}")
 ORDER_ID_FORMAT = re.compile(r"web-[A-Za-z0-9_-]{1,60}")
+GENERATED_ORDER_ID = re.compile(r"order-(?:[0-9a-f]{12}|[0-9a-f]{48})")
 TENANT = "default"
 UNSUPPORTED_FIELDS = {"shipping_quote_id", "pickup_point_code", "recipient_name", "recipient_phone", "recipient_address"}
 
@@ -127,6 +134,48 @@ def read_on_prem_payment(order_id: str, request: Request):
         if snapshot is None:
             raise HTTPException(404, detail={"code": "order_not_found"})
         return {"order_id": order_id, "manual_payment": manual.payment_view(snapshot, hold, include_instructions=True)}
+
+
+@router.get("/internal/on-prem/orders/{order_id}/checkout-result")
+def read_guest_checkout_result(order_id: str, request: Request, response: Response):
+    sessions = request.headers.getlist("X-Guest-Order-Session")
+    if (
+        integration_access_mode() != "on-prem" or request.headers.get("Authorization") is not None
+        or not (ORDER_ID_FORMAT.fullmatch(order_id) or GENERATED_ORDER_ID.fullmatch(order_id))
+        or len(sessions) != 1 or not GUEST_SESSION_PATTERN.fullmatch(sessions[0])
+    ):
+        raise _checkout_unavailable()
+    guest = sessions[0]
+    with session_scope(tenant_id=TENANT) as session:
+        hold = AgentStockRepository(session, TENANT).get(order_id)
+        if is_on_prem_checkout_hold(hold):
+            if not guest_session_matches(hold, guest):
+                raise _checkout_unavailable()
+            currency = hold.currency
+        else:
+            receipt = IdempotencyRepository(session).get_valid(
+                order_id, ON_PREM_GUEST_RESULT_ENDPOINT, None, on_prem_guest_result_binding(guest),
+            )
+            if receipt is None or receipt["response_data"] != {"id": order_id}:
+                raise _checkout_unavailable()
+            currency = None
+        orders, = reflected_tables(session, "orders")
+        order = session.execute(select(orders).where(
+            orders.c.id == order_id, orders.c.tenant_id == TENANT, orders.c.channel == "web", orders.c.user_id.is_(None),
+        )).mappings().one_or_none()
+        if order is None:
+            raise _checkout_unavailable()
+        recorded = SaleTermsRepository(session, TENANT).find(order_id=order_id)
+        if recorded is not None:
+            set_acceptance_version(response, recorded.version)
+        result = accepted_order_response(session, order, currency, include_contacts=False)
+        return {
+            **result.model_dump(include={"id", "status", "channel", "total", "currency", "created_at", "items"}),
+            "sale_terms_version": recorded.version if recorded else None,
+            "can_cancel": is_on_prem_checkout_hold(hold) and order.status == "new" and unpaid_cancel_allowed(
+                PaymentService(session), order, hold, on_prem=True,
+            ),
+        }
 
 
 @router.post(ON_PREM_CHECKOUT_PATH, response_model=CheckoutOrderOut, status_code=201,

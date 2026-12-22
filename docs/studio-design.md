@@ -4,7 +4,7 @@ Studio authoring uses the declarative `studio-design-v1` schema. Core verifies p
 
 ## Cabinet and agent API
 
-Use `/internal/v1/seller/shops/{tenant_id}/studio-design` with the shop's seller Bearer. An agent may use the existing seller MCP grant token with the `appearance_draft` block for authoring. Owner permissions and active sessions are checked on each action. The existing public OpenAPI snapshot stays at 0.1.45.
+Use `/internal/v1/seller/shops/{tenant_id}/studio-design` with the shop's seller Bearer. An agent may use the existing seller MCP grant token with the `appearance_draft` block for authoring. Owner permissions and active sessions are checked on each action. The Studio authoring routes are internal to the cabinet.
 
 | Operation | Input | Result |
 | --- | --- | --- |
@@ -27,13 +27,25 @@ The `license` object shows a positive or negative verified status, term or perpe
 
 The AI endpoint shares the ordinary shop budget and sends the owner's instruction and bounded operation rules. It matches a named collection locally by its Russian or English title. The cabinet should disclose usage before calling the endpoint. The candidate must go through the ordinary compare, preview, save and explicit publish steps.
 
-`GET /api/v1/meta/appearance` includes the validated `studio_design` object only for the current editorial publication with a verified release and permission to display. The response has the existing publication UUID and `settings.storefront_id` and `settings.storefront_version`. Disabled, changed ownership, revoked rights, mismatched versions and expired confirmation use the standard layout. The shop's content and publication history are retained. The renderer must also match its installed release and otherwise use the standard layout.
+`GET /api/v1/meta/appearance` includes the validated `studio_design` object only for the current editorial publication with a verified release and permission to display. The response has the existing publication UUID and `settings.storefront_id` and `settings.storefront_version`. Disabled, changed ownership, revoked rights, mismatched versions and expired confirmation use the standard layout. The shop's content and publication history are retained. The renderer must also match its installed release and otherwise use the standard layout. Seller history entries include `storefront_id` and `storefront_version`. Both values are null for the standard appearance without a selected template.
 
 ## Trusted release inputs
 
 Set `STUDIO_DESIGN_ENABLED=1` for authoring and separately enable release verification with `STUDIO_RELEASE_ENABLED=1`. The latter requires an operator-assigned `STUDIO_RELEASE_SERVICE_ID`, absolute local paths in `STUDIO_RELEASE_PUBLIC_KEY_FILE` and `STUDIO_RELEASE_PINS_FILE`, and the installation UUIDv4 in `STUDIO_RELEASE_INSTALLATION_ID` for self-hosted mode. Use a separate pinned issuer public key from commercial release verification. Keep the files outside the checkout and give the Core process read access only.
 
 The pin file is JSON with `publisher_id`, `current_version` (the active renderer's numerical version) and a bounded `releases` array. Use the independent trusted release pin for each installed renderer. The pin contains `release_id`, `asset_id`, `version`, `name`, `size`, `sha256`, `commit_sha`, `published_at`, `asset_created_at`, `verified_at` and `available_at`. Only the operator's reviewed releases belong here. The pin identifies archive bytes verified by the installer and cannot be supplied by a shop request.
+
+## Storefront data and switching
+
+The cabinet reads the trusted policy snapshot from `GET /api/v1/seller/shops/{tenant_id}/appearance/storefront-policies`
+with `appearance.read`. Match the exact template ID and version for the current and target appearances before offering
+a switch or restore. If either exact entry is absent, its data lifecycle is unknown. A policy describes deployment and
+storage characteristics, while the editor and license APIs establish the choice and current authority. The snapshot
+does not install an application, invoke author code, change shop data or extend an entitlement.
+
+Studio drafts and published designs remain in Core after switching or losing display rights. A selected design can be
+copied as JSON from the authorized editor. It contains presentation settings and product references. Export of the full
+history, images, orders or third-party data has a separate lifecycle.
 
 In an isolated acceptance environment, the Core operator can export the pending `request` and its digest, deliver them directly to the trusted publisher, and import the publisher's signed decision. The buyer submits the code to GitSell for the indicated profile and the same seller session confirms the assignment. The signed decision covers the exact store, ownership revision, installation or SaaS instance, assignment and reviewed release.
 
@@ -51,3 +63,12 @@ For the isolated SaaS flow, set `STUDIO_RELEASE_HTTPS_ENABLED=1` with `STUDIO_RE
 The verifier uses `POST /v1/saas/releases/enroll` and `POST /v1/saas/releases/check`. Core contacts the verifier after releasing its database session. Its private callback `POST /internal/v1/extensions/release-owner-check` checks the profile, current ownership, exact release and request digest. A publication witness also checks the live publication UUID after commit. The callback sends an account reference scoped to the trusted service. The browser and GitSell only receive the one-time enrollment code.
 
 When the verifier declines or reports a newer negative decision, Core suppresses earlier positive evidence. During transport failure, the public response may retain a still-valid decision for the same published release and owner revision. The deadline never moves because of a transport failure. Publication and Studio rollback require fresh online authority in this mode. Restoring standard remains available to the owner. Core refreshes the verified decision on storefront and owner reads. Migration 0092 preserves revocation fencing across restarts.
+
+## Application rollout
+
+Apply `0090_owner_sequence_acl` → `0091_studio_designs` → `0092_studio_peer_denials` with the usual PostgreSQL
+migration role. Ordinary storefront and seller reads continue while the database is on 0090 or 0091. Studio authoring
+needs 0092. Keep the Studio flags disabled during rollout until the schema and the separately trusted release inputs
+are ready. To run a previous Core release with existing Studio history, stop new Studio operations and retain the
+database at 0092. Keep legacy demo entitlements disabled during that rollback. An Alembic downgrade with Studio records
+is blocked to preserve history. Restore PostgreSQL and its roles together using the existing logical backup.

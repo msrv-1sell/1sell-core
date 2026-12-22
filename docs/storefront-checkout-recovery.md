@@ -37,3 +37,23 @@ shop authorization. Existing link records are preserved. For an existing web
 order, use its active guest session or the authorized buyer account. The agent
 retains its existing grant-scoped reads. On-prem and pilot link behavior is
 unchanged.
+
+## Recover a self-hosted guest checkout
+
+The storefront server reads `GET /internal/on-prem/orders/{order_id}/checkout-result` with the original 43-character
+`X-Guest-Order-Session`. The route is private to the storefront backend, scoped to the `default` store and outside
+public OpenAPI. It returns `{id,status,channel,total,currency,created_at,items,sale_terms_version,can_cancel}` without
+customer contacts. A missing, incorrect or expired binding returns `404 checkout_result_not_found`. An accepted order
+revision also appears in `X-Sale-Terms-Version`. The read never changes the order or starts a payment.
+
+Existing reserved checkouts use their original guest binding, including reservations without a manual-payment snapshot.
+For a new guest checkout with reservations disabled, the BFF sends the guest session and an `Idempotency-Key` on
+`POST /api/v1/orders` without `id`. Core saves the binding for 24 hours and acknowledges it in `X-Guest-Order-Session`.
+The guest session is sufficient for the result read even when the internal checkout secret is unset. Earlier unbound
+orders have no recovery through this route. Legacy orders without a reservation return `currency:null` and
+`can_cancel:false`. For reserved orders Core checks the same cancellation conditions as the write route.
+
+On Core with generated-order replay support, an exact repeat with the original body, idempotency key and guest session
+can recover the original ID within its replay window. Requests for unavailable results on older Core versions can retain
+the confirmation already received in page memory. Keep the guest session in the BFF's HttpOnly cookie and keep internal
+routes outside the public ingress.

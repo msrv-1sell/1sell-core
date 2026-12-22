@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 
 from src.core.app import create_app
+from src.core.api.orders_create import ON_PREM_GUEST_RESULT_ENDPOINT
 from src.core.api.sale_terms import SaleTermsRepository, ShopSaleSettings
 from src.core.db import session_scope
 from src.core.repositories.access_tokens import AccessTokensRepository
@@ -178,14 +179,71 @@ def test_guest_replay_and_cancel_require_same_session_and_hide_contacts(offline)
     wrong = submit(client, secret, body, other)
     assert wrong.status_code == 409 and "private@example.com" not in wrong.text and body["id"] not in wrong.text
     assert submit(client, secret, {**body, "guest_email": "other@example.com"}, guest).status_code == 409
+    result = f"/internal/on-prem/orders/{body['id']}/checkout-result"
+    assert client.get(result, headers=guest).json()["can_cancel"] is True
+    assert client.get(result, headers=other).status_code == 404
+    with session_scope(tenant_id="default") as session:
+        # A 049 reservation predates the manual-payment snapshot.
+        data = {"id": body["id"]}
+        session.execute(text("DELETE FROM on_prem_manual_payment_snapshots WHERE tenant_id='default' AND order_id=:id"), data)
+        session.execute(text("""
+            UPDATE agent_stock_reservations SET checkout_key=replace(checkout_key, 'onprem:manual:', 'onprem:')
+            WHERE tenant_id='default' AND order_id=:id
+        """), data)
+    previous = client.get(result, headers=guest)
+    assert previous.status_code == 200 and previous.json()["can_cancel"] is True
     cancellation = f"{ORDERS}/{body['id']}/cancel"
     assert client.post(cancellation, headers=other).status_code == 404
     assert client.post(cancellation, headers=who["stranger"]).status_code == 404
     assert client.post(cancellation, headers=guest).status_code == 200
     assert client.post(cancellation, headers=guest).status_code == 200
     assert state(body["id"], offer) == ("cancelled", "released", 1, 0)
+    cancelled = client.get(result, headers=guest)
+    assert cancelled.status_code == 200 and cancelled.headers["Cache-Control"] == "private, no-store"
+    assert cancelled.json()["status"] == "cancelled" and cancelled.json()["can_cancel"] is False
+    assert "private@example.com" not in cancelled.text
     detail = client.get(f"{SELLER}/orders/detail", headers=who["seller"], params={"order_id": body["id"]}).json()
     assert detail["shipping"] == {"method": "delivery", "address": "Manual address", "fee": None}
+
+
+def test_legacy_recovery_has_atomic_guest_binding_and_no_payment_authority(offline, monkeypatch):
+    client, _, who, offer = offline
+    monkeypatch.delenv("ON_PREM_CHECKOUT_ENABLED")
+    monkeypatch.delenv("ON_PREM_CHECKOUT_SECRET")
+    guest = {"X-Guest-Order-Session": token_urlsafe(32)}
+    purchase = {**guest, "Idempotency-Key": uuid4().hex}
+    body = {"items": [{"offer_id": offer, "qty": 1}], "guest_email": "private@example.com"}
+    first = client.post(ORDERS, headers=purchase, json=body)
+    assert first.status_code == 201 and first.headers["X-Guest-Order-Session"] == guest["X-Guest-Order-Session"]
+    repeated = client.post(ORDERS, headers=purchase, json=body)
+    assert repeated.status_code == 201 and repeated.json()["id"] == first.json()["id"]
+    assert repeated.headers["X-Guest-Order-Session"] == guest["X-Guest-Order-Session"]
+    assert client.post(ORDERS, headers=purchase, json={**body, "total": 20}).status_code == 409
+    order_id = first.json()["id"]
+    path = f"/internal/on-prem/orders/{order_id}/checkout-result"
+    response = client.get(path, headers={**guest, "X-Tenant-Id": "ignored.test"})
+    assert response.status_code == 200 and response.headers["Cache-Control"] == "private, no-store"
+    assert response.json() == {
+        "id": order_id, "status": "new", "channel": "web", "total": 19.99, "currency": None,
+        "created_at": response.json()["created_at"], "items": [{"offer_id": offer, "qty": 1, "price": 19.99, "total": 19.99}],
+        "sale_terms_version": None, "can_cancel": False,
+    }
+    for rejected in ({}, {"X-Guest-Order-Session": token_urlsafe(32)}, {**guest, **who["buyer"]}):
+        wrong = client.get(path, headers=rejected)
+        assert wrong.status_code == 404 and wrong.json()["error"]["code"] == "checkout_result_not_found"
+    assert client.post(f"{ORDERS}/{order_id}/cancel", headers=guest).status_code == 404
+    assert state(order_id, offer) == ("new", None, 1, 0)
+    previous = client.post(ORDERS, json=body)
+    assert previous.status_code == 201 and "X-Guest-Order-Session" not in previous.headers
+    base = f"/internal/on-prem/orders/{previous.json()['id']}/checkout-result"
+    assert client.get(base, headers=guest).status_code == 404
+
+    with session_scope(tenant_id="default") as session:
+        session.execute(text("""
+            UPDATE idempotency_keys SET expires_at=now() - interval '1 second'
+            WHERE key=:key AND endpoint=:endpoint
+        """), {"key": order_id, "endpoint": ON_PREM_GUEST_RESULT_ENDPOINT})
+    assert client.get(path, headers=guest).status_code == 404
 
 
 def test_offline_fulfillment_consumes_stock_and_batch_cannot_bypass_it(offline, monkeypatch):

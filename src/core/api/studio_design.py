@@ -131,6 +131,8 @@ def _actor(session, tenant_id: str, token: str, operation: sellers.Operation, *,
         raise sellers.seller_error(403, "studio_owner_confirmation_required")
     if sellers.require_membership(session, tenant_id, user_id, operation)["role"] != "owner":
         raise sellers.seller_error(403, "studio_owner_confirmation_required")
+    if not licenses.schema_ready(session):
+        raise sellers.seller_error(503, "studio_design_unavailable")
     return principal
 
 

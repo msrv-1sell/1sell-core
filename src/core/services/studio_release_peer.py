@@ -228,6 +228,8 @@ def refresh(tenant_id: str, *, published: bool, immediate: bool = False) -> bool
     if peer is None:
         return False
     with session_scope(tenant_id=tenant_id) as session:
+        if not licenses.schema_ready(session):
+            return False
         target = target_for(session, tenant_id, trust, published=published)
         if target is None:
             return False

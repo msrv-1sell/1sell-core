@@ -212,6 +212,19 @@ def enabled() -> bool:
     return os.getenv("STUDIO_RELEASE_ENABLED") == "1"
 
 
+def schema_ready(session) -> bool:
+    return bool(session.scalar(text("""
+        SELECT to_regclass('public.storefront_studio_drafts') IS NOT NULL
+           AND to_regclass('public.storefront_studio_designs') IS NOT NULL
+           AND to_regclass('public.storefront_studio_assignments') IS NOT NULL
+           AND EXISTS (
+               SELECT FROM pg_catalog.pg_attribute
+               WHERE attrelid=to_regclass('public.storefront_studio_decisions')
+                 AND attname='peer_denied_at' AND NOT attisdropped
+           )
+    """)))
+
+
 def trust_configuration() -> Trust | None:
     if not enabled():
         return None
@@ -400,6 +413,8 @@ def _operator_command(args, document: str | None):
     if trust is None:
         raise StudioReleaseError("studio_release_unavailable")
     with session_scope(tenant_id=args.shop) as session:
+        if not schema_ready(session):
+            raise StudioReleaseError("studio_release_unavailable")
         lock_active_shop(session, args.shop)
         if args.command == "request":
             request = request_for_operator(session, args.shop, args.assignment)

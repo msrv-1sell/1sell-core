@@ -236,19 +236,25 @@ def cancel_unpaid_order(order_id: str, request: Request, response: Response, cre
         if saas_guest and not guest_session_matches(hold, guest_session):
             fail(404, "order_not_found", "Order not found")
         already_cancelled = order["status"] == "cancelled"
-        if not already_cancelled or saas_guest:
-            manual = snapshot_for_hold(session, hold) if on_prem else None
-            if (
-                order["status"] not in {"new", "cancelled"}
-                or hold.state != ("released" if already_cancelled else "held")
-                or (saas_guest and not already_cancelled and hold.due)
-                or hold.dispatch_started or service.repo.latest_id_for_order(order_id) is not None
-                or (manual is not None and manual["confirmed_at"] is not None)
-            ):
-                fail(409, "order_cannot_be_cancelled", "Only unpaid orders can be cancelled")
+        if (not already_cancelled or saas_guest) and not unpaid_cancel_allowed(
+            service, order, hold, on_prem=on_prem, saas_guest=saas_guest,
+        ):
+            fail(409, "order_cannot_be_cancelled", "Only unpaid orders can be cancelled")
         if not already_cancelled:
             service.cancel_unpaid_storefront_order(
                 order_id, stock, stock_state="expired" if on_prem and hold.due else "released",
             )
     response.headers["Cache-Control"] = "private, no-store"
     return {"id": order_id, "status": "cancelled"}
+
+
+def unpaid_cancel_allowed(service, order, hold, *, on_prem: bool, saas_guest: bool = False) -> bool:
+    already_cancelled = order["status"] == "cancelled"
+    manual = snapshot_for_hold(service.session, hold) if on_prem else None
+    return (
+        order["status"] in {"new", "cancelled"}
+        and hold.state == ("released" if already_cancelled else "held")
+        and not (saas_guest and not already_cancelled and hold.due)
+        and not hold.dispatch_started and service.repo.latest_id_for_order(order["id"]) is None
+        and (manual is None or manual["confirmed_at"] is None)
+    )

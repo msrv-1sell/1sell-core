@@ -37,6 +37,8 @@ def release_owner_check(inbound: Request, body: peer.WitnessRequest):
         return _error(404, "release_not_available")
 
     with session_scope(tenant_id=scope.store_id) as session:
+        if not licenses.schema_ready(session):
+            return _error(503, "release_verifier_unavailable")
         assignment = licenses.read_assignment(session, scope.store_id, scope.assignment_id)
         if assignment is None or not assignment.registered:
             return _error(404, "release_not_available")

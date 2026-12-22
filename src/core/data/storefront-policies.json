@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "items": [
+    {
+      "id": "starter-basic",
+      "version": "1.0.0",
+      "saas": true,
+      "self_hosted": true,
+      "ai_ready": false,
+      "verified": true,
+      "storage": "core_only",
+      "additional_data": {
+        "ru": "Core хранит настройки и опубликованные версии оформления. У витрины нет собственной базы бизнес-данных.",
+        "en": "Core stores appearance settings and published revisions. The storefront has no business database of its own."
+      },
+      "on_switch": {
+        "ru": "После публикации сменится оформление, которое видят покупатели. Каталог, заказы и оплата останутся в Core. Предыдущая публикация остаётся в истории оформления.",
+        "en": "Publishing changes the appearance customers see. The catalog, orders and checkout stay in Core. The previous publication stays in the appearance history."
+      },
+      "on_expiry": {
+        "ru": "Отдельной подписки на базовое оформление нет. Срок работы магазина и хостинга зависит от их собственных условий.",
+        "en": "The standard design has no separate subscription. Store and hosting availability follow their own terms."
+      },
+      "retention": {
+        "ru": "Смена оформления сама по себе не удаляет опубликованные версии. Кто и когда удаляет данные при закрытии магазина или хостинга, в этой поставке не указано.",
+        "en": "Switching designs does not itself delete published revisions. This release does not specify who deletes data when the store or hosting closes, or when."
+      },
+      "export_instructions": {
+        "ru": "До смены в кабинете скачайте JSON черновика и опубликованных настроек отдельными файлами. Изображения и история в них не входят. Если кнопки ещё нет, запишите нужные параметры вручную.",
+        "en": "Before switching, download the draft and published settings as separate JSON files in the dashboard. Images and history are excluded. If the download button is unavailable, record the settings manually."
+      }
+    },
+    {
+      "id": "atelier-paper",
+      "version": "1.0.0",
+      "saas": true,
+      "self_hosted": true,
+      "ai_ready": false,
+      "verified": false,
+      "storage": "core_only",
+      "additional_data": {
+        "ru": "Это набор настроек оформления в Core. Шаблон не запускает код автора и не хранит данные на стороне автора.",
+        "en": "This preset consists of appearance settings in Core. It runs no author code and stores no data with the author."
+      },
+      "on_switch": {
+        "ru": "После публикации покупатели увидят новое оформление. Прежняя публикация остаётся в истории Core. Каталог, заказы и оплата сохраняются.",
+        "en": "Customers see the new design after publication. The previous publication stays in Core history. The catalog, orders and checkout are preserved."
+      },
+      "on_expiry": {
+        "ru": "Отдельной платной подписки на шаблон нет. Сроки работы магазина и хостинга определяются их условиями.",
+        "en": "The preset has no separate paid subscription. Store and hosting availability follow their own terms."
+      },
+      "retention": {
+        "ru": "У автора нет отдельной копии данных. Смена оформления не запускает удаление. Кто и когда удаляет данные при закрытии магазина или хостинга, в этой поставке не указано.",
+        "en": "The author holds no separate data copy. Switching designs does not trigger deletion. This release does not specify who deletes data when the store or hosting closes, or when."
+      },
+      "export_instructions": {
+        "ru": "До смены в кабинете скачайте JSON черновика и опубликованных настроек отдельными файлами. Изображения и история в них не входят. Если кнопки ещё нет, запишите нужные параметры вручную.",
+        "en": "Before switching, download the draft and published settings as separate JSON files in the dashboard. Images and history are excluded. If the download button is unavailable, record the settings manually."
+      }
+    },
+    {
+      "id": "studio-pro",
+      "version": "1.0.0",
+      "saas": true,
+      "self_hosted": true,
+      "ai_ready": true,
+      "verified": false,
+      "storage": "core_only",
+      "additional_data": {
+        "ru": "В SaaS Core хранит черновик дизайна и опубликованные версии. На своём сервере локальный инструмент может хранить JSON дизайна и его прежние версии в файлах. Товары и заказы остаются в Core.",
+        "en": "In SaaS, Core stores the design draft and published revisions. The self-hosted tool can store design JSON and its previous revisions as files. Products and orders stay in Core."
+      },
+      "on_switch": {
+        "ru": "После публикации другого оформления покупатели перестанут видеть Studio Pro. Прежний дизайн остаётся в истории, а текущая публикация уже показывает выбранное оформление. Для возврата к платной версии требуется действующее право.",
+        "en": "Publishing a different design stops showing Studio Pro to customers. The old design stays in history and the current publication shows the selected appearance. Restoring the paid version requires an active right."
+      },
+      "on_expiry": {
+        "ru": "После окончания годового права до 14 дней показывается только уже опубликованный вариант, затем включается базовое оформление. Окончание обновлений бессрочной версии закрывает доступ к новым версиям. Подтверждённый возврат основного права прекращает показ.",
+        "en": "After annual rights end, only the previously published design may remain visible for up to 14 days. The standard design then takes over. The end of updates closes access to new releases for a perpetual license. A confirmed refund of the main entitlement ends display."
+      },
+      "retention": {
+        "ru": "Смена витрины и окончание подписки сами по себе не удаляют сохранённые версии и черновик Core. Удалением локальных файлов распоряжается оператор своего сервера. Срок удаления при закрытии магазина или хостинга зависит от их условий и здесь неизвестен.",
+        "en": "Switching the storefront or ending the subscription does not itself delete saved Core revisions or the draft. The self-hosted operator controls deletion of local files. The deletion deadline after closing the store or hosting is unknown here."
+      },
+      "export_instructions": {
+        "ru": "До смены или окончания доступа скачайте из Студии JSON черновика и опубликованного дизайна отдельными файлами, пока они доступны. Если кнопки ещё нет, вручную скопируйте JSON выбранного дизайна из задания Студии, по умолчанию это черновик. На своём сервере скопируйте нужные файлы дизайна. Скачивание и копирование не включают историю, изображения или данные магазина.",
+        "en": "Before switching or losing access, download the draft and published design as separate JSON files in Studio while they are available. If the button is unavailable, manually copy the selected design JSON from the Studio task, which uses the draft by default. On your own server, copy the design files you need. Downloads and copying omit history, images and store data."
+      }
+    },
+    {
+      "id": "independent-demo",
+      "version": "1.0.0",
+      "saas": false,
+      "self_hosted": true,
+      "ai_ready": false,
+      "verified": false,
+      "storage": "external",
+      "additional_data": {
+        "ru": "Forma создаёт статические страницы и копии выбранных общедоступных обложек в отдельном каталоге. Продажи и заказы остаются в основном магазине.",
+        "en": "Forma creates static pages and copies of selected public cover images in a separate directory. Checkout and orders stay in the main store."
+      },
+      "on_switch": {
+        "ru": "Смена оформления в Core не выключает отдельно размещённые страницы Forma. Они могут показывать устаревшие копии, пока оператор своего хостинга не обновит, не снимет с публикации или не удалит их.",
+        "en": "Changing Core appearance does not unpublish the separately hosted Forma pages. They may show old copies until the hosting operator updates, unpublishes or deletes them."
+      },
+      "on_expiry": {
+        "ru": "У демо нет подписки и автоматического снятия с публикации. Доступность статических страниц зависит от хостинга. Ссылки на основной магазин могут перестать работать.",
+        "en": "The demo has no subscription or automatic unpublishing. Static page availability depends on hosting. Links to the main store may stop working."
+      },
+      "retention": {
+        "ru": "За файлы отвечает владелец или оператор хостинга. Автоматического удаления из Core нет. Срок хранения и удаления у внешнего хостинга неизвестен.",
+        "en": "The owner or hosting operator manages the files. Core does not delete them automatically. The external hosting retention and deletion schedule is unknown."
+      },
+      "export_instructions": {
+        "ru": "До удаления или потери доступа к хостингу скопируйте каталог, который создала Forma, вместе с разрешёнными изображениями. Каталог содержит статические файлы и не выгружает данные магазина.",
+        "en": "Before deletion or loss of hosting access, copy the directory Forma generated together with the authorized images. The directory contains static files and provides no store data export."
+      }
+    }
+  ]
+}
