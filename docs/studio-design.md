@@ -79,3 +79,56 @@ needs 0092. Keep the Studio flags disabled during rollout until the schema and t
 are ready. To run a previous Core release with existing Studio history, stop new Studio operations and retain the
 database at 0092. Keep legacy demo entitlements disabled during that rollback. An Alembic downgrade with Studio records
 is blocked to preserve history. Restore PostgreSQL and its roles together using the existing logical backup.
+
+## Outbound verification on a self-hosted installation
+
+The on-prem delivery profile is opt-in. It uses PostgreSQL at Core's existing migration head,
+the same pinned publisher key and release description, and a separate client certificate for
+one shop, assignment and exact release. Set the following in the Core and worker processes.
+Give Beat the same enable flag. Mount the credentials outside the checkout with read access
+for the processes that use them.
+
+| Setting | Required value |
+|---|---|
+| `INTEGRATION_ACCESS_MODE`, `STUDIO_DESIGN_ENABLED`, `STUDIO_RELEASE_ENABLED` | `on-prem`, `1`, `1` |
+| `STUDIO_RELEASE_INSTALLATION_ID`, `STUDIO_RELEASE_SERVICE_ID` | Installation UUIDv4 and independently registered service ID |
+| `STUDIO_RELEASE_PUBLIC_KEY_FILE`, `STUDIO_RELEASE_PINS_FILE` | Absolute paths to publisher key and reviewed release pins |
+| `STUDIO_RELEASE_MTLS_ENABLED` | `1` enables outbound delivery and closes manual decision imports |
+| `STUDIO_RELEASE_MTLS_ORIGIN` | Trusted HTTPS origin with the expected certificate hostname |
+| `STUDIO_RELEASE_MTLS_CA_FILE`, `STUDIO_RELEASE_MTLS_CERT_FILE`, `STUDIO_RELEASE_MTLS_KEY_FILE` | Absolute paths to the Hub trust root, installation certificate and private key. Keep the key mode at `0600` or stricter |
+| `STUDIO_RELEASE_MTLS_SHOP_ID`, `STUDIO_RELEASE_MTLS_ASSIGNMENT_ID`, `STUDIO_RELEASE_MTLS_VERSION` | Exact shop ID, captured assignment UUID, and pinned storefront version without a `v` prefix |
+| `STUDIO_RELEASE_MTLS_OWNER_REF_KEY` | Separate stable 32-byte random key in lowercase hex |
+
+The owner starts the request in the cabinet. A trusted operator binds the assignment and release
+to the installation's exact client certificate. The owner confirms from the same unexpired Core
+session after binding the purchase. Core sends the existing enrollment request as canonical JSON
+to `POST /v1/studio-release/enroll`. The cabinet confirms only after Core verifies the signed
+result and checks the owner session again. To use a different assignment or release, provision a
+separate reviewed slot and update the configuration. This profile polls one slot per Core worker
+configuration.
+
+Beat schedules a read every 30 seconds. Core sends `GET /v1/studio-release/decision.signed`
+with no request body. Each request carries a fresh `X-1sell-Studio-Witness` header formed from the
+exact local scope, confirmed owner revision and current publication when applicable. The header
+is bound to the exact client certificate at the Hub. Its one-use nonce and 15-second lifetime
+limit replay. Requests have a four-second total network deadline and never follow redirects.
+The issuer's signed decision must also match the installation, shop, assignment, publisher and
+release. Core rechecks local scope and publication after the network call. The stored sequence
+survives worker and web application restarts.
+
+A fresh mutation grant is required before publication. Until a new publication receives a
+matching display decision, customers see the standard layout. A transport outage keeps the last
+valid signed display bound, up to 24 hours and the display deadline. Refusals and signed
+revocations restore the standard layout while retaining the stored design. The outage never
+grants new publishing rights.
+
+The Hub accepts proof from the enrolled Core installation. Its trust depends on the local
+administrator protecting the installation certificate, private key, owner-reference key and
+database. Control of that host is part of the trust placed in the enrolled installation.
+The Hub still independently verifies the purchase and release. Keep all credentials and
+documents out of proxy logs and browser responses.
+
+The scheduled client needs outbound access only. Leave `STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN`
+unset during normal operation. An isolated rehearsal can set a dedicated local Bearer to call
+`POST /internal/v1/extensions/onprem-release-owner-check` from loopback for the configured
+assignment. Keep Core's internal routes off the public ingress.

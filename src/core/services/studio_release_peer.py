@@ -143,8 +143,8 @@ class Target:
 
 
 def target_for(session, tenant_id: str, trust: licenses.Trust, *, version: str | None = None,
-               published: bool = False) -> Target | None:
-    assignment_id = publication_version = None
+               published: bool = False, assignment_id: licenses.UUID | None = None) -> Target | None:
+    publication_version = None
     if published:
         row = session.execute(text("""
             SELECT a.published_version, d.assignment_id, d.release_id, d.release_sha256, t.storefront_version
@@ -153,7 +153,7 @@ def target_for(session, tenant_id: str, trust: licenses.Trust, *, version: str |
             JOIN storefront_appearance_templates AS t ON t.tenant_id=a.tenant_id AND t.version=a.published_version
             WHERE a.tenant_id=:tenant AND t.storefront_id='studio-pro' AND NOT t.is_draft
         """), {"tenant": tenant_id}).one_or_none()
-        if row is None:
+        if row is None or (assignment_id is not None and row.assignment_id != assignment_id):
             return None
         version, assignment_id, publication_version = row.storefront_version, row.assignment_id, row.published_version
     pin = trust.pin(version)

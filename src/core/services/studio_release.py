@@ -332,7 +332,8 @@ def decision_for(session, tenant_id: str, trust: Trust, pin: Pin, *, assignment_
         return None
 
 
-def ingest(session, tenant_id: str, trust: Trust, scope: Scope, pin: Pin, document: str) -> Decision:
+def ingest(session, tenant_id: str, trust: Trust, scope: Scope, pin: Pin, document: str, *,
+           terminal_revocation: bool = False) -> Decision:
     assignment = read_assignment(session, tenant_id, scope.assignment_id, lock=True)
     owner = current_owner(session, tenant_id, lock=True)
     if (
@@ -352,6 +353,8 @@ def ingest(session, tenant_id: str, trust: Trust, scope: Scope, pin: Pin, docume
         if previous.document == document:
             return decision
         previous_decision = trust.verify(previous.document, scope, pin, now=wire.now())
+        if terminal_revocation and previous_decision.status == "revoked" and decision.status != "revoked":
+            raise StudioReleaseError("studio_release_observation_stale")
         if decision.sequence <= previous.sequence or decision.checked_at < previous_decision.checked_at:
             raise StudioReleaseError("studio_release_observation_stale")
     session.execute(text("""
@@ -408,6 +411,7 @@ def request_for_operator(session, tenant_id: str, assignment_id: UUID) -> Enroll
 
 def _operator_command(args, document: str | None):
     from .seller_memberships import lock_active_shop
+    from .studio_release_onprem import enabled as delivery_enabled
 
     trust = trust_configuration()
     if trust is None:
@@ -422,6 +426,8 @@ def _operator_command(args, document: str | None):
         pin = trust.pin(args.version)
         if pin is None:
             raise StudioReleaseError("studio_release_unavailable")
+        if delivery_enabled():
+            raise StudioReleaseError("studio_release_delivery_required")
         _, request = active_request(session, args.shop, args.assignment)
         decision = ingest(session, args.shop, trust, request.scope, pin, document)
         return {"status": decision.status, "sequence": decision.sequence}

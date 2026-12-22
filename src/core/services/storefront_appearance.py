@@ -169,7 +169,7 @@ def read_published(session, tenant_id: str, *, studio_grant=None) -> PublicAppea
     if settings.storefront_id == "studio-pro":
         publication = studio_design.read_publication(session, tenant_id, row["version"])
         if publication is not None:
-            document = studio_design.published_design(session, tenant_id, publication, settings.storefront_version)
+            document = studio_design.published_design(session, tenant_id, publication, settings.storefront_version, row["version"])
             if document is not None:
                 return StudioPublicAppearance(version=row["version"], settings=settings,
                                               layout="editorial", studio_design=document)

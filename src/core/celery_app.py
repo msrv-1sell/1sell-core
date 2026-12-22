@@ -20,6 +20,7 @@ celery_app = Celery(
         "src.core.tasks.media",
         "src.core.tasks.email",
         "src.core.tasks.hosting",
+        "src.core.tasks.studio_release",
     ]
 )
 
@@ -74,4 +75,11 @@ celery_app.conf.beat_schedule = {
         "schedule": crontab(minute="*"),  # Каждую минуту для быстрой доставки OTP
     },
 }
+
+if os.getenv("STUDIO_RELEASE_MTLS_ENABLED") == "1":
+    celery_app.conf.beat_schedule["studio-onprem-release"] = {
+        "task": "src.core.tasks.studio_release.refresh_onprem_release",
+        "schedule": 30.0,
+        "options": {"expires": 25},
+    }
 

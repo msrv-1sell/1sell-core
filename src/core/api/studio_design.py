@@ -18,6 +18,7 @@ from ..services import assistant_model, hosting
 from ..services import seller_agent as agent, seller_memberships as sellers, studio_design as design
 from ..services import storefront_appearance as appearance, storefront_catalog as catalog
 from ..services import studio_release as licenses
+from ..services import studio_release_onprem as delivery
 from ..services import studio_release_peer as peer
 from ..services.saas_legal import require_store_policy
 from .saas_extension_enrollment import OwnerToken
@@ -166,12 +167,12 @@ def confirm_license(tenant_id: TenantId, token: OwnerToken, body: LicenseConfirm
         pin = trust.pin()
         if assignment.confirmed_at is not None:
             return design.state(session, tenant_id, is_owner=True)
-        if not peer.enabled():
+        if not (peer.enabled() or delivery.enabled()):
             return _complete_license(session, tenant_id, request, trust, pin)
         licenses.mark_registered(session, tenant_id, body.assignment_id)
 
     try:
-        document = remote.enroll(request, pin)
+        document = delivery.enroll(request, pin) if delivery.enabled() else remote.enroll(request, pin)
     except peer.PeerUnavailable:
         raise sellers.seller_error(503, "studio_release_verifier_unavailable") from None
     except peer.PeerRefused:
@@ -204,6 +205,13 @@ def _license_request(session, tenant_id, token, body):
 
 
 def _complete_license(session, tenant_id, request, trust, pin):
+    if delivery.enabled():
+        try:
+            shop, assignment, configured_pin = delivery.slot(trust)
+        except (ValueError, KeyError):
+            raise sellers.seller_error(409, "studio_release_not_verified") from None
+        if (shop, assignment, configured_pin) != (tenant_id, request.scope.assignment_id, pin):
+            raise sellers.seller_error(409, "studio_release_not_verified")
     decision = licenses.decision_for(session, tenant_id, trust, pin,
                                     assignment_id=request.scope.assignment_id, confirmed_only=False)
     if decision is None or not decision.allows("publish", now=licenses.wire.now()):
@@ -367,7 +375,7 @@ def _publish_grant(session, tenant_id: str, principal: Principal, version: str |
         raise sellers.seller_error(403, "studio_owner_confirmation_required")
     trust = licenses.trust_configuration()
     pin = trust.pin(version) if trust else None
-    if peer.enabled() and (online is None or online.pin != pin):
+    if (peer.enabled() or delivery.enabled()) and (online is None or online.pin != pin):
         raise sellers.seller_error(409, "studio_release_request_changed")
     assignment = online.scope.assignment_id if online else None
     decision = licenses.decision_for(session, tenant_id, trust, pin, assignment_id=assignment) if pin else None
@@ -386,7 +394,7 @@ def _publish_design(session, tenant_id, principal, settings, pin, decision, docu
 
 
 def _fresh_publication_grant(tenant_id, token, body):
-    if not peer.enabled():
+    if not (peer.enabled() or delivery.enabled()):
         return None
     with session_scope(tenant_id=tenant_id) as session:
         _actor(session, tenant_id, token, "appearance.publish")
@@ -406,6 +414,17 @@ def _fresh_publication_grant(tenant_id, token, body):
         trust = licenses.trust_configuration()
         remote = peer.configured(trust)
         target = peer.target_for(session, tenant_id, trust, version=version) if remote else None
+    if delivery.enabled():
+        try:
+            decision = delivery.refresh(tenant_id, version=version)
+        except peer.PeerUnavailable:
+            raise sellers.seller_error(503, "studio_release_verifier_unavailable") from None
+        except licenses._BAD_INPUT:
+            raise sellers.seller_error(422, "appearance_storefront_unavailable") from None
+        pin = trust.pin(version) if trust else None
+        if pin is None or not decision.allows("publish", now=licenses.wire.now()):
+            raise sellers.seller_error(422, "appearance_storefront_unavailable")
+        return peer.Target(decision.scope, pin)
     if target is None:
         raise sellers.seller_error(422, "appearance_storefront_unavailable")
     try:
@@ -434,7 +453,7 @@ def publish(tenant_id: TenantId, token: OwnerToken, body: PublishChange):
         pin, decision = _publish_grant(session, tenant_id, principal, online=online)
         _publish_design(session, tenant_id, principal, current.published or appearance.Appearance(), pin, decision, draft.design)
         result = design.state(session, tenant_id, is_owner=True)
-    if online:
+    if online and peer.enabled():
         peer.refresh(tenant_id, published=True, immediate=True)
     return result
 
@@ -466,6 +485,6 @@ def restore(tenant_id: TenantId, token: OwnerToken, body: RestoreChange):
         return design.state(session, tenant_id, is_owner=True)
 
     result = catalog.with_studio_grant(tenant_id, operation)
-    if online:
+    if online and peer.enabled():
         peer.refresh(tenant_id, published=True, immediate=True)
     return result

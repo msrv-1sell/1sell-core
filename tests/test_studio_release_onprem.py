@@ -1,0 +1,307 @@
+import base64
+import json
+import ssl
+import subprocess
+from argparse import Namespace
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
+from time import monotonic, sleep
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from test_saas_connector_ownership import owners
+from test_seller_memberships import seller_shops
+from test_studio_design import (
+    PUBLIC,
+    ROOT,
+    draft,
+    owner_headers,
+    publication,
+    signed,
+    studio,
+)
+
+from src.core import db
+from src.core.app import create_app
+from src.core.services import storefront_appearance as appearance
+from src.core.services import studio_design
+from src.core.services import studio_release as licenses
+from src.core.services import studio_release_onprem as delivery
+from src.core.tasks.studio_release import refresh_onprem_release
+
+LOCAL = "/internal/v1/extensions/onprem-release-owner-check"
+CREDENTIAL = "synthetic-local-studio-witness-0000"
+
+
+@pytest.fixture
+def feed(studio, monkeypatch, tmp_path):
+    studio.clock.now = datetime.now(timezone.utc)
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_INSTALLATION_ID", str(uuid4()))
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_OWNER_REF_KEY", "a" * 64)
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN", CREDENTIAL)
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_SHOP_ID", studio.shops[0])
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_VERSION", studio.pin["version"])
+
+    def pem(name, *args):
+        cert, key = tmp_path / (name + ".crt"), tmp_path / (name + ".key")
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", f"/CN={name}", "-keyout", str(key), "-out", str(cert), *args],
+                       check=True, capture_output=True)
+        return cert, key
+
+    ca, server_key = pem("127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1")
+    client_cert, client_key = pem("recipient")
+    foreign_cert, foreign_key = pem("other")
+    clients = tmp_path / "clients.pem"
+    clients.write_bytes(client_cert.read_bytes() + foreign_cert.read_bytes())
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_CA_FILE", str(ca))
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_CERT_FILE", str(client_cert))
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_KEY_FILE", str(client_key))
+    expected = ssl.PEM_cert_to_DER_cert(client_cert.read_text())
+    state = {"status": 200, "sequence": 1, "seen": [], "nonce": set(), "decision": "confirmed",
+             "replay": None, "foreign": (foreign_cert, foreign_key), "during": None}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_GET(self):
+            assert self.path == delivery.DECISION_PATH
+            assert "Content-Length" not in self.headers
+            self.respond()
+
+        def do_POST(self):
+            assert self.path == delivery.ENROLLMENT_PATH
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            assert raw == licenses.wire.canonical_json(json.loads(raw))
+            self.respond(raw)
+
+        def respond(self, raw=None):
+            assert db._engine.pool.checkedout() == 0 and "Authorization" not in self.headers
+            if self.connection.getpeercert(binary_form=True) != expected:
+                self.send_response(404)
+                self.end_headers()
+                return
+            envelope, = self.headers.get_all(delivery.WITNESS_HEADER)
+            envelope = json.loads(base64.urlsafe_b64decode(envelope + "=" * (-len(envelope) % 4)))
+            nonce, request, witness = envelope["nonce"], envelope["request"], envelope["witness"]
+            assert envelope["schema"] == "onesell.studio-owner-witness.v1"
+            assert len(nonce) == 64 and nonce not in state["nonce"]
+            state["nonce"].add(nonce)
+            assert request["scope"] == witness["scope"] and request["publication_version"] == witness["publication_version"]
+            if raw is not None:
+                saved = licenses.EnrollmentRequest.model_validate_json(raw)
+                assert request["purpose"] == "enrollment"
+                assert request["request_sha256"] == licenses.request_digest(saved)
+            assert witness["published"] == (request["purpose"] == "publication")
+            assert request["scope"]["store_id"] == studio.shops[0]
+            assert request["scope"]["installation_id"] == str(
+                licenses.trust_configuration().installation_id)
+            state["seen"].append(envelope)
+            if state["during"]:
+                state["during"]()
+            self.send_response(state["status"])
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "private, no-store")
+            self.end_headers()
+            if state["status"] == 200:
+                state["sequence"] += 1
+                status = state["decision"]
+                document = state["replay"] or signed(
+                    studio, request["scope"], sequence=state["sequence"], status=status,
+                    display=witness["published"] and status == "confirmed", term=False,
+                )
+                state["last"] = document
+                response = json.dumps({"document": document}).encode()
+                if not state.get("slow"):
+                    self.wfile.write(response)
+                    return
+                try:
+                    for part in range(0, len(response), 256):
+                        self.wfile.write(response[part:part + 256])
+                        self.wfile.flush()
+                        sleep(0.12)
+                except OSError:
+                    pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(ca, server_key)
+        tls.load_verify_locations(clients)
+        tls.verify_mode = ssl.CERT_REQUIRED
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        monkeypatch.setenv("STUDIO_RELEASE_MTLS_ORIGIN", f"https://127.0.0.1:{server.server_port}")
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield state
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def prepare(studio, monkeypatch):
+    first = studio.shops[0]
+    route = ROOT.format(first)
+    started = studio.client.post(route + "/license/start", headers=owner_headers(studio))
+    assert started.status_code == 201, started.text
+    assignment = licenses.wire.canonical_uuid(started.json()["assignment_id"])
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_ASSIGNMENT_ID", str(assignment))
+    exported = licenses._operator_command(Namespace(command="request", shop=first, assignment=assignment), None)
+    request = licenses.EnrollmentRequest.model_validate_json(licenses.wire.canonical_json(exported["request"]))
+    return route, request, exported["request_sha256"]
+
+
+def confirm(studio, route, request):
+    scope = request.scope.model_dump(mode="json")
+    result = studio.client.post(route + "/license/confirm", headers=owner_headers(studio),
+                                json={"assignment_id": scope["assignment_id"]})
+    assert result.status_code == 200, result.text
+
+
+def test_onprem_mtls_preserves_scope_restart_expiry_and_revocation(studio, feed, monkeypatch):
+    route, request, _ = prepare(studio, monkeypatch)
+    confirm(studio, route, request)
+    first, second = studio.shops
+    authoring = studio_design.initial_design(studio.product_ids[:1])
+    revision = draft(studio, first, authoring).json()["draft_version"]
+    public = {"X-Tenant-Id": first}
+    assert refresh_onprem_release() == "confirmed"
+    assert feed["seen"][-1]["request"]["purpose"] == "runtime"
+    with pytest.raises(licenses.StudioReleaseError):
+        delivery.refresh(second)
+    state = publication(studio, first, revision)
+    assert studio.client.get(PUBLIC, headers=public).json()["layout"] == "standard"
+    studio.clock.now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert refresh_onprem_release() == "confirmed"
+    assert feed["seen"][-1]["witness"]["publication_version"] == state["published_version"]
+    reloaded = TestClient(create_app())
+    assert reloaded.get(PUBLIC, headers=public).json()["studio_design"] == authoring
+    assert "studio_design" not in reloaded.get(PUBLIC, headers={"X-Tenant-Id": second}).json()
+
+    last = feed["last"]
+    old_cert, old_key = delivery.os.environ["STUDIO_RELEASE_MTLS_CERT_FILE"], delivery.os.environ["STUDIO_RELEASE_MTLS_KEY_FILE"]
+    foreign_cert, foreign_key = feed["foreign"]
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_CERT_FILE", str(foreign_cert))
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_KEY_FILE", str(foreign_key))
+    assert refresh_onprem_release() == "unavailable"
+    assert reloaded.get(PUBLIC, headers=public).json()["layout"] == "standard"
+
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_CERT_FILE", old_cert)
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_KEY_FILE", old_key)
+    studio.clock.now += timedelta(seconds=1)
+    feed["replay"] = last
+    assert refresh_onprem_release() == "unavailable"
+    feed["replay"] = None
+    studio.clock.now += timedelta(seconds=1)
+    assert refresh_onprem_release() == "confirmed"
+    feed["status"] = 503
+    assert refresh_onprem_release() == "unavailable"
+    assert reloaded.get(PUBLIC, headers=public).json()["studio_design"] == authoring
+    publication(studio, first, revision, state["published_version"], status=503)
+    studio.clock.now += timedelta(days=1, seconds=1)
+    assert reloaded.get(PUBLIC, headers=public).json()["layout"] == "standard"
+    feed.update(status=200, decision="revoked")
+    assert refresh_onprem_release() == "revoked"
+    studio.clock.now += timedelta(seconds=1)
+    feed["decision"] = "confirmed"
+    assert refresh_onprem_release() == "unavailable"
+    assert reloaded.get(PUBLIC, headers=public).json()["layout"] == "standard"
+    current = studio.client.get(route, headers=owner_headers(studio)).json()
+    assert current["published_version"] == state["published_version"]
+
+
+def test_onprem_witness_checks_original_session_and_fences_owner_race(studio, feed, monkeypatch):
+    route, request, digest = prepare(studio, monkeypatch)
+    first = studio.shops[0]
+    scope = request.scope.model_dump(mode="json")
+    request_data = {"scope": scope, "purpose": "enrollment", "request_sha256": digest,
+                    "release_id": studio.pin["release_id"], "asset_sha256": studio.pin["sha256"],
+                    "publication_version": None}
+    local = TestClient(studio.client.app, client=("127.0.0.1", 51940))
+    internal = {"Authorization": "Bearer " + CREDENTIAL}
+    assert studio.client.post(LOCAL, headers=internal, json=request_data).status_code == 404
+    assert local.post(LOCAL, headers=owner_headers(studio), json=request_data).status_code == 401
+    assert local.post(LOCAL, headers=internal, json=request_data).status_code == 200
+    assert local.post(LOCAL, headers=internal, json={**request_data, "request_sha256": "0"*64}).status_code == 404
+    assert local.post(LOCAL, headers=internal, json={**request_data, "scope": {
+        **scope, "installation_id": str(uuid4()),
+    }}).status_code == 404
+    before = studio.clock.now
+    studio.clock.now = licenses.wire.timestamp(request.expires_at)
+    assert local.post(LOCAL, headers=internal, json=request_data).status_code == 410
+    studio.clock.now = before
+    confirm(studio, route, request)
+
+    def transfer():
+        owner = studio.accounts["owner_a"][1]
+        replacement = studio.accounts["owner_b"][1]
+        with db._engine.begin() as conn:
+            conn.execute(text("UPDATE seller_memberships SET user_id=:new WHERE tenant_id=:shop AND user_id=:old"),
+                         {"shop": first, "old": owner, "new": replacement})
+
+    count = len(feed["seen"])
+    feed["during"] = transfer
+    assert refresh_onprem_release() == "unavailable"
+    assert len(feed["seen"]) == count + 1
+    assert refresh_onprem_release() == "unavailable"
+    assert len(feed["seen"]) == count + 1
+    assert local.post(LOCAL, headers=internal, json=request_data).status_code == 409
+
+
+def test_onprem_confirmation_revalidates_buyer_session_after_network(studio, feed, monkeypatch):
+    route, request, _ = prepare(studio, monkeypatch)
+    first = studio.shops[0]
+    owner = studio.accounts["owner_a"][1]
+
+    def logout():
+        with db._engine.begin() as conn:
+            conn.execute(text("UPDATE access_tokens SET revoked_at=clock_timestamp() WHERE user_id=:user"), {"user": owner})
+
+    feed["during"] = logout
+    answer = studio.client.post(route + "/license/confirm", headers=owner_headers(studio),
+                                json={"assignment_id": str(request.scope.assignment_id)})
+    assert answer.status_code == 401
+    assert feed["seen"][-1]["request"]["purpose"] == "enrollment"
+    with db.session_scope(tenant_id=first) as session:
+        assert licenses.read_assignment(session, first, request.scope.assignment_id).confirmed_at is None
+        assert session.scalar(text("SELECT count(*) FROM storefront_studio_decisions WHERE tenant_id=:tenant"),
+                              {"tenant": first}) == 0
+
+
+def test_onprem_slow_response_and_concurrent_publication_do_not_install_decision(studio, feed, monkeypatch):
+    route, request, _ = prepare(studio, monkeypatch)
+    confirm(studio, route, request)
+    first = studio.shops[0]
+    design = studio_design.initial_design(studio.product_ids[:1])
+    revision = draft(studio, first, design).json()["draft_version"]
+    state = publication(studio, first, revision)
+    studio.clock.now = datetime.now(timezone.utc) + timedelta(seconds=1)
+    assert refresh_onprem_release() == "confirmed"
+    previous_sequence = feed["sequence"]
+    studio.clock.now += timedelta(seconds=1)
+
+    monkeypatch.setattr(delivery, "HTTP_DEADLINE", 0.35)
+    feed["slow"] = True
+    began = monotonic()
+    assert refresh_onprem_release() == "unavailable"
+    assert monotonic() - began < 1
+    feed["slow"] = False
+    monkeypatch.setattr(delivery, "HTTP_DEADLINE", 4)
+
+    def switch_to_standard():
+        with db.session_scope(tenant_id=first) as session:
+            appearance.configuration_lock(session, first)
+            appearance.publish_settings(session, first, studio.accounts["owner_a"][1], appearance.Appearance())
+
+    feed["during"] = switch_to_standard
+    assert refresh_onprem_release() == "unavailable"
+    with db.session_scope(tenant_id=first) as session:
+        assert appearance.read_state(session, first).published_version != state["published_version"]
+        assert session.scalar(text("SELECT sequence FROM storefront_studio_decisions WHERE tenant_id=:tenant"),
+                              {"tenant": first}) == previous_sequence

@@ -169,8 +169,8 @@ def save_publication(session, tenant_id: str, version: UUID, design: dict, decis
            "digest": decision.asset_sha256, "assignment": decision.scope.assignment_id, "release": decision.release_id})
 
 
-def published_design(session, tenant_id: str, publication, version: str) -> dict | None:
-    from . import studio_release_peer
+def published_design(session, tenant_id: str, publication, version: str, publication_version: UUID) -> dict | None:
+    from . import studio_release_onprem, studio_release_peer
 
     if not enabled() or not studio_release.schema_ready(session):
         return None
@@ -182,6 +182,9 @@ def published_design(session, tenant_id: str, publication, version: str) -> dict
         return None
     decision = studio_release.decision_for(session, tenant_id, trust, pin, assignment_id=publication.assignment_id)
     if decision and decision.allows("display", now=studio_release.wire.now()):
+        if (studio_release_onprem.enabled()
+                and not studio_release_onprem.can_display(session, tenant_id, publication_version, trust, decision)):
+            return None
         try:
             return validate(publication.design)
         except HTTPException:
