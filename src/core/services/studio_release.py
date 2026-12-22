@@ -294,6 +294,22 @@ def request_digest(request: EnrollmentRequest) -> str:
     return hashlib.sha256(wire.canonical_json(request.model_dump(mode="json", by_alias=True))).hexdigest()
 
 
+def live_onprem_request(session, tenant_id: str, user_id: int, revision: int):
+    """Find the still-live attempt while the caller holds the shop lock."""
+    row = session.execute(text("""
+        SELECT a.session_id, a.request
+        FROM storefront_studio_assignments AS a
+        JOIN access_tokens AS t ON t.id=a.session_id
+        WHERE a.tenant_id=:tenant AND a.owner_revision=:revision AND a.confirmed_at IS NULL
+          AND t.user_id=:user AND t.revoked_at IS NULL AND t.expires_at>:now
+          AND CAST(a.request->>'expires_at' AS timestamptz)>:now
+        ORDER BY a.assignment_id LIMIT 1
+    """), {"tenant": tenant_id, "user": user_id, "revision": revision, "now": wire.now()}).one_or_none()
+    if row is None:
+        return None
+    return row.session_id, EnrollmentRequest.model_validate_json(wire.canonical_json(row.request))
+
+
 def read_assignment(session, tenant_id: str, assignment_id: UUID, *, lock: bool = False):
     query = """
         SELECT request, session_id, registered, confirmed_at

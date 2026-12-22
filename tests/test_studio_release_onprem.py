@@ -3,6 +3,7 @@ import json
 import ssl
 import subprocess
 from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -82,7 +83,9 @@ def feed(studio, monkeypatch, tmp_path):
             self.respond(raw)
 
         def respond(self, raw=None):
-            assert db._engine.pool.checkedout() == 0 and "Authorization" not in self.headers
+            if not state.get("concurrent"):
+                assert db._engine.pool.checkedout() == 0
+            assert "Authorization" not in self.headers
             if self.connection.getpeercert(binary_form=True) != expected:
                 self.send_response(404)
                 self.end_headers()
@@ -99,17 +102,19 @@ def feed(studio, monkeypatch, tmp_path):
                 assert request["purpose"] == "enrollment"
                 assert request["request_sha256"] == licenses.request_digest(saved)
             assert witness["published"] == (request["purpose"] == "publication")
-            assert request["scope"]["store_id"] == studio.shops[0]
+            store = request["scope"]["store_id"]
+            assert store in state.get("allowed_stores", (studio.shops[0],))
             assert request["scope"]["installation_id"] == str(
                 licenses.trust_configuration().installation_id)
             state["seen"].append(envelope)
             if state["during"]:
                 state["during"]()
-            self.send_response(state["status"])
+            http_status = 503 if store == state.get("unavailable_store") else state["status"]
+            self.send_response(http_status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "private, no-store")
             self.end_headers()
-            if state["status"] == 200:
+            if http_status == 200:
                 state["sequence"] += 1
                 status = state["decision"]
                 document = state["replay"] or signed(
@@ -305,3 +310,95 @@ def test_onprem_slow_response_and_concurrent_publication_do_not_install_decision
         assert appearance.read_state(session, first).published_version != state["published_version"]
         assert session.scalar(text("SELECT sequence FROM storefront_studio_decisions WHERE tenant_id=:tenant"),
                               {"tenant": first}) == previous_sequence
+
+
+def test_registered_stores_create_and_refresh_independent_assignments(studio, feed, monkeypatch):
+    first, second = studio.shops
+    outside = "outside-" + uuid4().hex
+    owner = studio.accounts["owner_a"][1]
+    other = studio.accounts["owner_b"][1]
+    monkeypatch.delenv("STUDIO_RELEASE_MTLS_SHOP_ID")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES", json.dumps(studio.shops))
+    feed["allowed_stores"] = studio.shops
+    with db._engine.begin() as conn:
+        conn.execute(text("INSERT INTO tenants (id, name) VALUES (:shop, 'Test')"), {"shop": outside})
+        conn.execute(text("INSERT INTO seller_memberships (tenant_id, user_id, role) VALUES (:shop,:user,'owner')"),
+                     {"shop": outside, "user": owner})
+        conn.execute(text("UPDATE seller_memberships SET user_id=:new WHERE tenant_id=:shop AND user_id=:old"),
+                     {"shop": second, "old": other, "new": owner})
+    try:
+        actor = owner_headers(studio)
+
+        def start(shop, headers=actor):
+            return studio.client.post(ROOT.format(shop) + "/license/start", headers=headers)
+
+        def confirm_store(shop, assignment):
+            return studio.client.post(ROOT.format(shop) + "/license/confirm", headers=actor,
+                                      json={"assignment_id": assignment})
+
+        assert start(outside).status_code == 404
+        assert start(second, owner_headers(studio, "owner_b")).status_code == 403
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(start, (first, first)))
+        assert [outcome.status_code for outcome in outcomes] == [201, 201]
+        one = outcomes[0].json()
+        assert one == outcomes[1].json()
+        two = start(second).json()
+        assert two["assignment_id"] != one["assignment_id"]
+        assert confirm_store(second, one["assignment_id"]).status_code == 404
+        feed["concurrent"] = True
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(confirm_store, first, one["assignment_id"]) for _ in range(2)]
+            assert [future.result().status_code for future in futures] == [200, 200]
+        feed["concurrent"] = False
+        feed["unavailable_store"] = second
+        assert confirm_store(second, two["assignment_id"]).status_code == 503
+        assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
+        feed["unavailable_store"] = None
+        assert confirm_store(second, two["assignment_id"]).status_code == 200
+        assert len({record["witness"]["owner_ref"] for record in feed["seen"]}) == 1
+        assert refresh_onprem_release() == {"confirmed": 2}
+
+        for shop, product in zip(studio.shops, studio.product_ids):
+            saved = draft(studio, shop, studio_design.initial_design([product]))
+            publication(studio, shop, saved.json()["draft_version"])
+        studio.clock.now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        assert refresh_onprem_release() == {"confirmed": 2}
+        assert all(studio.client.get(PUBLIC, headers={"X-Tenant-Id": shop}).json()["layout"] == "editorial"
+                   for shop in studio.shops)
+        with db._engine.begin() as conn:
+            conn.execute(text("UPDATE seller_memberships SET user_id=:new WHERE tenant_id=:shop AND user_id=:old"),
+                         {"shop": second, "old": owner, "new": other})
+        assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
+        assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json()["layout"] == "editorial"
+        assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": second}).json()["layout"] == "standard"
+        feed["decision"] = "revoked"
+        studio.clock.now += timedelta(seconds=1)
+        assert refresh_onprem_release() == {"revoked": 1, "unavailable": 1}
+        assert all(studio.client.get(PUBLIC, headers={"X-Tenant-Id": shop}).json()["layout"] == "standard"
+                   for shop in studio.shops)
+
+        old = studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json()
+        replacement = start(first).json()
+        assert replacement["assignment_id"] != one["assignment_id"]
+        feed["decision"] = "confirmed"
+        studio.clock.now += timedelta(seconds=1)
+        assert confirm_store(first, replacement["assignment_id"]).status_code == 200
+        assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
+        assert feed["seen"][-1]["request"]["scope"]["assignment_id"] == replacement["assignment_id"]
+        assert feed["seen"][-1]["request"]["purpose"] == "runtime"
+        assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json() == old
+        current = studio.client.get(ROOT.format(first), headers=actor).json()
+        replacement_design = {**current["draft"], "accent": "#DD6633"}
+        revised = draft(studio, first, replacement_design, current["draft_version"]).json()["draft_version"]
+        apublished = publication(studio, first, revised, old["version"])
+        assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json()["layout"] == "standard"
+        studio.clock.now = max(studio.clock.now, datetime.now(timezone.utc)) + timedelta(seconds=1)
+        assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
+        shown = studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json()
+        assert shown["version"] == apublished["published_version"] and shown["studio_design"] == replacement_design
+    finally:
+        with db._engine.begin() as conn:
+            conn.execute(text("DELETE FROM seller_memberships WHERE tenant_id=:shop"), {"shop": outside})
+            conn.execute(text("DELETE FROM tenants WHERE id=:shop"), {"shop": outside})

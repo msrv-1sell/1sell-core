@@ -147,6 +147,8 @@ def _license_owner(session, tenant_id: str, token: str):
         raise sellers.seller_error(404, "studio_release_unavailable")
     if peer.enabled() and peer.configured(trust) is None:
         raise sellers.seller_error(503, "studio_release_verifier_unavailable")
+    if delivery.registered_mode() and delivery.configured(trust, tenant_id) is None:
+        raise sellers.seller_error(404, "studio_release_unavailable")
     return principal, owner, trust
 
 
@@ -154,7 +156,16 @@ def _license_owner(session, tenant_id: str, token: str):
 def start_license(tenant_id: TenantId, token: OwnerToken):
     with session_scope(tenant_id=tenant_id) as session:
         principal, owner, trust = _license_owner(session, tenant_id, token)
-        request = licenses.start_request(session, tenant_id, principal.session_id, owner.revision, trust)
+        pending = (licenses.live_onprem_request(session, tenant_id, principal.user_id, owner.revision)
+                   if delivery.registered_mode() else None)
+        if pending is None:
+            request = licenses.start_request(session, tenant_id, principal.session_id, owner.revision, trust)
+        else:
+            session_id, request = pending
+            if session_id != principal.session_id or (request.scope.profile, request.scope.service_id, request.scope.installation_id) != (
+                trust.profile, trust.service_id, trust.installation_id,
+            ):
+                raise sellers.seller_error(409, "studio_release_request_changed")
         return {"assignment_id": request.scope.assignment_id, "expires_at": request.expires_at,
                 "code": f"1sell-{request.scope.profile}:{licenses.request_digest(request)}"}
 
@@ -207,10 +218,10 @@ def _license_request(session, tenant_id, token, body):
 def _complete_license(session, tenant_id, request, trust, pin):
     if delivery.enabled():
         try:
-            shop, assignment, configured_pin = delivery.slot(trust)
+            shop, assignment, configured_pin = delivery.slot(trust, tenant_id)
         except (ValueError, KeyError):
             raise sellers.seller_error(409, "studio_release_not_verified") from None
-        if (shop, assignment, configured_pin) != (tenant_id, request.scope.assignment_id, pin):
+        if shop != tenant_id or assignment not in {None, request.scope.assignment_id} or configured_pin != pin:
             raise sellers.seller_error(409, "studio_release_not_verified")
     decision = licenses.decision_for(session, tenant_id, trust, pin,
                                     assignment_id=request.scope.assignment_id, confirmed_only=False)
@@ -377,6 +388,10 @@ def _publish_grant(session, tenant_id: str, principal: Principal, version: str |
     pin = trust.pin(version) if trust else None
     if (peer.enabled() or delivery.enabled()) and (online is None or online.pin != pin):
         raise sellers.seller_error(409, "studio_release_request_changed")
+    if delivery.registered_mode():
+        active = peer.target_for(session, tenant_id, trust, version=pin.storefront_version)
+        if active is None or active.scope != online.scope:
+            raise sellers.seller_error(409, "studio_release_request_changed")
     assignment = online.scope.assignment_id if online else None
     decision = licenses.decision_for(session, tenant_id, trust, pin, assignment_id=assignment) if pin else None
     if decision is None or not decision.allows("publish", now=licenses.wire.now()):

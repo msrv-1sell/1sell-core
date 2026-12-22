@@ -43,12 +43,11 @@ def onprem_release_owner_check(inbound: Request, body: peer.WitnessRequest):
     if len(supplied) != 1 or not supplied[0].isascii() or not compare_digest(supplied[0], "Bearer " + credential):
         return _error(401, "release_verifier_unauthorized")
     trust = licenses.trust_configuration() if studio_design.enabled() else None
-    remote = delivery.configured(trust)
+    remote = delivery.configured(trust, body.scope.store_id)
     if remote is None:
         return _error(404, "release_not_available")
-    if (body.scope.store_id, body.scope.assignment_id, body.release_id, body.asset_sha256) != (
-        remote.store_id, remote.assignment_id, remote.pin.release_id, remote.pin.sha256,
-    ):
+    if (body.scope.store_id != remote.store_id or remote.assignment_id not in {None, body.scope.assignment_id}
+            or (body.release_id, body.asset_sha256) != (remote.pin.release_id, remote.pin.sha256)):
         return _error(404, "release_not_available")
     return _witness(inbound, body, trust, remote, credential)
 

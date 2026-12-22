@@ -132,3 +132,24 @@ The scheduled client needs outbound access only. Leave `STUDIO_RELEASE_MTLS_LOCA
 unset during normal operation. An isolated rehearsal can set a dedicated local Bearer to call
 `POST /internal/v1/extensions/onprem-release-owner-check` from loopback for the configured
 assignment. Keep Core's internal routes off the public ingress.
+
+### Preregistered shops on an isolated installation
+
+The release verifier also has an opt-in rehearsal mode for shops approved before the owner
+starts enrollment. In the existing on-prem mTLS configuration, set
+`STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED=1` and
+`STUDIO_RELEASE_MTLS_REGISTERED_STORES` to a JSON array of one to four exact shop IDs.
+Leave `STUDIO_RELEASE_MTLS_SHOP_ID` and `STUDIO_RELEASE_MTLS_ASSIGNMENT_ID` unset.
+The installation, client certificate and current pinned release are shared by the listed shops.
+Register the same shop IDs and release at the Hub. Its preregistered installation mode is
+required for these requests.
+
+The owner starts and confirms each shop separately. Core generates and stores the assignment,
+reuses a still-active start request in the same session and keeps that session bound until
+confirmation. An open request in another live session cannot be taken over. The Hub verifies
+the purchase against each request and keeps the owner reference consistent for the same
+purchase on the installation. Beat checks the confirmed assignments of all configured shops,
+including when one is unavailable. A missing shop or a changed owner revision grants no rights.
+After a refund, a newly confirmed purchase can authorize a replacement publication. The old
+publication remains in history. Showing a replacement requires an explicit publication by
+the current owner and a fresh display decision for its new publication UUID.

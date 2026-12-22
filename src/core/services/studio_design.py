@@ -95,12 +95,17 @@ def read_publication(session, tenant_id: str, version: UUID | None):
 
 
 def state(session, tenant_id: str, *, is_owner: bool) -> dict:
-    from . import studio_release_peer
+    from . import studio_release_onprem, studio_release_peer
 
     current = appearance.read_state(session, tenant_id)
     draft = read_draft(session, tenant_id)
     published = read_publication(session, tenant_id, current.published_version)
     grant = studio_release.trust_configuration() if is_owner else None
+    if grant and studio_release_onprem.registered_mode():
+        try:
+            studio_release_onprem.slot(grant, tenant_id)
+        except (ValueError, KeyError):
+            grant = None
     requested_release = grant.pin() if grant else None
     decision = studio_release.decision_for(session, tenant_id, grant, requested_release) if requested_release else None
     return {
