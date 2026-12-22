@@ -237,6 +237,37 @@ def test_gates_peer_failures_partial_confirmation_and_lost_ownership(installatio
         assert session.scalar(text("SELECT count(*) FROM saas_connector_assignments")) == 0
 
 
+@pytest.mark.parametrize("changed", ["ownership", "session"])
+def test_start_withholds_code_if_owner_changes_after_hub_callback(installation, hub, monkeypatch, changed):
+    client, (shop, _), accounts, tokens, _ = installation
+    original_response = hub.respond
+
+    def register_then_change_owner(path, body):
+        assert path == peer.REGISTER
+        witness = client.post("/internal/v1/extensions/owner-check", headers=headers(CALLBACK_TOKEN), json={
+            "scope": body["scope"], "purpose": "register",
+        })
+        assert witness.status_code == 200
+        registered = original_response(path, body)
+        with db._engine.begin() as conn:
+            if changed == "ownership":
+                for actor in ("owner_b", "owner_a"):
+                    conn.execute(text("UPDATE seller_memberships SET user_id=:user WHERE tenant_id=:shop AND role='owner'"),
+                                 {"shop": shop, "user": accounts[actor][1]})
+            else:
+                conn.execute(text("UPDATE access_tokens SET revoked_at=clock_timestamp() WHERE user_id=:user"),
+                             {"user": accounts["owner_a"][1]})
+        return registered
+
+    monkeypatch.setattr(hub, "respond", register_then_change_owner)
+    denied = submit(client, shop, tokens["owner_a"], "start", product_id=PRODUCT)
+    assert denied.status_code == (409 if changed == "ownership" else 403)
+    _, suffix = next(iter(hub.registered.values()))
+    assert suffix not in denied.text and "1sell-saas-v1:" not in denied.text
+    with db.session_scope(tenant_id=shop) as session:
+        assert session.scalar(text("SELECT count(*) FROM saas_extension_enrollment_registered")) == 0
+
+
 @pytest.mark.parametrize("terminal", ["revoked", "expired"])
 def test_product_lookup_prefers_confirmed_assignment_to_newer_tabs(installation, hub, monkeypatch, terminal):
     client, (shop, _), accounts, tokens, _ = installation

@@ -58,6 +58,15 @@ def _enrollment_table(session):
         raise peer.EnrollmentError("extension_verifier_unavailable") from None
 
 
+def _lock_start_owner(session, checked: ownership.CurrentOwnerCheck, access_token: str) -> None:
+    tenant_id = checked.scope.tenant_id
+    if not session.scalar(text("SELECT enabled FROM tenants WHERE id=:tenant FOR NO KEY UPDATE"), {"tenant": tenant_id}):
+        raise ownership.OwnerCheckError("connector_owner_check_denied")
+    principal = ownership.current_owner(session, checked.scope, access_token=access_token, lock=True)
+    if (principal.user_id, principal.session_id) != checked._principal or principal.revision != checked.owner_revision:
+        raise ownership.OwnerCheckError("connector_owner_revision_changed")
+
+
 def start(tenant_id: str, product_id: peer.Product, access_token: str) -> dict:
     service = peer.verifier()
     checked = ownership.begin_owner_check(tenant_id, product_id, access_token=access_token)
@@ -69,11 +78,7 @@ def start(tenant_id: str, product_id: peer.Product, access_token: str) -> dict:
     )
     with session_scope(tenant_id=tenant_id) as session:
         table = _enrollment_table(session)
-        if not session.scalar(text("SELECT enabled FROM tenants WHERE id=:tenant FOR NO KEY UPDATE"), {"tenant": tenant_id}):
-            raise ownership.OwnerCheckError("connector_owner_check_denied")
-        principal = ownership.current_owner(session, checked.scope, access_token=access_token, lock=True)
-        if (principal.user_id, principal.session_id) != checked._principal or principal.revision != checked.owner_revision:
-            raise ownership.OwnerCheckError("connector_owner_revision_changed")
+        _lock_start_owner(session, checked, access_token)
         session.execute(insert(table).values(
             assignment_id=scope.assignment_id, tenant_id=tenant_id, scope=scope.model_dump(mode="json"),
             session_binding=_session_binding(access_token),
@@ -82,6 +87,10 @@ def start(tenant_id: str, product_id: peer.Product, access_token: str) -> dict:
     # On a transport failure the orphan cannot yield a code and expires with the request.
     service.register(scope)
     with session_scope(tenant_id=tenant_id) as session:
+        # Core must still recognize the original owner session after the Hub round trip.
+        _lock_start_owner(session, checked, access_token)
+        if peer.now() >= peer.timestamp(scope.expires_at):
+            raise peer.EnrollmentError("extension_enrollment_expired", 410)
         registered, = reflected_tables(session, _REGISTERED)
         session.execute(insert(registered).values(tenant_id=tenant_id, assignment_id=scope.assignment_id))
     return {"assignment_id": scope.assignment_id, "code": CODE_PREFIX + peer.enrollment_suffix(scope),
