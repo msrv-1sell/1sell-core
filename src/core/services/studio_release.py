@@ -297,7 +297,7 @@ def decision_for(session, tenant_id: str, trust: Trust, pin: Pin, *, assignment_
     if owner is None:
         return None
     query = """
-        SELECT a.assignment_id, a.request, d.document
+        SELECT a.assignment_id, a.request, d.document, d.peer_denied_at
         FROM storefront_studio_assignments AS a
         JOIN storefront_studio_decisions AS d USING (tenant_id, assignment_id)
         WHERE a.tenant_id=:tenant AND a.owner_revision=:revision AND d.release_id=:release AND a.registered
@@ -308,7 +308,7 @@ def decision_for(session, tenant_id: str, trust: Trust, pin: Pin, *, assignment_
     """
     row = session.execute(text(query), {"tenant": tenant_id, "revision": owner.revision, "release": pin.release_id,
                                       "assignment": assignment_id, "confirmed": confirmed_only}).one_or_none()
-    if row is None:
+    if row is None or row.peer_denied_at is not None:
         return None
     try:
         scope = EnrollmentRequest.model_validate_json(json.dumps(row.request)).scope
@@ -330,10 +330,12 @@ def ingest(session, tenant_id: str, trust: Trust, scope: Scope, pin: Pin, docume
     decision = trust.verify(document, scope, pin, now=wire.now())
     keys = {"tenant": tenant_id, "assignment": scope.assignment_id, "release": pin.release_id}
     previous = session.execute(text("""
-        SELECT sequence, document FROM storefront_studio_decisions
+        SELECT sequence, document, peer_denied_at FROM storefront_studio_decisions
         WHERE tenant_id=:tenant AND assignment_id=:assignment AND release_id=:release
     """), keys).one_or_none()
     if previous:
+        if previous.peer_denied_at is not None and wire.timestamp(decision.checked_at) <= previous.peer_denied_at:
+            raise StudioReleaseError("studio_release_observation_stale")
         if previous.document == document:
             return decision
         previous_decision = trust.verify(previous.document, scope, pin, now=wire.now())
@@ -343,12 +345,12 @@ def ingest(session, tenant_id: str, trust: Trust, scope: Scope, pin: Pin, docume
         INSERT INTO storefront_studio_decisions (tenant_id, assignment_id, release_id, sequence, document)
         VALUES (:tenant, :assignment, :release, :sequence, :document)
         ON CONFLICT (tenant_id, assignment_id, release_id) DO UPDATE
-        SET sequence=excluded.sequence, document=excluded.document
+        SET sequence=excluded.sequence, document=excluded.document, peer_denied_at=NULL
     """), {**keys, "sequence": decision.sequence, "document": document})
     return decision
 
 
-def active_request(session, tenant_id: str, assignment_id: UUID):
+def active_request(session, tenant_id: str, assignment_id: UUID, *, require_session: bool = False):
     assignment = read_assignment(session, tenant_id, assignment_id, lock=True)
     owner = current_owner(session, tenant_id, lock=True)
     if assignment is None or owner is None:
@@ -359,7 +361,7 @@ def active_request(session, tenant_id: str, assignment_id: UUID):
     ):
         raise StudioReleaseError("studio_release_scope_changed")
     instant = wire.now()
-    if assignment.confirmed_at is None and (
+    if (require_session or assignment.confirmed_at is None) and (
         wire.timestamp(request.expires_at) <= instant or not session.scalar(text("""
             SELECT true FROM access_tokens
             WHERE id=:session AND user_id=:owner AND revoked_at IS NULL AND expires_at>:now

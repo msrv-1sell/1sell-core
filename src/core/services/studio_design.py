@@ -95,6 +95,8 @@ def read_publication(session, tenant_id: str, version: UUID | None):
 
 
 def state(session, tenant_id: str, *, is_owner: bool) -> dict:
+    from . import studio_release_peer
+
     current = appearance.read_state(session, tenant_id)
     draft = read_draft(session, tenant_id)
     published = read_publication(session, tenant_id, current.published_version)
@@ -109,7 +111,9 @@ def state(session, tenant_id: str, *, is_owner: bool) -> dict:
         "history": current.history,
         "can_publish": bool(decision and decision.allows("publish", now=studio_release.wire.now())),
         "can_restore_standard": is_owner and current.published_version is not None,
-        "can_attach_license": grant is not None,
+        "can_attach_license": grant is not None and (
+            not studio_release_peer.enabled() or studio_release_peer.configured(grant) is not None
+        ),
         "license": decision.status_view() if decision else None,
     }
 
@@ -166,9 +170,13 @@ def save_publication(session, tenant_id: str, version: UUID, design: dict, decis
 
 
 def published_design(session, tenant_id: str, publication, version: str) -> dict | None:
+    from . import studio_release_peer
+
     if not enabled():
         return None
     trust = studio_release.trust_configuration()
+    if studio_release_peer.enabled() and studio_release_peer.configured(trust) is None:
+        return None
     pin = trust.pin(version) if trust else None
     if pin is None or pin.release_id != publication.release_id or pin.sha256 != publication.release_sha256:
         return None

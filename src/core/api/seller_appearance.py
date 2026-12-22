@@ -14,6 +14,7 @@ from ..mw.auth import SELLER_PREFIX
 from ..mw.tenant import get_tenant_id
 from ..services import seller_memberships as sellers, storefront_appearance as appearance
 from ..services import storefront_catalog as catalog
+from ..services import studio_design, studio_release_peer
 from .seller_memberships import SellerUser, TenantId
 from .seller_operations import store_catalog_photo
 
@@ -61,6 +62,8 @@ class StorefrontCatalog(TypedDict):
 def get_published(response: Response):
     response.headers["Cache-Control"] = "no-store"
     tenant_id = get_tenant_id()
+    if studio_design.enabled():
+        studio_release_peer.refresh(tenant_id, published=True)
     result = catalog.with_studio_grant(tenant_id, lambda session, grant: appearance.read_published(
         session, tenant_id, studio_grant=grant,
     ))
