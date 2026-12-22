@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, File, Form, Response, UploadFile
+from fastapi.responses import JSONResponse
 from typing_extensions import NotRequired, TypedDict
 
 from ..db import session_scope
@@ -60,9 +61,12 @@ class StorefrontCatalog(TypedDict):
 def get_published(response: Response):
     response.headers["Cache-Control"] = "no-store"
     tenant_id = get_tenant_id()
-    return catalog.with_studio_grant(tenant_id, lambda session, grant: appearance.read_published(
+    result = catalog.with_studio_grant(tenant_id, lambda session, grant: appearance.read_published(
         session, tenant_id, studio_grant=grant,
     ))
+    if isinstance(result, appearance.StudioPublicAppearance):
+        return JSONResponse(result.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
+    return result
 
 
 @router.get("", response_model=EditorState)

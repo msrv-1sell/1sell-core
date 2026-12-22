@@ -1,0 +1,45 @@
+# Studio Pro authoring and release rights
+
+Studio authoring uses the declarative `studio-design-v1` schema. Core verifies product references against the current shop and sends only identifiers, titles and safe same-shop media paths for preview. Agent changes are private drafts. The release package and its renderer are delivered separately.
+
+## Cabinet and agent API
+
+Use `/internal/v1/seller/shops/{tenant_id}/studio-design` with the shop's seller Bearer. An agent may use the existing seller MCP grant token with the `appearance_draft` block for authoring. Owner permissions and active sessions are checked on each action. The existing public OpenAPI snapshot stays at 0.1.45.
+
+| Operation | Input | Result |
+| --- | --- | --- |
+| `GET` | — | Draft, published design, their UUIDs, up to 20 history entries, `can_publish`, `can_restore_standard`, `can_attach_license`, and `license` |
+| `GET /products` | Optional `limit` from 1 to 50 | Same-shop preview products |
+| `GET /preview` | — | A safe preview using the draft, published design, or a starting design generated from the shop's products |
+| `POST /preview` | `{design}` | `{design,products}` without writes |
+| `POST /validate` | `{design}` or `{draft_version}` | `{valid:true}` and the draft UUID if supplied |
+| `POST /diff` | `{design}` | `{published_version,changes}` with named fields and before/after values |
+| `PUT /draft` | `{expected_draft_version,design}` | Current editor state. Use `null` for the first draft |
+| `POST /suggest` | `{text,expected_draft_version}` | `{design}` as a candidate. The owner needs the `appearance_draft` block and configured AI budget |
+| `POST /publish` | `{draft_version,expected_published_version,confirmed:true}` | Editor state after an atomic, explicitly confirmed publication |
+| `POST /restore` | `{target_version,expected_published_version,confirmed:true}` | Editor state after restoring to a new history entry. `target_version:null` switches to standard |
+| `POST /license/start` | — | `{assignment_id,code,expires_at}` for this shop and owner session |
+| `POST /license/confirm` | `{assignment_id}` | Current editor state after confirming a verified right in the original session |
+
+Publication and restore require a live owner session. An outdated draft or publication UUID returns 409. Invalid designs and unavailable products return 422 without echoing the submitted values. Compare designs by JSON values, as PostgreSQL can change object key order.
+
+The `license` object shows a positive or negative verified status, term or perpetual kind, allowed display and publication, version and separate UTC limits for access, display, updates and confirmation. A null license means the service has no verified decision for the selected release. Confirmed ownership of a shop and confirmation of payment are separate checks. One purchase can have separate verified assignments for several owned shops.
+
+The AI endpoint shares the ordinary shop budget and sends the owner's instruction and bounded operation rules. It matches a named collection locally by its Russian or English title. The cabinet should disclose usage before calling the endpoint. The candidate must go through the ordinary compare, preview, save and explicit publish steps.
+
+`GET /api/v1/meta/appearance` includes the validated `studio_design` object only for the current editorial publication with a verified release and permission to display. The response has the existing publication UUID and `settings.storefront_id` and `settings.storefront_version`. Disabled, changed ownership, revoked rights, mismatched versions and expired confirmation use the standard layout. The shop's content and publication history are retained. The renderer must also match its installed release and otherwise use the standard layout.
+
+## Trusted release inputs
+
+Set `STUDIO_DESIGN_ENABLED=1` for authoring and separately enable release verification with `STUDIO_RELEASE_ENABLED=1`. The latter requires an operator-assigned `STUDIO_RELEASE_SERVICE_ID`, absolute local paths in `STUDIO_RELEASE_PUBLIC_KEY_FILE` and `STUDIO_RELEASE_PINS_FILE`, and the installation UUIDv4 in `STUDIO_RELEASE_INSTALLATION_ID` for self-hosted mode. Use a separate pinned issuer public key from commercial release verification. Keep the files outside the checkout and give the Core process read access only.
+
+The pin file is JSON with `publisher_id`, `current_version` (the active renderer's numerical version) and a bounded `releases` array. Use the independent trusted release pin for each installed renderer. The pin contains `release_id`, `asset_id`, `version`, `name`, `size`, `sha256`, `commit_sha`, `published_at`, `asset_created_at`, `verified_at` and `available_at`. Only the operator's reviewed releases belong here. The pin identifies archive bytes verified by the installer and cannot be supplied by a shop request.
+
+In an isolated acceptance environment, the Core operator can export the pending `request` and its digest, deliver them directly to the trusted publisher, and import the publisher's signed decision. The buyer submits the code to GitSell for the indicated profile and the same seller session confirms the assignment. The signed decision covers the exact store, ownership revision, installation or SaaS instance, assignment and reviewed release.
+
+```sh
+python -m src.core.services.studio_release request SHOP_ID ASSIGNMENT_UUID
+python -m src.core.services.studio_release import-decision SHOP_ID ASSIGNMENT_UUID VERSION < /private/decision.signed
+```
+
+Record the display decision after Core commits the exact publication. A release-only publication decision may allow the write while the public endpoint still shows standard pending the signed display confirmation. Importing decisions is idempotent and newer checked sequences supersede earlier ones, including refusals. Display is bounded by the signed confirmation deadline and current owner revision. An expired decision never permits a new publication. Restore the databases and trusted pin state consistently before resuming the verifier. Migration 0091 refuses downgrade after new records exist.

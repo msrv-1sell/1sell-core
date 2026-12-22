@@ -51,6 +51,7 @@ def seller_shops(monkeypatch, setup_test_database):
             f"saas_extension_enrollment_registered, saas_studio_purchase_shops TO {runtime_role}"
         )
         conn.exec_driver_sql(f"GRANT SELECT ON api_keys TO {runtime_role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON storefront_studio_designs TO {runtime_role}")
         conn.exec_driver_sql(
             f"GRANT SELECT, INSERT, UPDATE, DELETE ON storefront_appearance, storefront_appearance_publications, "
             f"storefront_appearance_templates, connector_jobs TO {runtime_role}"

@@ -100,6 +100,10 @@ class PublicAppearance(BaseModel):
     layout: catalog.Layout = "standard"
 
 
+class StudioPublicAppearance(PublicAppearance):
+    studio_design: dict
+
+
 def configuration_lock(session, tenant_id: str) -> None:
     session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                     {"key": f"1sell:appearance:{tenant_id}"})
@@ -143,6 +147,8 @@ def read_state(session, tenant_id: str) -> AppearanceState:
 
 
 def read_published(session, tenant_id: str, *, studio_grant=None) -> PublicAppearance:
+    from . import studio_design
+
     row = session.execute(text("""
         SELECT p.version, p.settings, template.storefront_id, template.storefront_version
         FROM storefront_appearance AS a
@@ -155,6 +161,15 @@ def read_published(session, tenant_id: str, *, studio_grant=None) -> PublicAppea
     if row is None:
         return PublicAppearance()
     settings = _read_settings(row["settings"], row["storefront_id"], row["storefront_version"])
+    if settings.storefront_id == "studio-pro":
+        publication = studio_design.read_publication(session, tenant_id, row["version"])
+        if publication is not None:
+            document = studio_design.published_design(session, tenant_id, publication, settings.storefront_version)
+            if document is not None:
+                return StudioPublicAppearance(version=row["version"], settings=settings,
+                                              layout="editorial", studio_design=document)
+            settings = settings.model_copy(update={"storefront_id": None, "storefront_version": None})
+            return PublicAppearance(version=row["version"], settings=None if settings == Appearance() else settings)
     try:
         preset = catalog.selectable_preset(settings.storefront_id, settings.storefront_version, tenant_id=tenant_id,
                                            session=session, studio_grant=studio_grant)
@@ -240,7 +255,8 @@ def save_draft(session, tenant_id: str, change: DraftChange, *, studio_grant=Non
     return read_state(session, tenant_id)
 
 
-def _publish(session, tenant_id: str, user_id: int, settings: Appearance) -> AppearanceState:
+def publish_settings(session, tenant_id: str, user_id: int, settings: Appearance) -> AppearanceState:
+    """Append settings after the caller has locked and authorized the publication."""
     version = uuid4()
     session.execute(text("""
         INSERT INTO storefront_appearance_publications (tenant_id, version, settings, published_by)
@@ -249,7 +265,8 @@ def _publish(session, tenant_id: str, user_id: int, settings: Appearance) -> App
              "settings": settings.model_dump_json(exclude=TEMPLATE_FIELDS), "user": user_id})
     _save_template(session, tenant_id, version, settings, is_draft=False)
     session.execute(text("""
-        UPDATE storefront_appearance SET published_version = :version WHERE tenant_id = :tenant
+        INSERT INTO storefront_appearance (tenant_id, published_version) VALUES (:tenant, :version)
+        ON CONFLICT (tenant_id) DO UPDATE SET published_version = excluded.published_version
     """), {"tenant": tenant_id, "version": version})
     return read_state(session, tenant_id)
 
@@ -261,25 +278,33 @@ def publish_draft(session, tenant_id: str, user_id: int, command: PublishDraft, 
             or state.draft is None):
         raise seller_error(409, "appearance_version_changed")
     require_storefront(state.draft, tenant_id, session=session, studio_grant=studio_grant)
-    return state if state.published == state.draft else _publish(session, tenant_id, user_id, state.draft)
+    return state if state.published == state.draft else publish_settings(session, tenant_id, user_id, state.draft)
+
+
+def publication_settings(session, tenant_id: str, version: UUID) -> Appearance:
+    snapshot = session.execute(text("""
+            SELECT p.settings, template.storefront_id, template.storefront_version
+            FROM storefront_appearance_publications AS p
+            LEFT JOIN storefront_appearance_templates AS template
+              ON template.tenant_id = p.tenant_id AND template.version = p.version AND NOT template.is_draft
+            WHERE p.tenant_id = :tenant AND p.version = :version
+        """), {"tenant": tenant_id, "version": version}).one_or_none()
+    if snapshot is None:
+        raise seller_error(404, "appearance_version_not_found")
+    return _read_settings(*snapshot)
 
 
 def restore(session, tenant_id: str, user_id: int, command: RestoreAppearance, *, studio_grant=None) -> AppearanceState:
+    from . import studio_design
+
     configuration_lock(session, tenant_id)
     state = read_state(session, tenant_id)
     if state.published_version != command.expected_published_version:
         raise seller_error(409, "appearance_version_changed")
     settings = Appearance()
     if command.target_version is not None:
-        snapshot = session.execute(text("""
-            SELECT p.settings, template.storefront_id, template.storefront_version
-            FROM storefront_appearance_publications AS p
-            LEFT JOIN storefront_appearance_templates AS template
-              ON template.tenant_id = p.tenant_id AND template.version = p.version AND NOT template.is_draft
-            WHERE p.tenant_id = :tenant AND p.version = :version
-        """), {"tenant": tenant_id, "version": command.target_version}).one_or_none()
-        if snapshot is None:
-            raise seller_error(404, "appearance_version_not_found")
-        settings = _read_settings(*snapshot)
+        settings = publication_settings(session, tenant_id, command.target_version)
+        if settings.storefront_id == "studio-pro" and studio_design.read_publication(session, tenant_id, command.target_version):
+            raise seller_error(422, "appearance_storefront_unavailable")
     require_storefront(settings, tenant_id, session=session, studio_grant=studio_grant)
-    return state if command.target_version == state.published_version else _publish(session, tenant_id, user_id, settings)
+    return state if command.target_version == state.published_version else publish_settings(session, tenant_id, user_id, settings)

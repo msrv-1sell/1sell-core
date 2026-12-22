@@ -190,6 +190,8 @@ def create_app() -> FastAPI:
     from .api.seller_appearance import public_router as public_appearance_router, router as seller_appearance_router
     app.include_router(seller_appearance_router)
     app.include_router(public_appearance_router, prefix="/api/v1")
+    from .api.studio_design import router as studio_design_router
+    app.include_router(studio_design_router)
     app.router.routes.append(Route("/mcp", mcp_endpoint))
     app.router.routes.append(Route(STOREFRONT_MCP_PATH, storefront_endpoint))
 

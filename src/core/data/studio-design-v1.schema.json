@@ -1,0 +1,266 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "studio-design-v1"
+    },
+    "preset": {
+      "type": "string",
+      "enum": [
+        "outdoor",
+        "home",
+        "apparel"
+      ]
+    },
+    "typography": {
+      "type": "string",
+      "enum": [
+        "editorial",
+        "modern"
+      ]
+    },
+    "motion": {
+      "type": "string",
+      "enum": [
+        "subtle",
+        "quiet"
+      ]
+    },
+    "accent": {
+      "type": "string",
+      "pattern": "^#[0-9a-fA-F]{6}$(?![\\s\\S])"
+    },
+    "hero": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "object",
+          "properties": {
+            "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 88,
+              "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+            },
+            "en": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 88,
+              "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "ru",
+            "en"
+          ],
+          "additionalProperties": false
+        },
+        "description": {
+          "type": "object",
+          "properties": {
+            "ru": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 210,
+              "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+            },
+            "en": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 210,
+              "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "ru",
+            "en"
+          ],
+          "additionalProperties": false
+        },
+        "product_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "title",
+        "description",
+        "product_id"
+      ],
+      "additionalProperties": false
+    },
+    "catalog": {
+      "type": "object",
+      "properties": {
+        "density": {
+          "type": "string",
+          "enum": [
+            "roomy",
+            "compact"
+          ]
+        },
+        "featured_product_ids": {
+          "minItems": 1,
+          "maxItems": 12,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$(?![\\s\\S])"
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [
+        "density",
+        "featured_product_ids"
+      ],
+      "additionalProperties": false
+    },
+    "collections": {
+      "maxItems": 6,
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{1,39}$(?![\\s\\S])"
+          },
+          "title": {
+            "type": "object",
+            "properties": {
+              "ru": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+              },
+              "en": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+              }
+            },
+            "required": [
+              "ru",
+              "en"
+            ],
+            "additionalProperties": false
+          },
+          "product_ids": {
+            "minItems": 1,
+            "maxItems": 12,
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_:-]{0,127}$(?![\\s\\S])"
+            },
+            "uniqueItems": true
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "product_ids"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "banner": {
+      "anyOf": [
+        {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "object",
+              "properties": {
+                "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 88,
+                  "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+                },
+                "en": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 88,
+                  "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "ru",
+                "en"
+              ],
+              "additionalProperties": false
+            },
+            "description": {
+              "type": "object",
+              "properties": {
+                "ru": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 210,
+                  "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+                },
+                "en": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 210,
+                  "pattern": "^[^<>\\x00-\\x1f\\x7f-\\x9f]+$(?![\\s\\S])"
+                }
+              },
+              "required": [
+                "ru",
+                "en"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "title",
+            "description"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "product": {
+      "type": "object",
+      "properties": {
+        "gallery": {
+          "type": "string",
+          "enum": [
+            "rail",
+            "thumbnails"
+          ]
+        }
+      },
+      "required": [
+        "gallery"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "schema",
+    "preset",
+    "typography",
+    "motion",
+    "accent",
+    "hero",
+    "catalog",
+    "collections",
+    "banner",
+    "product"
+  ],
+  "additionalProperties": false,
+  "$id": "urn:1sell:studio-design-v1",
+  "title": "1sell Studio Pro design",
+  "description": "Declarative storefront design. Each product reference is local to the verified store. Product references in each array and collection IDs must be unique."
+}
