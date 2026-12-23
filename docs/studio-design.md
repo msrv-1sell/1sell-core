@@ -153,3 +153,63 @@ including when one is unavailable. A missing shop or a changed owner revision gr
 After a refund, a newly confirmed purchase can authorize a replacement publication. The old
 publication remains in history. Showing a replacement requires an explicit publication by
 the current owner and a fresh display decision for its new publication UUID.
+
+## Final continuity permit for a self-hosted Studio release
+
+This is a separate operator-approved procedure for permanent service cessation. It retains
+a confirmed perpetual installation's exact paid release, including a release acquired in a
+paid update window. The owner can display, edit and publish that release's design through the
+usual versioned editor. Existing product, cart and order data stay in Core.
+
+Enable `STUDIO_RELEASE_CONTINUITY_ENABLED=1` on the self-hosted Core with the established
+installation, Studio release pins and owner-reference key. Use these additional absolute paths:
+
+- `STUDIO_RELEASE_CONTINUITY_PUBLIC_KEY_FILE` points to the independently pinned final
+  issuer RSA public key. It is separate from the online decision key.
+- `STUDIO_RELEASE_CONTINUITY_TRUST_FILE` contains the exact trusted numeric
+  `seller_id`, `repo_id` and `github_repository_id` as a JSON object.
+- `STUDIO_RELEASE_CONTINUITY_STATE_DIR` is a private directory owned by the Core runtime
+  user, mode `0700`. Keep it and the earlier trusted configuration with the installation's
+  backups. The directory is outside public assets and version control.
+
+On the receiver, stop dispatching the Studio schedule by unsetting
+`STUDIO_RELEASE_MTLS_ENABLED` **in Beat only** and restart Beat. Keep the existing worker
+and other Beat schedules. Wait for already queued Studio tasks to finish or expire and
+verify that no Studio refresh is still running. Leave the existing mTLS settings available
+to the private Core command. During cutover, pause Studio authoring and finish the
+following transfer while the paid release and both verification services are reachable.
+
+```sh
+umask 077
+python -m src.core.services.studio_release_continuity proof SHOP_ID VERSION > proof-and-anchor.json
+jq -er .proof proof-and-anchor.json > installation-proof.signed
+jq -er .online_decision proof-and-anchor.json > online-decision.signed
+```
+
+The command obtains one fresh online confirmation and checks the actual saved publication
+and current owner before signing the proof with the installation certificate's RSA key
+of at least 2048 bits. If the installation uses a different key type for ordinary mTLS,
+coordinate the registered certificate change with the issuer before cutover.
+Transfer the two files over an authorized private channel. The issuer independently checks
+the perpetual purchase, paid release, publisher, installation and publication and confirms
+cessation before issuing the final permit. Complete this exchange within the proof's
+one-minute validity. With the schedule still paused, install the returned permit locally:
+
+```sh
+python -m src.core.services.studio_release_continuity install SHOP_ID VERSION < final-permit.signed
+```
+
+Core verifies the final issuer, exact publication, assignment, shop, installation, owner
+revision, purchased release and the latest stored signed online observation. A concurrent
+later observation invalidates the permit and requires a fresh reviewed transition. A
+failed transition leaves the ordinary online checks and their existing deadlines
+authoritative. Repeating the identical valid import is safe. An older import cannot replace
+a higher locally installed sequence. Losing contact or passing the 24-hour online display
+bound does not install a permit.
+
+Use the same installed renderer and keep the original release pins. A final permit grants
+no access to a new release, a new shop, a new assignment, a different installation or SaaS.
+The local owner check and any recorded denial or refund still apply. A disconnected host
+cannot learn of a later remote refund. A complete rollback of both the trusted PostgreSQL
+and local state backups cannot be detected locally. Keep credentials, proofs and permits out
+of shell history, proxy logs, browser responses and public archives.

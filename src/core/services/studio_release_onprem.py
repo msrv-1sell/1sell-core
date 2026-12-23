@@ -76,10 +76,7 @@ class Delivery:
     owner_ref_key: bytes
 
     def owner_ref(self, scope: licenses.Scope, user_id: int) -> str:
-        value = licenses.wire.canonical_json([
-            "onesell.studio-owner-ref.v1", scope.profile, scope.service_id, str(scope.installation_id), user_id,
-        ])
-        return digest(self.owner_ref_key, value, "sha256").hex()
+        return owner_reference(scope, user_id, self.owner_ref_key)
 
     def fetch(self, body: peer.WitnessRequest, witness: dict, *, enrollment: licenses.EnrollmentRequest | None = None) -> str:
         return asyncio.run(self._fetch(body, witness, enrollment=enrollment))
@@ -120,6 +117,13 @@ class Delivery:
             return peer.SignedReply.model_validate_json(contents).document
         except ValueError:
             raise peer.PeerRefused("studio_release_verifier_refused") from None
+
+
+def owner_reference(scope: licenses.Scope, user_id: int, key: bytes) -> str:
+    value = licenses.wire.canonical_json([
+        "onesell.studio-owner-ref.v1", scope.profile, scope.service_id, str(scope.installation_id), user_id,
+    ])
+    return digest(key, value, "sha256").hex()
 
 
 def configured(trust: licenses.Trust | None, tenant_id: str | None = None) -> Delivery | None:

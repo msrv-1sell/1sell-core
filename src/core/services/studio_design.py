@@ -95,7 +95,7 @@ def read_publication(session, tenant_id: str, version: UUID | None):
 
 
 def state(session, tenant_id: str, *, is_owner: bool) -> dict:
-    from . import studio_release_onprem, studio_release_peer
+    from . import studio_release_continuity, studio_release_onprem, studio_release_peer
 
     current = appearance.read_state(session, tenant_id)
     draft = read_draft(session, tenant_id)
@@ -107,6 +107,7 @@ def state(session, tenant_id: str, *, is_owner: bool) -> dict:
         except (ValueError, KeyError):
             grant = None
     requested_release = grant.pin() if grant else None
+    permanent = studio_release_continuity.grant(session, tenant_id, grant, requested_release)
     decision = studio_release.decision_for(session, tenant_id, grant, requested_release) if requested_release else None
     return {
         "draft_version": draft.version if draft else None,
@@ -114,12 +115,12 @@ def state(session, tenant_id: str, *, is_owner: bool) -> dict:
         "published_version": current.published_version,
         "published": published.design if published else None,
         "history": current.history,
-        "can_publish": bool(decision and decision.allows("publish", now=studio_release.wire.now())),
+        "can_publish": permanent is not None or bool(decision and decision.allows("publish", now=studio_release.wire.now())),
         "can_restore_standard": is_owner and current.published_version is not None,
-        "can_attach_license": grant is not None and (
+        "can_attach_license": permanent is None and grant is not None and (
             not studio_release_peer.enabled() or studio_release_peer.configured(grant) is not None
         ),
-        "license": decision.status_view() if decision else None,
+        "license": (permanent or decision).status_view() if permanent or decision else None,
     }
 
 
@@ -166,16 +167,17 @@ def initial_design(product_ids: list[str]) -> dict | None:
     }
 
 
-def save_publication(session, tenant_id: str, version: UUID, design: dict, decision: studio_release.Decision) -> None:
+def save_publication(session, tenant_id: str, version: UUID, design: dict, scope: studio_release.Scope,
+                     pin: studio_release.Pin) -> None:
     session.execute(text("""
         INSERT INTO storefront_studio_designs (tenant_id, version, design, release_sha256, assignment_id, release_id)
         VALUES (:tenant, :version, CAST(:design AS jsonb), :digest, :assignment, :release)
     """), {"tenant": tenant_id, "version": version, "design": json.dumps(design, ensure_ascii=False),
-           "digest": decision.asset_sha256, "assignment": decision.scope.assignment_id, "release": decision.release_id})
+           "digest": pin.sha256, "assignment": scope.assignment_id, "release": pin.release_id})
 
 
 def published_design(session, tenant_id: str, publication, version: str, publication_version: UUID) -> dict | None:
-    from . import studio_release_onprem, studio_release_peer
+    from . import studio_release_continuity, studio_release_onprem, studio_release_peer
 
     if not enabled() or not studio_release.schema_ready(session):
         return None
@@ -185,6 +187,12 @@ def published_design(session, tenant_id: str, publication, version: str, publica
     pin = trust.pin(version) if trust else None
     if pin is None or pin.release_id != publication.release_id or pin.sha256 != publication.release_sha256:
         return None
+    permanent = studio_release_continuity.grant(session, tenant_id, trust, pin)
+    if permanent is not None and permanent.scope.assignment_id == publication.assignment_id:
+        try:
+            return validate(publication.design)
+        except HTTPException:
+            return None
     decision = studio_release.decision_for(session, tenant_id, trust, pin, assignment_id=publication.assignment_id)
     if decision and decision.allows("display", now=studio_release.wire.now()):
         if (studio_release_onprem.enabled()

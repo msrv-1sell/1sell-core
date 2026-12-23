@@ -8,16 +8,27 @@ from unicodedata import normalize
 from uuid import UUID
 
 from fastapi import APIRouter, Query
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StrictBool,
+    StringConstraints,
+)
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
 from ..db import session_scope
 from ..repositories.access_tokens import AccessTokensRepository
 from ..services import assistant_model, hosting
-from ..services import seller_agent as agent, seller_memberships as sellers, studio_design as design
-from ..services import storefront_appearance as appearance, storefront_catalog as catalog
+from ..services import seller_agent as agent
+from ..services import seller_memberships as sellers
+from ..services import storefront_appearance as appearance
+from ..services import storefront_catalog as catalog
+from ..services import studio_design as design
 from ..services import studio_release as licenses
+from ..services import studio_release_continuity as continuity
 from ..services import studio_release_onprem as delivery
 from ..services import studio_release_peer as peer
 from ..services.saas_legal import require_store_policy
@@ -145,6 +156,8 @@ def _license_owner(session, tenant_id: str, token: str):
     trust = licenses.trust_configuration()
     if trust is None:
         raise sellers.seller_error(404, "studio_release_unavailable")
+    if continuity.grant(session, tenant_id, trust, trust.pin()) is not None:
+        raise sellers.seller_error(409, "studio_release_continuity_active")
     if peer.enabled() and peer.configured(trust) is None:
         raise sellers.seller_error(503, "studio_release_verifier_unavailable")
     if delivery.registered_mode() and delivery.configured(trust, tenant_id) is None:
@@ -386,6 +399,9 @@ def _publish_grant(session, tenant_id: str, principal: Principal, version: str |
         raise sellers.seller_error(403, "studio_owner_confirmation_required")
     trust = licenses.trust_configuration()
     pin = trust.pin(version) if trust else None
+    permanent = continuity.grant(session, tenant_id, trust, pin)
+    if permanent is not None:
+        return pin, permanent
     if (peer.enabled() or delivery.enabled()) and (online is None or online.pin != pin):
         raise sellers.seller_error(409, "studio_release_request_changed")
     if delivery.registered_mode():
@@ -405,11 +421,11 @@ def _publish_design(session, tenant_id, principal, settings, pin, decision, docu
     if not decision.allows("publish", now=licenses.wire.now()):
         raise sellers.seller_error(422, "appearance_storefront_unavailable")
     published = appearance.publish_settings(session, tenant_id, principal.user_id, settings)
-    design.save_publication(session, tenant_id, published.published_version, document, decision)
+    design.save_publication(session, tenant_id, published.published_version, document, decision.scope, pin)
 
 
 def _fresh_publication_grant(tenant_id, token, body):
-    if not (peer.enabled() or delivery.enabled()):
+    if not (peer.enabled() or delivery.enabled() or continuity.enabled()):
         return None
     with session_scope(tenant_id=tenant_id) as session:
         _actor(session, tenant_id, token, "appearance.publish")
@@ -427,6 +443,10 @@ def _fresh_publication_grant(tenant_id, token, body):
                 raise sellers.seller_error(409, "studio_version_changed")
             version = None
         trust = licenses.trust_configuration()
+        if continuity.grant(session, tenant_id, trust, trust.pin(version) if trust else None) is not None:
+            return None
+        if not (peer.enabled() or delivery.enabled()):
+            return None
         remote = peer.configured(trust)
         target = peer.target_for(session, tenant_id, trust, version=version) if remote else None
     if delivery.enabled():
@@ -490,6 +510,8 @@ def restore(tenant_id: TenantId, token: OwnerToken, body: RestoreChange):
             settings = appearance.publication_settings(session, tenant_id, body.target_version)
             pin, decision = _publish_grant(session, tenant_id, principal, settings.storefront_version, online=online)
             if target.release_id != pin.release_id or target.release_sha256 != pin.sha256:
+                raise sellers.seller_error(422, "appearance_storefront_unavailable")
+            if isinstance(decision, continuity.Permit) and target.assignment_id != decision.scope.assignment_id:
                 raise sellers.seller_error(422, "appearance_storefront_unavailable")
             if body.target_version != current.published_version:
                 _publish_design(session, tenant_id, principal, settings, pin, decision, target.design)
