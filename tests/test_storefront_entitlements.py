@@ -95,6 +95,20 @@ def test_import_makes_one_exact_tenant_and_purchase_selectable(offline):
         rights.import_document(doc)
 
 
+def test_preview_publisher_label_keeps_exact_legacy_rights(offline, tmp_path, monkeypatch):
+    legacy = {**offline.card, "publisher": "Studio Demo"}
+    assert offline.card["publisher"] == "ООО «Манжела»"
+    claims = {**offline.claims, "storefront_sha256": sha256(canonical(legacy))}
+    assert rights.import_document(sign(offline.key, claims)) == "imported"
+    assert rights.allows("fixture-shop", offline.card)
+    assert not rights.allows("fixture-shop", {**offline.card, "name": {"ru": "Другая", "en": "Different"}})
+    old_card = tmp_path / "old-card.json"
+    old_card.write_bytes(canonical(legacy))
+    monkeypatch.setenv("STOREFRONT_ENTITLEMENTS_CARD_FILE", str(old_card))
+    assert catalog.installed_commercial_card() == offline.card
+    assert rights.allows("fixture-shop", catalog.installed_commercial_card())
+
+
 def test_rejects_bad_signatures_scope_canonical_json_and_lifetimes(offline):
     data = offline
     originals = data.state.read_bytes()

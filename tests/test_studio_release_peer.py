@@ -12,7 +12,7 @@ from src.core.services import studio_design, studio_release_peer as peer
 
 from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
-from test_studio_design import PUBLIC, ROOT, draft, owner_headers, publication, signed, studio
+from test_studio_design import PUBLIC, ROOT, add_new_current_release, draft, owner_headers, publication, signed, studio
 
 CALLBACK_PATH = "/internal/v1/extensions/release-owner-check"
 CREDENTIAL = "synthetic-release-peer-token-for-test"
@@ -149,3 +149,35 @@ def test_automatic_https_attach_requires_exact_owner_callback_and_published_vers
     assert expired.status_code == 410 and expired.json() == {"detail": {"code": "release_enrollment_expired"}}
     monkeypatch.setenv("STUDIO_RELEASE_OWNER_CALLBACK_TOKEN", CREDENTIAL)
     assert client.get(PUBLIC, headers=public).json()["layout"] == "standard"
+
+
+def test_saas_restore_refreshes_exact_pinned_history_after_reset(studio, https_release_hub):
+    hub = https_release_hub
+    hub["ready"] = True
+    shop = studio.shops[0]
+    client, route, headers = studio.client, ROOT.format(shop), owner_headers(studio)
+    assignment = client.post(route + "/license/start", headers=headers).json()["assignment_id"]
+    confirmation = client.post(route + "/license/confirm", headers=headers, json={"assignment_id": assignment})
+    assert confirmation.status_code == 200 and confirmation.json()["can_publish"]
+    document = studio_design.initial_design(studio.product_ids[:1])
+    revision = draft(studio, shop, document).json()["draft_version"]
+    saved = publication(studio, shop, revision)["published_version"]
+    latest = add_new_current_release(studio)
+    active = client.get(route, headers=headers).json()
+    assert active["current_release_version"] == latest and active["license"] is None
+    assert active["published_license"]["version"] == studio.pin["version"]
+    reset = client.post(route + "/restore", headers=headers, json={
+        "target_version": None, "expected_published_version": saved, "confirmed": True,
+    }).json()["published_version"]
+    studio.clock.now += timedelta(seconds=61)
+
+    state = client.get(route, headers=headers).json()
+    assert state["published_license"] is None and state["license"] is None and state["publish_release_version"] is None
+    assert any(row["version"] == saved and row["can_restore"] for row in state["history"])
+    assert hub["seen"][-1][1]["release_id"] == studio.pin["release_id"]
+    assert hub["seen"][-1][1]["scope"]["assignment_id"] == assignment
+    restored = client.post(route + "/restore", headers=headers, json={
+        "target_version": saved, "expected_published_version": reset, "confirmed": True,
+    })
+    assert restored.status_code == 200 and restored.json()["published"] == document
+    assert hub["seen"][-1][1]["publication_version"] == restored.json()["published_version"]

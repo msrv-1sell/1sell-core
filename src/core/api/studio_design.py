@@ -59,6 +59,7 @@ class PublishChange(BaseModel):
 
     draft_version: UUID
     expected_published_version: UUID | None
+    expected_storefront_version: licenses.ReleaseVersion | None = None
     confirmed: StrictBool
 
 
@@ -156,12 +157,14 @@ def _license_owner(session, tenant_id: str, token: str):
     trust = licenses.trust_configuration()
     if trust is None:
         raise sellers.seller_error(404, "studio_release_unavailable")
-    if continuity.grant(session, tenant_id, trust, trust.pin()) is not None:
+    if continuity.active(session, tenant_id, trust) is not None:
         raise sellers.seller_error(409, "studio_release_continuity_active")
     if peer.enabled() and peer.configured(trust) is None:
         raise sellers.seller_error(503, "studio_release_verifier_unavailable")
-    if delivery.registered_mode() and delivery.configured(trust, tenant_id) is None:
-        raise sellers.seller_error(404, "studio_release_unavailable")
+    if delivery.registered_mode():
+        slot = delivery.configured(trust, tenant_id)
+        if slot is None or slot.pin != trust.pin():
+            raise sellers.seller_error(404, "studio_release_unavailable")
     return principal, owner, trust
 
 
@@ -250,14 +253,36 @@ def get_state(tenant_id: TenantId, token: OwnerToken):
         principal = _actor(session, tenant_id, token, "appearance.read")
         if principal.session_id is None or not peer.enabled():
             return design.state(session, tenant_id, is_owner=principal.session_id is not None)
+        current = appearance.read_state(session, tenant_id)
+        trust = licenses.trust_configuration()
+        published = design.read_publication(session, tenant_id, current.published_version)
+        pin = design.editor_pin(trust, current, published)
+        if pin is None:
+            return design.state(session, tenant_id, is_owner=True)
+        prior = _prior_release_to_refresh(session, tenant_id, trust, current, pin)
 
-    refreshed = peer.refresh(tenant_id, published=False)
+    refreshed = peer.refresh(tenant_id, published=False, version=pin.storefront_version)
+    if prior is not None:
+        version, assignment_id = prior
+        peer.refresh(tenant_id, published=False, version=version, assignment_id=assignment_id)
     with session_scope(tenant_id=tenant_id) as session:
         _actor(session, tenant_id, token, "appearance.read")
-        state = design.state(session, tenant_id, is_owner=True)
-        if not refreshed:
-            state["can_publish"] = False
-        return state
+        return design.state(session, tenant_id, is_owner=True, peer_check=(pin.storefront_version, refreshed))
+
+
+def _prior_release_to_refresh(session, tenant_id, trust, current, editor_pin):
+    rows = design.studio_history(session, tenant_id, current)
+    observed = {}
+    for item in current.history:
+        row = rows.get(item.version)
+        pin = design.publication_pin(trust, item.storefront_version, row)
+        if pin is None or pin == editor_pin:
+            continue
+        key = (pin.storefront_version, row.assignment_id)
+        if key not in observed:
+            observed[key] = licenses.decision_for(session, tenant_id, trust, pin, assignment_id=row.assignment_id)
+    eligible = {key: right.checked_at for key, right in observed.items() if right and right.status == "confirmed"}
+    return min(eligible, key=eligible.get, default=None)
 
 
 @router.get("/products")
@@ -392,15 +417,17 @@ async def suggest(tenant_id: TenantId, token: OwnerToken, body: SuggestRequest):
     )
 
 
-def _publish_grant(session, tenant_id: str, principal: Principal, version: str | None = None,
-                   online: peer.Target | None = None):
+def _publish_grant(session, tenant_id: str, principal: Principal, trust, pin, *,
+                   online: peer.Target | None, assignment_id: UUID | None = None):
     owner = licenses.current_owner(session, tenant_id, lock=True)
     if principal.session_id is None or owner is None or owner.user_id != principal.user_id:
         raise sellers.seller_error(403, "studio_owner_confirmation_required")
-    trust = licenses.trust_configuration()
-    pin = trust.pin(version) if trust else None
-    permanent = continuity.grant(session, tenant_id, trust, pin)
+    if pin is None:
+        raise sellers.seller_error(422, "appearance_storefront_unavailable")
+    permanent = continuity.active(session, tenant_id, trust)
     if permanent is not None:
+        if permanent.release_id != pin.release_id or assignment_id not in {None, permanent.scope.assignment_id}:
+            raise sellers.seller_error(422, "appearance_storefront_unavailable")
         return pin, permanent
     if (peer.enabled() or delivery.enabled()) and (online is None or online.pin != pin):
         raise sellers.seller_error(409, "studio_release_request_changed")
@@ -408,8 +435,10 @@ def _publish_grant(session, tenant_id: str, principal: Principal, version: str |
         active = peer.target_for(session, tenant_id, trust, version=pin.storefront_version)
         if active is None or active.scope != online.scope:
             raise sellers.seller_error(409, "studio_release_request_changed")
-    assignment = online.scope.assignment_id if online else None
-    decision = licenses.decision_for(session, tenant_id, trust, pin, assignment_id=assignment) if pin else None
+    if online is not None and assignment_id not in {None, online.scope.assignment_id}:
+        raise sellers.seller_error(422, "appearance_storefront_unavailable")
+    assignment = online.scope.assignment_id if online else assignment_id
+    decision = licenses.decision_for(session, tenant_id, trust, pin, assignment_id=assignment)
     if decision is None or not decision.allows("publish", now=licenses.wire.now()):
         raise sellers.seller_error(422, "appearance_storefront_unavailable")
     return pin, decision
@@ -424,6 +453,14 @@ def _publish_design(session, tenant_id, principal, settings, pin, decision, docu
     design.save_publication(session, tenant_id, published.published_version, document, decision.scope, pin)
 
 
+def _editor_pin(session, tenant_id, trust, current, body: PublishChange):
+    published = design.read_publication(session, tenant_id, current.published_version)
+    pin = design.editor_pin(trust, current, published)
+    if body.expected_storefront_version is not None and (pin is None or pin.storefront_version != body.expected_storefront_version):
+        raise sellers.seller_error(409, "studio_version_changed")
+    return pin
+
+
 def _fresh_publication_grant(tenant_id, token, body):
     if not (peer.enabled() or delivery.enabled() or continuity.enabled()):
         return None
@@ -432,23 +469,32 @@ def _fresh_publication_grant(tenant_id, token, body):
         current = appearance.read_state(session, tenant_id)
         if current.published_version != body.expected_published_version:
             raise sellers.seller_error(409, "studio_version_changed")
+        trust = licenses.trust_configuration()
+        assignment_id = None
         if isinstance(body, RestoreChange):
             previous = design.read_publication(session, tenant_id, body.target_version)
             if previous is None:
                 return None
-            version = appearance.publication_settings(session, tenant_id, body.target_version).storefront_version
+            settings = appearance.publication_settings(session, tenant_id, body.target_version)
+            pin = design.publication_pin(trust, settings.storefront_version, previous)
+            assignment_id = previous.assignment_id
         else:
             draft = design.read_draft(session, tenant_id)
             if draft is None or draft.version != body.draft_version:
                 raise sellers.seller_error(409, "studio_version_changed")
-            version = None
-        trust = licenses.trust_configuration()
-        if continuity.grant(session, tenant_id, trust, trust.pin(version) if trust else None) is not None:
+            pin = _editor_pin(session, tenant_id, trust, current, body)
+        if pin is None:
+            raise sellers.seller_error(422, "appearance_storefront_unavailable")
+        if continuity.active(session, tenant_id, trust) is not None:
             return None
         if not (peer.enabled() or delivery.enabled()):
             return None
         remote = peer.configured(trust)
-        target = peer.target_for(session, tenant_id, trust, version=version) if remote else None
+        version = pin.storefront_version
+        if remote and assignment_id is None:
+            stored = licenses.decision_for(session, tenant_id, trust, pin)
+            assignment_id = stored.scope.assignment_id if stored is not None else None
+        target = peer.target_for(session, tenant_id, trust, version=version, assignment_id=assignment_id) if remote else None
     if delivery.enabled():
         try:
             decision = delivery.refresh(tenant_id, version=version)
@@ -456,8 +502,8 @@ def _fresh_publication_grant(tenant_id, token, body):
             raise sellers.seller_error(503, "studio_release_verifier_unavailable") from None
         except licenses._BAD_INPUT:
             raise sellers.seller_error(422, "appearance_storefront_unavailable") from None
-        pin = trust.pin(version) if trust else None
-        if pin is None or not decision.allows("publish", now=licenses.wire.now()):
+        if (assignment_id not in {None, decision.scope.assignment_id}
+                or not decision.allows("publish", now=licenses.wire.now())):
             raise sellers.seller_error(422, "appearance_storefront_unavailable")
         return peer.Target(decision.scope, pin)
     if target is None:
@@ -485,7 +531,9 @@ def publish(tenant_id: TenantId, token: OwnerToken, body: PublishChange):
         draft = design.read_draft(session, tenant_id)
         if current.published_version != body.expected_published_version or draft is None or draft.version != body.draft_version:
             raise sellers.seller_error(409, "studio_version_changed")
-        pin, decision = _publish_grant(session, tenant_id, principal, online=online)
+        trust = licenses.trust_configuration()
+        pin = _editor_pin(session, tenant_id, trust, current, body)
+        pin, decision = _publish_grant(session, tenant_id, principal, trust, pin, online=online)
         _publish_design(session, tenant_id, principal, current.published or appearance.Appearance(), pin, decision, draft.design)
         result = design.state(session, tenant_id, is_owner=True)
     if online and peer.enabled():
@@ -508,11 +556,10 @@ def restore(tenant_id: TenantId, token: OwnerToken, body: RestoreChange):
         target = design.read_publication(session, tenant_id, body.target_version)
         if target is not None:
             settings = appearance.publication_settings(session, tenant_id, body.target_version)
-            pin, decision = _publish_grant(session, tenant_id, principal, settings.storefront_version, online=online)
-            if target.release_id != pin.release_id or target.release_sha256 != pin.sha256:
-                raise sellers.seller_error(422, "appearance_storefront_unavailable")
-            if isinstance(decision, continuity.Permit) and target.assignment_id != decision.scope.assignment_id:
-                raise sellers.seller_error(422, "appearance_storefront_unavailable")
+            trust = licenses.trust_configuration()
+            pin = design.publication_pin(trust, settings.storefront_version, target)
+            pin, decision = _publish_grant(session, tenant_id, principal, trust, pin, online=online,
+                                           assignment_id=target.assignment_id)
             if body.target_version != current.published_version:
                 _publish_design(session, tenant_id, principal, settings, pin, decision, target.design)
         else:

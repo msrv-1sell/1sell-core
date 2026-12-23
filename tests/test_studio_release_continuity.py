@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import text
 from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
-from test_studio_design import PUBLIC, ROOT, draft, owner_headers, publication, studio
+from test_studio_design import PUBLIC, ROOT, add_new_current_release, draft, owner_headers, publication, studio
 from test_studio_release_onprem import confirm, feed, prepare
 
 from src.core import db
@@ -126,6 +126,12 @@ def test_final_continuity_has_no_automatic_fallback_and_preserves_owned_offline_
     assert state["can_publish"] is True and state["can_attach_license"] is False
     assert state["license"]["source"] == "continuity"
     assert state["license"]["confirmation_expires_at"] is None
+    new_release = add_new_current_release(studio)
+    state = restarted.get(route, headers=owner_headers(studio)).json()
+    assert state["published_license"]["source"] == "continuity"
+    assert state["current_release_version"] == new_release and state["license"] is None
+    assert state["publish_release_version"] == version
+    assert restarted.post(route + "/license/start", headers=owner_headers(studio)).status_code == 409
     revised = {**original, "accent": "#AA6633"}
     next_draft = draft(studio, shop, revised, state["draft_version"]).json()["draft_version"]
     updated = publication(studio, shop, next_draft, saved["published_version"])
@@ -134,6 +140,15 @@ def test_final_continuity_has_no_automatic_fallback_and_preserves_owned_offline_
     assert restarted.post(route + "/publish", headers=owner_headers(studio, "active"), json={
         "draft_version": next_draft, "expected_published_version": updated["published_version"], "confirmed": True,
     }).status_code == 403
+    reset = restarted.post(route + "/restore", headers=owner_headers(studio), json={
+        "confirmed": True, "target_version": None, "expected_published_version": updated["published_version"],
+    }).json()
+    assert not reset["can_publish"] and reset["license"] is None and reset["published_license"] is None
+    assert any(row["version"] == saved["published_version"] and row["can_restore"] for row in reset["history"])
+    restored = restarted.post(route + "/restore", headers=owner_headers(studio), json={
+        "confirmed": True, "target_version": saved["published_version"], "expected_published_version": reset["published_version"],
+    })
+    assert restored.status_code == 200 and restored.json()["published"] == original
     monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "saas")
     assert restarted.get(PUBLIC, headers={"Host": studio.hosts[0]}).json()["layout"] == "standard"
 

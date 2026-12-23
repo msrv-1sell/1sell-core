@@ -295,6 +295,85 @@ def test_publish_restore_two_stores_grace_expiry_refund_and_owner_revision(studi
         import_decision(studio, second, request_b, signed(studio, scope_b, sequence=3, term=False))
 
 
+def add_new_current_release(studio):
+    from pathlib import Path
+    import os
+
+    path = Path(os.environ["STUDIO_RELEASE_PINS_FILE"])
+    pins = json.loads(path.read_bytes())
+    version = "2.5.0"
+    pins["current_version"] = version
+    pins["releases"].append({**studio.pin, "release_id": 322, "asset_id": 33, "version": version,
+                             "sha256": "b" * 64, "commit_sha": "2" * 40, "name": f"studio-pro-{version}.tgz"})
+    path.write_text(json.dumps(pins))
+    return version
+
+
+@pytest.mark.parametrize("mode", ["saas", "on-prem"])
+def test_retained_studio_release_stays_editable_and_restorable(studio, monkeypatch, mode):
+    first, second = studio.shops
+    if mode == "on-prem":
+        monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
+        monkeypatch.setenv("STUDIO_RELEASE_INSTALLATION_ID", str(uuid4()))
+    client, route, headers = studio.client, ROOT.format(first), owner_headers(studio)
+    request, scope, _ = enroll(studio, first, term=False)
+    initial = studio_design.initial_design(studio.product_ids[:1])
+    draft_version = draft(studio, first, initial).json()["draft_version"]
+    first_version = publication(studio, first, draft_version)["published_version"]
+    edited = {**initial, "accent": "#000000"}
+    draft_version = draft(studio, first, edited, draft_version).json()["draft_version"]
+    second_version = publication(studio, first, draft_version, first_version)["published_version"]
+
+    retained = studio.pin["version"]
+    latest = add_new_current_release(studio)
+    state = client.get(route, headers=headers).json()
+    assert state["current_release_version"] == latest and state["license"] is None
+    assert state["published_license"]["version"] == state["publish_release_version"] == retained
+    assert state["can_publish"] is True
+    assert {item["version"]: item["can_restore"] for item in state["history"]} == {
+        first_version: True, second_version: False,
+    }
+
+    publish_stale = {"draft_version": draft_version, "expected_published_version": second_version,
+                     "expected_storefront_version": latest, "confirmed": True}
+    assert client.post(route + "/publish", headers=headers, json=publish_stale).status_code == 409
+    updated = client.post(route + "/publish", headers=headers,
+                          json={**publish_stale, "expected_storefront_version": retained})
+    assert updated.status_code == 200 and updated.json()["publish_release_version"] == retained
+    standard = client.post(route + "/restore", headers=headers, json={
+        "target_version": None, "expected_published_version": updated.json()["published_version"], "confirmed": True,
+    }).json()["published_version"]
+    state = client.get(route, headers=headers).json()
+    assert state["published_license"] is None and state["license"] is None and state["publish_release_version"] is None
+    assert any(item["version"] == first_version and item["can_restore"] for item in state["history"])
+    restore = {"target_version": first_version, "expected_published_version": standard, "confirmed": True}
+    seller_appearance = f"/api/v1/seller/shops/{first}/appearance"
+    assert client.post(seller_appearance + "/restore", headers=headers, json=restore).status_code == 422
+    assert client.post(route + "/restore", headers=owner_headers(studio, "active"), json=restore).status_code == 403
+    assert client.post(ROOT.format(second) + "/restore", headers=headers, json=restore).status_code == 403
+    assert client.post(route + "/restore", headers=headers,
+                       json={**restore, "expected_published_version": second_version}).status_code == 409
+    response = client.post(route + "/restore", headers=headers, json=restore)
+    assert response.status_code == 200 and response.json()["published"] == initial
+    restored = response.json()["published_version"]
+    host = {"Host": studio.hosts[0]} if mode == "saas" else {"X-Tenant-Id": first}
+    assert client.get(PUBLIC, headers=host).json()["settings"]["storefront_version"] == retained
+
+    if mode == "saas":
+        import_decision(studio, first, request, signed(studio, scope, sequence=2, status="revoked", display=False, term=False))
+    else:
+        owner, other = (studio.accounts[name][1] for name in ("owner_a", "owner_b"))
+        with db._engine.begin() as conn:
+            for was, becomes in ((owner, other), (other, owner)):
+                conn.execute(text("UPDATE seller_memberships SET user_id=:new WHERE tenant_id=:shop AND user_id=:old"),
+                             {"shop": first, "old": was, "new": becomes})
+    state = client.get(route, headers=headers).json()
+    assert state["can_publish"] is False
+    assert not any(item["can_restore"] for item in state["history"] if item["storefront_id"] == "studio-pro")
+    response = client.post(route + "/restore", headers=headers, json={**restore, "expected_published_version": restored})
+    assert response.status_code == 422 and client.get(PUBLIC, headers=host).json()["layout"] == "standard"
+
+
 def test_suggest_reorders_a_unique_local_title_without_model_context_or_writes(studio, monkeypatch):
     client = studio.client
     shop = studio.shops[0]

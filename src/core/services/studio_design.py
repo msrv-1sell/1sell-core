@@ -94,33 +94,123 @@ def read_publication(session, tenant_id: str, version: UUID | None):
     """), {"tenant": tenant_id, "version": version}).one_or_none()
 
 
-def state(session, tenant_id: str, *, is_owner: bool) -> dict:
+def publication_pin(trust, version, publication):
+    pin = trust.pin(version) if trust and version is not None and publication is not None else None
+    if pin is not None and (pin.release_id, pin.sha256) == (publication.release_id, publication.release_sha256):
+        return pin
+    return None
+
+
+def editor_pin(trust, current, publication):
+    if publication is not None:
+        settings = current.published
+        if settings is None or settings.storefront_id != "studio-pro":
+            return None
+        return publication_pin(trust, settings.storefront_version, publication)
+    return trust.pin() if trust else None
+
+
+def studio_history(session, tenant_id, current):
+    versions = [item.version for item in current.history if item.storefront_id == "studio-pro"]
+    if not versions:
+        return {}
+    rows = session.execute(text("""
+        SELECT version, release_id, release_sha256, assignment_id
+        FROM storefront_studio_designs WHERE tenant_id=:tenant AND version=ANY(:versions)
+    """), {"tenant": tenant_id, "versions": versions}).all()
+    return {row.version: row for row in rows}
+
+
+def _right(session, tenant_id, trust, pin, permanent, assignment_id=None):
+    from . import studio_release_onprem
+
+    if pin is None:
+        return None
+    if permanent is not None:
+        if permanent.release_id == pin.release_id and assignment_id in {None, permanent.scope.assignment_id}:
+            return permanent
+        return None
+    if studio_release_onprem.enabled():
+        try:
+            shop, fixed, configured_pin = studio_release_onprem.slot(trust, tenant_id)
+        except (*studio_release._BAD_INPUT, KeyError):
+            return None
+        if shop != tenant_id or configured_pin != pin or (fixed is not None and assignment_id not in {None, fixed}):
+            return None
+        assignment_id = assignment_id or fixed
+    return studio_release.decision_for(session, tenant_id, trust, pin, assignment_id=assignment_id)
+
+
+def state(session, tenant_id: str, *, is_owner: bool, peer_check: tuple[str, bool] | None = None) -> dict:
     from . import studio_release_continuity, studio_release_onprem, studio_release_peer
+    from . import storefront_catalog as catalog
 
     current = appearance.read_state(session, tenant_id)
     draft = read_draft(session, tenant_id)
     published = read_publication(session, tenant_id, current.published_version)
-    grant = studio_release.trust_configuration() if is_owner else None
-    if grant and studio_release_onprem.registered_mode():
+    trust = studio_release.trust_configuration() if is_owner else None
+    can_attach = trust is not None
+    if trust and studio_release_onprem.registered_mode():
         try:
-            studio_release_onprem.slot(grant, tenant_id)
-        except (ValueError, KeyError):
-            grant = None
-    requested_release = grant.pin() if grant else None
-    permanent = studio_release_continuity.grant(session, tenant_id, grant, requested_release)
-    decision = studio_release.decision_for(session, tenant_id, grant, requested_release) if requested_release else None
+            shop, _, configured_pin = studio_release_onprem.slot(trust, tenant_id)
+            can_attach = shop == tenant_id and configured_pin == trust.pin()
+        except (*studio_release._BAD_INPUT, KeyError):
+            can_attach = False
+    latest = trust.pin() if trust else None
+    permanent = studio_release_continuity.active(session, tenant_id, trust)
+    publish_pin = editor_pin(trust, current, published)
+    published_pin = publication_pin(trust, current.published.storefront_version if current.published else None, published)
+    rights = {}
+
+    def right(pin, assignment_id=None):
+        if pin is None:
+            return None
+        key = (pin.release_id, assignment_id)
+        if key not in rights:
+            rights[key] = _right(session, tenant_id, trust, pin, permanent, assignment_id)
+        return rights[key]
+
+    def can_publish(pin, assignment_id=None):
+        grant = right(pin, assignment_id)
+        return bool(grant and grant.allows("publish", now=studio_release.wire.now()))
+
+    allowed = can_publish(publish_pin)
+    if peer_check is not None:
+        version, checked = peer_check
+        allowed = allowed and checked and publish_pin.storefront_version == version
+    latest_right = right(latest)
+    published_right = right(published_pin, published.assignment_id) if published else None
+    studio_rows = studio_history(session, tenant_id, current)
+    history = []
+    for item in current.history:
+        if item.version == current.published_version or not is_owner:
+            restorable = False
+        elif publication := studio_rows.get(item.version):
+            pin = publication_pin(trust, item.storefront_version, publication)
+            restorable = item.storefront_id == "studio-pro" and can_publish(pin, publication.assignment_id)
+        else:
+            try:
+                restorable = item.storefront_id is None or catalog.selectable_preset(
+                    item.storefront_id, item.storefront_version, tenant_id=tenant_id,
+                ) is not None
+            except catalog.CatalogUnavailable:
+                restorable = False
+        history.append({**item.model_dump(), "can_restore": restorable})
     return {
         "draft_version": draft.version if draft else None,
         "draft": draft.design if draft else None,
         "published_version": current.published_version,
         "published": published.design if published else None,
-        "history": current.history,
-        "can_publish": permanent is not None or bool(decision and decision.allows("publish", now=studio_release.wire.now())),
+        "history": history,
+        "can_publish": allowed,
         "can_restore_standard": is_owner and current.published_version is not None,
-        "can_attach_license": permanent is None and grant is not None and (
-            not studio_release_peer.enabled() or studio_release_peer.configured(grant) is not None
+        "can_attach_license": permanent is None and can_attach and (
+            not studio_release_peer.enabled() or studio_release_peer.configured(trust) is not None
         ),
-        "license": (permanent or decision).status_view() if permanent or decision else None,
+        "license": latest_right.status_view() if latest_right else None,
+        "current_release_version": latest.storefront_version if latest else None,
+        "publish_release_version": publish_pin.storefront_version if allowed else None,
+        "published_license": published_right.status_view() if published_right else None,
     }
 
 

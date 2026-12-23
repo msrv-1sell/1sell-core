@@ -220,7 +220,8 @@ def _store_denial(tenant_id: str, trust: licenses.Trust, target: Target, began) 
             """), {**keys, "began": began})
 
 
-def refresh(tenant_id: str, *, published: bool, immediate: bool = False) -> bool:
+def refresh(tenant_id: str, *, published: bool, immediate: bool = False, version: str | None = None,
+            assignment_id: licenses.UUID | None = None) -> bool:
     if not enabled():
         return True
     trust = licenses.trust_configuration()
@@ -230,7 +231,12 @@ def refresh(tenant_id: str, *, published: bool, immediate: bool = False) -> bool
     with session_scope(tenant_id=tenant_id) as session:
         if not licenses.schema_ready(session):
             return False
-        target = target_for(session, tenant_id, trust, published=published)
+        pin = trust.pin(version) if version is not None else None
+        if pin is not None and assignment_id is None:
+            decision = licenses.decision_for(session, tenant_id, trust, pin)
+            assignment_id = decision.scope.assignment_id if decision else None
+        target = target_for(session, tenant_id, trust, published=published, version=version,
+                            assignment_id=assignment_id)
         if target is None:
             return False
         last = licenses.decision_for(session, tenant_id, trust, target.pin, assignment_id=target.scope.assignment_id)

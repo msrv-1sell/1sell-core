@@ -154,9 +154,13 @@ def installed_commercial_card() -> dict | None:
             return studio
         card = json.loads(contents.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
         _validate_snapshot({"schema_version": 1, "items": [card]})
-        if any(card[field] != studio[field] for field in ("id", "publisher", "distribution", "kind", "compatibility")):
+        if (card["publisher"] not in {studio["publisher"], entitlements.LEGACY_CARD_PUBLISHER}
+                or any(card[field] != studio[field] for field in ("id", "distribution", "kind", "compatibility"))):
             return None
-        if card == studio or tuple(map(int, card["version"].split("."))) > tuple(map(int, studio["version"].split("."))):
+        if card == studio or (entitlements.card_digest(card) == entitlements.LEGACY_1_0_0_CARD
+                              and entitlements.card_digest(studio) == entitlements.PREVIEW_1_0_0_CARD):
+            return studio
+        if tuple(map(int, card["version"].split("."))) > tuple(map(int, studio["version"].split("."))):
             return card
     except (OSError, ValueError, RecursionError):
         pass

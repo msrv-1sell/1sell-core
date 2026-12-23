@@ -18,6 +18,7 @@ from test_seller_memberships import seller_shops
 from test_studio_design import (
     PUBLIC,
     ROOT,
+    add_new_current_release,
     draft,
     owner_headers,
     publication,
@@ -398,6 +399,13 @@ def test_registered_stores_create_and_refresh_independent_assignments(studio, fe
         assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
         shown = studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).json()
         assert shown["version"] == apublished["published_version"] and shown["studio_design"] == replacement_design
+        latest = add_new_current_release(studio)
+        assert refresh_onprem_release() == {"confirmed": 1, "unavailable": 1}
+        assert feed["seen"][-1]["request"]["release_id"] == studio.pin["release_id"]
+        assert start(first).status_code == 404
+        state = studio.client.get(ROOT.format(first), headers=actor).json()
+        assert state["current_release_version"] == latest and state["license"] is None
+        assert state["publish_release_version"] == state["published_license"]["version"] == studio.pin["version"]
     finally:
         with db._engine.begin() as conn:
             conn.execute(text("DELETE FROM seller_memberships WHERE tenant_id=:shop"), {"shop": outside})

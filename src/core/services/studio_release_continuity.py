@@ -249,6 +249,16 @@ def grant(session, tenant_id: str, trust: licenses.Trust | None, pin: licenses.P
     return None
 
 
+def active(session, tenant_id: str, trust: licenses.Trust | None) -> Permit | None:
+    if not enabled() or trust is None or trust.profile != "onprem-release-v1":
+        return None
+    try:
+        _, _, pin = delivery.slot(trust, tenant_id)
+    except (*licenses._BAD_INPUT, KeyError):
+        return None
+    return grant(session, tenant_id, trust, pin)
+
+
 def _signed_proof(payload: dict, trust: licenses.Trust, now) -> str:
     certificate = x509.load_pem_x509_certificate(_file("STUDIO_RELEASE_MTLS_CERT_FILE", 128 * 1024))
     key = serialization.load_pem_private_key(_file("STUDIO_RELEASE_MTLS_KEY_FILE", licenses.legacy.MAX_KEY), password=None)

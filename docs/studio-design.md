@@ -213,3 +213,17 @@ The local owner check and any recorded denial or refund still apply. A disconnec
 cannot learn of a later remote refund. A complete rollback of both the trusted PostgreSQL
 and local state backups cannot be detected locally. Keep credentials, proofs and permits out
 of shell history, proxy logs, browser responses and public archives.
+
+## Editing and restoring a retained release
+
+Changing the configured latest release keeps an already published Studio design on its
+original release and asset. Leave the installed release in the trusted pins while the
+store uses it. The private Studio editor reports the latest release separately from the
+license for the published release. Design updates use the published release while its
+exact right is valid. On-prem mTLS continues to check the pinned installation release.
+
+Use Studio's publication history to restore a saved Studio design, including after
+switching to the standard storefront. A restore checks the original publication,
+release, assignment and current owner again. It requires explicit confirmation and a
+matching current publication version. The owner can still see historical entries whose
+release is unavailable, expired or revoked.

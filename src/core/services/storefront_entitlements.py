@@ -27,6 +27,9 @@ from ..versions import APPEARANCE_COMPATIBILITY
 
 PREFIX = b"1sell-storefront-v1"
 STOREFRONT_ID = "studio-pro"
+PREVIEW_1_0_0_CARD = "1aa20b54fb17a206bfaee74a09d958b84923803198dbecf26b3c3288af92342a"
+LEGACY_1_0_0_CARD = "a3693a3b2dd95902e4b89c83abf283b5c2eaf118ee9b466b7c2717fd6cf75ec6"
+LEGACY_CARD_PUBLISHER = "Studio Demo"
 VERSION_PATTERN = r"^(0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})[.](0|[1-9][0-9]{0,8})$"
 MAX_DOCUMENT = 16 * 1024
 MAX_STATE = 1024 * 1024
@@ -214,13 +217,18 @@ def _checked_record(record: Record, tenant_id: str, key: rsa.RSAPublicKey, trust
 
 
 def _matches_card(claims: Claims, card: dict) -> bool:
+    digest = card_digest(card)
+    # Keep already signed 1.0.0 rights after the bundled preview's publisher label changed.
+    hashes_match = digest == claims.storefront_sha256 or (
+        card["version"] == "1.0.0" and digest == PREVIEW_1_0_0_CARD and claims.storefront_sha256 == LEGACY_1_0_0_CARD
+    )
     return (
         card["id"] == claims.storefront_id
         and card["version"] == claims.storefront_version
         and card["kind"] == "template"
         and card["distribution"] == "commercial"
         and card["compatibility"] == APPEARANCE_COMPATIBILITY
-        and card_digest(card) == claims.storefront_sha256
+        and hashes_match
     )
 
 

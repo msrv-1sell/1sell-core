@@ -58,7 +58,7 @@ def slot(trust: licenses.Trust, tenant_id: str | None = None) -> tuple[str, lice
         shop = os.environ["STUDIO_RELEASE_MTLS_SHOP_ID"]
         assignment = licenses.wire.canonical_uuid(os.environ["STUDIO_RELEASE_MTLS_ASSIGNMENT_ID"])
     pin = trust.pin(os.environ["STUDIO_RELEASE_MTLS_VERSION"])
-    if pin is None or (registered_mode() and pin != trust.pin()):
+    if pin is None:
         raise ValueError("Invalid Studio delivery version")
     if assignment is not None:
         licenses.Scope(profile=trust.profile, service_id=trust.service_id, installation_id=trust.installation_id,
