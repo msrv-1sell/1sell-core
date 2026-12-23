@@ -18,6 +18,7 @@ from ..db import session_scope
 from ..mw.tenant import integration_access_mode
 from . import studio_release as licenses
 from . import studio_release_peer as peer
+from . import studio_release_secrets as credentials
 from .seller_memberships import lock_active_shop
 from .studio_release_witness import WitnessError, owner_witness
 
@@ -132,16 +133,17 @@ def configured(trust: licenses.Trust | None, tenant_id: str | None = None) -> De
     try:
         origin = httpx.URL(os.environ["STUDIO_RELEASE_MTLS_ORIGIN"])
         shop, assignment, pin = slot(trust, tenant_id)
-        key = os.environ["STUDIO_RELEASE_MTLS_OWNER_REF_KEY"]
+        key = credentials.owner_key("STUDIO_RELEASE_MTLS_OWNER_REF_KEY")
         if (origin.scheme != "https" or not origin.host or origin.userinfo or origin.query or origin.fragment
-                or origin.path != "/" or not re.fullmatch(licenses.wire.DIGEST, key)):
+                or origin.path != "/"):
             return None
         ca, cert, private = (Path(os.environ["STUDIO_RELEASE_MTLS_" + name + "_FILE"])
                              for name in ("CA", "CERT", "KEY"))
-        if any(not path.is_absolute() for path in (ca, cert, private)) or private.stat().st_mode & 0o077:
+        if any(not path.is_absolute() for path in (ca, cert, private)) or "STUDIO_RELEASE_MTLS_KEY" in os.environ:
             return None
-        for path in (ca, cert, private):
+        for path in (ca, cert):
             licenses.legacy._read_file(path, 128 * 1024)
+        credentials.private_file(private, licenses.legacy.MAX_KEY)
         tls = ssl.create_default_context(cafile=str(ca))
         tls.load_cert_chain(str(cert), str(private))
         return Delivery(str(origin).rstrip("/"), tls, shop, assignment, pin, bytes.fromhex(key))

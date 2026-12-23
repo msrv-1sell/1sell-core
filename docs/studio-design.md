@@ -65,7 +65,28 @@ Record the display decision after Core commits the exact publication. A release-
 
 ## Automatic SaaS verification
 
-For the isolated SaaS flow, set `STUDIO_RELEASE_HTTPS_ENABLED=1` with `STUDIO_RELEASE_VERIFIER_ORIGIN`, `STUDIO_RELEASE_VERIFIER_CA_FILE`, `STUDIO_RELEASE_VERIFIER_TOKEN`, `STUDIO_RELEASE_OWNER_CALLBACK_TOKEN` and `STUDIO_RELEASE_OWNER_REF_KEY`. These settings belong to server processes only. Use separate callback and verifier Bearers and a stable, independently generated 32-byte owner-reference key encoded as 64 lower-case hex characters. Back up the stable key with the trusted configuration. Losing it changes every owner reference and requires controlled re-verification of existing associations. The offline exchange remains available for the separately configured self-hosted profile.
+For the isolated SaaS flow, set `STUDIO_RELEASE_HTTPS_ENABLED=1` with `STUDIO_RELEASE_VERIFIER_ORIGIN`, `STUDIO_RELEASE_VERIFIER_CA_FILE` and the three SaaS credential files below. These settings belong to server processes only. Use separate callback and verifier Bearers and a stable, independently generated 32-byte owner-reference key encoded as 64 lower-case hex characters. Back up the stable key with the trusted configuration. Losing it changes every owner reference and requires controlled re-verification of existing associations. The offline exchange remains available for the separately configured self-hosted profile.
+
+Use the file settings for deployments that capture container configuration.
+Set the corresponding original variable only when using the legacy environment source.
+
+| File setting | Contents |
+|---|---|
+| `STUDIO_RELEASE_VERIFIER_TOKEN_FILE` | SaaS Core-to-verifier Bearer |
+| `STUDIO_RELEASE_OWNER_CALLBACK_TOKEN_FILE` | SaaS verifier-to-Core callback Bearer |
+| `STUDIO_RELEASE_OWNER_REF_KEY_FILE` | SaaS owner-reference key, 64 lower-case hex characters |
+| `STUDIO_RELEASE_MTLS_OWNER_REF_KEY_FILE` | Self-hosted owner-reference key, 64 lower-case hex characters |
+| `STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN_FILE` | Optional rehearsal-only loopback callback Bearer |
+
+Set each file variable to an absolute path, for example
+`/run/secrets/1sell-studio/owner-ref-key`. Store a single ASCII value with an
+optional terminal LF. Bearers have 32 to 512 characters from `A–Z a–z 0–9 . _ ~ -`.
+Use regular files with one link, mode `0400` or `0600`, owned by the account running
+Core or the worker. For the standard containers use UID/GID `10001:10001`
+and mount the files read-only. Mount the credentials required by each process.
+The same file restrictions apply to the existing `STUDIO_RELEASE_MTLS_KEY_FILE` PEM.
+If both sources for a setting are supplied, or if the selected value or file is
+unusable, the corresponding verification fails closed.
 
 The verifier uses `POST /v1/saas/releases/enroll` and `POST /v1/saas/releases/check`. Core contacts the verifier after releasing its database session. Its private callback `POST /internal/v1/extensions/release-owner-check` checks the profile, current ownership, exact release and request digest. A publication witness also checks the live publication UUID after commit. The callback sends an account reference scoped to the trusted service. The browser and GitSell only receive the one-time enrollment code.
 
@@ -95,9 +116,9 @@ for the processes that use them.
 | `STUDIO_RELEASE_PUBLIC_KEY_FILE`, `STUDIO_RELEASE_PINS_FILE` | Absolute paths to publisher key and reviewed release pins |
 | `STUDIO_RELEASE_MTLS_ENABLED` | `1` enables outbound delivery and closes manual decision imports |
 | `STUDIO_RELEASE_MTLS_ORIGIN` | Trusted HTTPS origin with the expected certificate hostname |
-| `STUDIO_RELEASE_MTLS_CA_FILE`, `STUDIO_RELEASE_MTLS_CERT_FILE`, `STUDIO_RELEASE_MTLS_KEY_FILE` | Absolute paths to the Hub trust root, installation certificate and private key. Keep the key mode at `0600` or stricter |
+| `STUDIO_RELEASE_MTLS_CA_FILE`, `STUDIO_RELEASE_MTLS_CERT_FILE`, `STUDIO_RELEASE_MTLS_KEY_FILE` | Absolute paths to the Hub trust root, installation certificate and a process-owned private key protected as described above |
 | `STUDIO_RELEASE_MTLS_SHOP_ID`, `STUDIO_RELEASE_MTLS_ASSIGNMENT_ID`, `STUDIO_RELEASE_MTLS_VERSION` | Exact shop ID, captured assignment UUID, and pinned storefront version without a `v` prefix |
-| `STUDIO_RELEASE_MTLS_OWNER_REF_KEY` | Separate stable 32-byte random key in lowercase hex |
+| `STUDIO_RELEASE_MTLS_OWNER_REF_KEY_FILE` | File containing a separate stable 32-byte random key in lowercase hex |
 
 The owner starts the request in the cabinet. A trusted operator binds the assignment and release
 to the installation's exact client certificate. The owner confirms from the same unexpired Core
@@ -128,10 +149,15 @@ database. Control of that host is part of the trust placed in the enrolled insta
 The Hub still independently verifies the purchase and release. Keep all credentials and
 documents out of proxy logs and browser responses.
 
-The scheduled client needs outbound access only. Leave `STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN`
+The scheduled client needs outbound access only. Leave `STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN_FILE` and its legacy counterpart
 unset during normal operation. An isolated rehearsal can set a dedicated local Bearer to call
 `POST /internal/v1/extensions/onprem-release-owner-check` from loopback for the configured
 assignment. Keep Core's internal routes off the public ingress.
+
+In SaaS the exact names matching `studio-lic-[0-9a-f]{32}.1sell.ru` are reserved
+for the Studio license service. Keep them out of storefront maps and store
+onboarding. The storefront wildcard ingress must exclude these names and route
+explicitly registered ones to the dedicated mTLS verifier.
 
 ### Preregistered shops on an isolated installation
 

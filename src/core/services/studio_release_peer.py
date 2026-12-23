@@ -1,7 +1,6 @@
 """Private HTTPS transport for the Studio release profile."""
 
 import os
-import re
 import ssl
 from collections import OrderedDict
 from datetime import timedelta
@@ -18,12 +17,12 @@ from sqlalchemy import text
 from ..db import session_scope
 from . import saas_extension_verifier as wire
 from . import studio_release as licenses
+from . import studio_release_secrets as credentials
 from .storefront_entitlements import MAX_DOCUMENT, PositiveInteger
 from .seller_memberships import lock_active_shop
 
 ENROLL = "/v1/saas/releases/enroll"
 CHECK = "/v1/saas/releases/check"
-CREDENTIAL = r"[A-Za-z0-9._~-]{32,512}"
 _REFRESH_INTERVAL = timedelta(seconds=20)
 _OUTAGE_COOLDOWN = 5
 _REFRESH_LOCK = Lock()
@@ -115,17 +114,15 @@ def configured(trust: licenses.Trust | None) -> Peer | None:
         return None
     try:
         origin = httpx.URL(os.environ["STUDIO_RELEASE_VERIFIER_ORIGIN"])
-        token = os.environ["STUDIO_RELEASE_VERIFIER_TOKEN"]
-        callback = os.environ["STUDIO_RELEASE_OWNER_CALLBACK_TOKEN"]
-        owner_ref_key = os.environ["STUDIO_RELEASE_OWNER_REF_KEY"]
+        token = credentials.bearer("STUDIO_RELEASE_VERIFIER_TOKEN")
+        callback = credentials.bearer("STUDIO_RELEASE_OWNER_CALLBACK_TOKEN")
+        owner_ref_key = credentials.owner_key("STUDIO_RELEASE_OWNER_REF_KEY")
         ca_path = os.environ["STUDIO_RELEASE_VERIFIER_CA_FILE"]
         legacy_tokens = {os.getenv("SAAS_EXTENSION_VERIFIER_TOKEN"), os.getenv("SAAS_EXTENSION_OWNER_CALLBACK_TOKEN")}
         if (
             origin.scheme != "https" or not origin.host or origin.userinfo or origin.query or origin.fragment
             or origin.path != "/" or token == callback or not os.path.isabs(ca_path)
             or token in legacy_tokens or callback in legacy_tokens
-            or any(not re.fullmatch(CREDENTIAL, value) for value in (token, callback))
-            or not re.fullmatch(wire.DIGEST, owner_ref_key)
             or owner_ref_key in {token, callback, *legacy_tokens}
         ):
             return None

@@ -27,6 +27,7 @@ from ..mw.tenant import integration_access_mode
 from . import studio_release as licenses
 from . import studio_release_onprem as delivery
 from . import studio_release_peer as peer
+from . import studio_release_secrets as credentials
 from .seller_memberships import lock_active_shop
 from .studio_release_witness import owner_witness
 
@@ -220,8 +221,8 @@ def _accepted(session, tenant_id: str, trust: licenses.Trust, pin: licenses.Pin,
     ):
         return False
     owner = licenses.current_owner(session, tenant_id)
-    key = os.environ["STUDIO_RELEASE_MTLS_OWNER_REF_KEY"]
-    if (owner is None or owner.revision != scope.owner_revision or len(key) != 64
+    key = credentials.owner_key("STUDIO_RELEASE_MTLS_OWNER_REF_KEY")
+    if (owner is None or owner.revision != scope.owner_revision
             or not compare_digest(delivery.owner_reference(scope, owner.user_id, bytes.fromhex(key)), permit.owner_ref)):
         return False
     target = peer.target_for(session, tenant_id, trust, version=pin.storefront_version, assignment_id=assignment)
@@ -261,7 +262,8 @@ def active(session, tenant_id: str, trust: licenses.Trust | None) -> Permit | No
 
 def _signed_proof(payload: dict, trust: licenses.Trust, now) -> str:
     certificate = x509.load_pem_x509_certificate(_file("STUDIO_RELEASE_MTLS_CERT_FILE", 128 * 1024))
-    key = serialization.load_pem_private_key(_file("STUDIO_RELEASE_MTLS_KEY_FILE", licenses.legacy.MAX_KEY), password=None)
+    key_path = Path(os.environ["STUDIO_RELEASE_MTLS_KEY_FILE"])
+    key = serialization.load_pem_private_key(credentials.private_file(key_path, licenses.legacy.MAX_KEY), password=None)
     public = certificate.public_key()
     if (not isinstance(key, rsa.RSAPrivateKey) or key.key_size < 2048
             or not isinstance(public, rsa.RSAPublicKey)

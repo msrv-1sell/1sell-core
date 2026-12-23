@@ -14,6 +14,7 @@ from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
 from test_studio_design import PUBLIC, ROOT, add_new_current_release, draft, owner_headers, publication, studio
 from test_studio_release_onprem import confirm, feed, prepare
+from test_studio_release_secrets import install_file_sources
 
 from src.core import db
 from src.core.app import create_app
@@ -39,6 +40,7 @@ def token(key, payload):
 
 @pytest.fixture
 def final_release(studio, feed, monkeypatch, tmp_path):
+    install_file_sources(monkeypatch, tmp_path, "STUDIO_RELEASE_MTLS_OWNER_REF_KEY")
     route, request, _ = prepare(studio, monkeypatch)
     confirm(studio, route, request)
     first = studio.shops[0]
@@ -120,6 +122,9 @@ def test_final_continuity_has_no_automatic_fallback_and_preserves_owned_offline_
 
     restarted = TestClient(create_app())
     assert restarted.get(PUBLIC, headers=public).json()["studio_design"] == original
+    with monkeypatch.context() as conflict:
+        conflict.setenv("STUDIO_RELEASE_MTLS_OWNER_REF_KEY", "a" * 64)
+        assert restarted.get(PUBLIC, headers=public).json()["layout"] == "standard"
     assert restarted.get(PUBLIC, headers={"X-Tenant-Id": other}).json()["layout"] == "standard"
     assert restarted.post(route + "/license/start", headers=owner_headers(studio)).status_code == 409
     state = restarted.get(route, headers=owner_headers(studio)).json()

@@ -59,12 +59,28 @@ def is_storefront_payment(request: Request) -> bool:
     )
 
 
-def verified_domains() -> dict[str, str]:
-    return json.loads(os.getenv("SAAS_VERIFIED_DOMAINS", "{}"))
-
-
 DNS_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 RESERVED_STORES = frozenset({"admin", "api", "assets", "demo", "mail", "seller", "www"})
+_STUDIO_LICENSE_HOSTNAME = re.compile(r"studio-lic-[0-9a-f]{32}\.1sell\.ru")
+
+
+def _normalize_storefront_host(host: str) -> str | None:
+    match = re.fullmatch(r"([a-z0-9.-]+)\.?(?::([0-9]{1,5}))?", host.lower())
+    if not match or (match[2] and int(match[2]) > 65535):
+        return None
+    return match[1].removesuffix(".")
+
+
+def is_studio_license_hostname(hostname: str) -> bool:
+    return bool(_STUDIO_LICENSE_HOSTNAME.fullmatch(hostname))
+
+
+def verified_domains() -> dict[str, str]:
+    domains = json.loads(os.getenv("SAAS_VERIFIED_DOMAINS", "{}"))
+    if integration_access_mode() != "saas" or not isinstance(domains, dict):
+        return domains
+    return {host: tenant for host, tenant in domains.items()
+            if not is_studio_license_hostname(_normalize_storefront_host(host) or "")}
 
 
 def self_service_domain() -> str | None:
@@ -80,15 +96,15 @@ def is_self_service_hostname(hostname: str) -> bool:
     if domain and hostname.endswith("." + domain):
         slug = hostname.removesuffix("." + domain)
         # All generated addresses are immediate children of the configured zone.
-        return bool(DNS_LABEL.fullmatch(slug) and slug not in RESERVED_STORES)
+        return bool(DNS_LABEL.fullmatch(slug) and slug not in RESERVED_STORES
+                    and not is_studio_license_hostname(hostname))
     return False
 
 
 def resolve_storefront_host(host: str) -> str | None:
-    match = re.fullmatch(r"([a-z0-9.-]+)\.?(?::([0-9]{1,5}))?", host.lower())
-    if not match or (match[2] and int(match[2]) > 65535):
+    hostname = _normalize_storefront_host(host)
+    if hostname is None or (integration_access_mode() == "saas" and is_studio_license_hostname(hostname)):
         return None
-    hostname = match[1].removesuffix(".")
     tenant_id = verified_domains().get(hostname)
     from ..db import session_scope
     from ..repositories.tenants import TenantsRepository

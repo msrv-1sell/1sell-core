@@ -1,7 +1,5 @@
 """Private live ownership and publication witness for the Studio release verifier."""
 
-import os
-import re
 from hmac import compare_digest
 
 from fastapi import APIRouter, Request
@@ -12,6 +10,7 @@ from ..services import studio_design
 from ..services import studio_release as licenses
 from ..services import studio_release_onprem as delivery
 from ..services import studio_release_peer as peer
+from ..services import studio_release_secrets as credentials
 from ..services.studio_release_witness import WitnessError, owner_witness
 
 router = APIRouter(prefix="/internal/v1/extensions", include_in_schema=False)
@@ -35,9 +34,11 @@ def release_owner_check(inbound: Request, body: peer.WitnessRequest):
 @router.post("/onprem-release-owner-check")
 def onprem_release_owner_check(inbound: Request, body: peer.WitnessRequest):
     inbound.state.seller_private = True
-    credential = os.getenv("STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN", "")
-    if (not re.fullmatch(peer.CREDENTIAL, credential) or inbound.client is None
-            or inbound.client.host not in {"127.0.0.1", "::1"}):
+    if inbound.client is None or inbound.client.host not in {"127.0.0.1", "::1"}:
+        return _error(404, "release_not_available")
+    try:
+        credential = credentials.bearer("STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN")
+    except ValueError:
         return _error(404, "release_not_available")
     supplied = inbound.headers.getlist("Authorization")
     if len(supplied) != 1 or not supplied[0].isascii() or not compare_digest(supplied[0], "Bearer " + credential):

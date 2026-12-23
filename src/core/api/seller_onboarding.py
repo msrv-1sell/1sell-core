@@ -13,7 +13,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from ..db import session_scope
 from ..mw.auth import SELLER_PREFIX
-from ..mw.tenant import integration_access_mode, is_self_service_hostname, resolve_storefront_host, self_service_domain, storefront_tenant, verified_domains
+from ..mw.tenant import (
+    integration_access_mode,
+    is_self_service_hostname,
+    is_studio_license_hostname,
+    resolve_storefront_host,
+    self_service_domain,
+    storefront_tenant,
+    verified_domains,
+)
 from ..repositories.email_otps import EmailOtpsRepository
 from ..repositories.email_outbox import EMAIL_LINK_TTLS, EmailOutboxRepository
 from ..services import saas_legal
@@ -190,6 +198,8 @@ def create_shop(data: ShopRequest, user_id: SellerUser):
         existing = existing_shop(session, user_id)
         if existing:
             if existing["enabled"] and existing["hostname"] == hostname and existing["name"] == data.name:
+                if is_studio_license_hostname(hostname):
+                    raise seller_error(409, "seller_shop_address_unavailable")
                 if mode == "required":
                     session.execute(text("SELECT set_config('app.tenant_id', :tenant, true)"), {"tenant": existing["tenant_id"]})
                     receipt = saas_legal.read_receipt(session, existing["tenant_id"], user_id)

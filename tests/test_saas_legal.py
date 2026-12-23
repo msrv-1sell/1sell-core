@@ -74,6 +74,32 @@ def assert_error(response, status_code, code):
     assert response.status_code == status_code and response.json()["error"]["code"] == code, response.text
 
 
+def test_required_legal_admission_cannot_claim_studio_license_hostname(legal_saas, monkeypatch):
+    client, owner, _, owner_id, _, mail_tenant, configuration = legal_saas
+    label = "studio-lic-" + "0a" * 16
+    hostname = label + ".1sell.ru"
+    monkeypatch.setenv("SAAS_SELF_SERVICE_DOMAIN", "1sell.ru")
+    configuration["admissions"][0].update(slug=label, hostname=hostname)
+    set_manifest(monkeypatch, configuration)
+    approval = saas_legal.approved_snapshot(owner_id)
+    legal = acceptance(saas_legal.display_fields(approval))
+    assert status(client, owner)["eligible"] is False
+    assert_error(client.post(BASE + "/code", headers=owner, json=legal), 403, "seller_legal_unavailable")
+    data = {**legal, "name": "Fixture shop", "slug": label, "code": "001234"}
+    assert_error(client.post(BASE + "/shop", headers=owner, json=data),
+                 409, "seller_shop_address_unavailable")
+    with session_scope(tenant_id=mail_tenant) as session:
+        assert session.scalar(text("SELECT count(*) FROM email_outbox WHERE template=:template"),
+                              {"template": saas_legal.OTP_PURPOSE}) == 0
+        assert session.scalar(text("SELECT count(*) FROM tenants WHERE storefront_hostname=:hostname"),
+                              {"hostname": hostname}) == 0
+    with session_scope(tenant_id="") as session:
+        session.execute(text("""
+            UPDATE tenants SET name=:name, storefront_hostname=:hostname, self_service_owner_id=:owner WHERE id=:shop
+        """), {"name": data["name"], "hostname": hostname, "owner": owner_id, "shop": mail_tenant})
+    assert_error(client.post(BASE + "/shop", headers=owner, json=data), 409, "seller_shop_address_unavailable")
+
+
 def test_required_legal_scope_stale_nonce_and_atomic_concurrent_receipt(legal_saas, runtime_role, monkeypatch):
     client, owner, foreign, owner_id, slug, mail_tenant, configuration = legal_saas
     assert client.get(BASE + "/legal").status_code == 401

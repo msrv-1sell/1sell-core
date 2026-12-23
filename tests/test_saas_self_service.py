@@ -112,6 +112,59 @@ def test_self_service_verifies_mail_and_activates_only_claimed_address(saas):
     assert client.get("/api/v1/catalog/products", headers={"Host": hostname}).status_code == 404
 
 
+def test_studio_license_names_are_reserved_across_storefront_bindings(saas, monkeypatch):
+    client, _, _, mail_shop = saas
+    owner, applicant = account(saas, "owner"), account(saas, "applicant")
+    tenant = shop(saas, "ordinary", owner)["tenant_id"]
+    label = "studio-lic-" + uuid4().hex
+    reserved = label + ".1sell.ru"
+    custom = label + ".example.test"
+    neighboring = (label + "a.1sell.ru", label[:-1] + ".1sell.ru", label[:-1] + "z.1sell.ru")
+    canonical = {custom: tenant, **dict.fromkeys(neighboring, tenant)}
+    legacy_map = {**canonical, reserved: tenant, reserved.upper() + ".:443": tenant}
+    monkeypatch.setenv("SAAS_SELF_SERVICE_DOMAIN", "1sell.ru")
+    monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps(legacy_map))
+    with session_scope(tenant_id="") as session:
+        # A conflicting historical binding must not shadow the service hostname.
+        session.execute(text("UPDATE tenants SET storefront_hostname=:host WHERE id=:tenant"),
+                        {"host": reserved, "tenant": mail_shop})
+
+    def assert_reserved_routes_closed():
+        for value in (reserved, reserved.upper(), reserved + ".", reserved + ":443", reserved.upper() + ".:65535"):
+            headers = {"Host": value, "X-Tenant-Id": tenant}
+            response = client.get("/api/v1/catalog/products", headers=headers)
+            assert response.status_code == 404 and response.json()["error"]["code"] == "storefront_not_found"
+            assert "X-Tenant-Id" not in response.headers
+            assert client.get("/internal/v1/storefront", headers=headers).status_code == 403
+            assert client.get("/internal/v1/storefront/lookup", params={"hostname": value}).status_code == 403
+
+    assert_reserved_routes_closed()
+    scope = f"/api/v1/seller/shops/{tenant}/domains"
+    assert client.get(scope, headers=owner).json() == sorted(canonical)
+    assert client.get(scope, headers=applicant).status_code == 403
+    for host in canonical:
+        response = client.get("/api/v1/catalog/products", headers={"Host": host.upper() + ".:443"})
+        assert response.status_code == 200 and response.headers["X-Tenant-Id"] == tenant
+    monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps(canonical))
+    assert_reserved_routes_closed()
+
+    base = "/api/v1/seller/onboarding"
+    assert client.post(base + "/code", headers=applicant).status_code == 202
+    data = {"name": "Fixture shop", "slug": label, "code": "1234"}
+    rejected = client.post(base + "/shop", headers=applicant, json=data)
+    assert rejected.status_code == 409 and rejected.json()["error"]["code"] == "seller_shop_address_unavailable"
+    # The rejected request leaves the valid code available for a nearby, ordinary address.
+    accepted = client.post(base + "/shop", headers=applicant, json={**data, "slug": label + "b"})
+    assert accepted.status_code == 201
+    claimed = accepted.json()
+    try:
+        assert client.get("/internal/v1/storefront", headers={"Host": claimed["hostname"]}).status_code == 204
+        assert client.get("/api/v1/catalog/products", headers={"Host": claimed["hostname"]}).status_code == 200
+    finally:
+        with session_scope(tenant_id="") as session:
+            session.execute(text("DELETE FROM tenants WHERE id=:id"), {"id": claimed["tenant_id"]})
+
+
 def test_seller_requests_one_pro_invoice_and_reads_own_actual_ai_usage(saas, monkeypatch):
     client, _, _, _ = saas
     owner, foreign = account(saas, "owner"), account(saas, "foreign")

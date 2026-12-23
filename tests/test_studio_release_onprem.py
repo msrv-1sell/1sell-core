@@ -33,6 +33,7 @@ from src.core.services import studio_design
 from src.core.services import studio_release as licenses
 from src.core.services import studio_release_onprem as delivery
 from src.core.tasks.studio_release import refresh_onprem_release
+from test_studio_release_secrets import install_file_sources
 
 LOCAL = "/internal/v1/extensions/onprem-release-owner-check"
 CREDENTIAL = "synthetic-local-studio-witness-0000"
@@ -170,7 +171,8 @@ def confirm(studio, route, request):
     assert result.status_code == 200, result.text
 
 
-def test_onprem_mtls_preserves_scope_restart_expiry_and_revocation(studio, feed, monkeypatch):
+def test_onprem_mtls_preserves_scope_restart_expiry_and_revocation(studio, feed, monkeypatch, tmp_path):
+    install_file_sources(monkeypatch, tmp_path, "STUDIO_RELEASE_MTLS_OWNER_REF_KEY")
     route, request, _ = prepare(studio, monkeypatch)
     confirm(studio, route, request)
     first, second = studio.shops
@@ -178,6 +180,11 @@ def test_onprem_mtls_preserves_scope_restart_expiry_and_revocation(studio, feed,
     revision = draft(studio, first, authoring).json()["draft_version"]
     public = {"X-Tenant-Id": first}
     assert refresh_onprem_release() == "confirmed"
+    with monkeypatch.context() as conflict:
+        conflict.setenv("STUDIO_RELEASE_MTLS_OWNER_REF_KEY", "a" * 64)
+        count = len(feed["seen"])
+        assert refresh_onprem_release() == "unavailable"
+        assert len(feed["seen"]) == count
     assert feed["seen"][-1]["request"]["purpose"] == "runtime"
     with pytest.raises(licenses.StudioReleaseError):
         delivery.refresh(second)
@@ -222,7 +229,8 @@ def test_onprem_mtls_preserves_scope_restart_expiry_and_revocation(studio, feed,
     assert current["published_version"] == state["published_version"]
 
 
-def test_onprem_witness_checks_original_session_and_fences_owner_race(studio, feed, monkeypatch):
+def test_onprem_witness_checks_original_session_and_fences_owner_race(studio, feed, monkeypatch, tmp_path):
+    install_file_sources(monkeypatch, tmp_path, "STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN")
     route, request, digest = prepare(studio, monkeypatch)
     first = studio.shops[0]
     scope = request.scope.model_dump(mode="json")
@@ -234,6 +242,9 @@ def test_onprem_witness_checks_original_session_and_fences_owner_race(studio, fe
     assert studio.client.post(LOCAL, headers=internal, json=request_data).status_code == 404
     assert local.post(LOCAL, headers=owner_headers(studio), json=request_data).status_code == 401
     assert local.post(LOCAL, headers=internal, json=request_data).status_code == 200
+    with monkeypatch.context() as conflict:
+        conflict.setenv("STUDIO_RELEASE_MTLS_LOCAL_WITNESS_TOKEN", CREDENTIAL)
+        assert local.post(LOCAL, headers=internal, json=request_data).status_code == 404
     assert local.post(LOCAL, headers=internal, json={**request_data, "request_sha256": "0"*64}).status_code == 404
     assert local.post(LOCAL, headers=internal, json={**request_data, "scope": {
         **scope, "installation_id": str(uuid4()),

@@ -13,6 +13,7 @@ from src.core.services import studio_design, studio_release_peer as peer
 from test_saas_connector_ownership import owners
 from test_seller_memberships import seller_shops
 from test_studio_design import PUBLIC, ROOT, add_new_current_release, draft, owner_headers, publication, signed, studio
+from test_studio_release_secrets import install_file_sources
 
 CALLBACK_PATH = "/internal/v1/extensions/release-owner-check"
 CREDENTIAL = "synthetic-release-peer-token-for-test"
@@ -96,12 +97,17 @@ def https_release_hub(studio, monkeypatch, tmp_path):
             thread.join(timeout=3)
 
 
-def test_automatic_https_attach_requires_exact_owner_callback_and_published_version(studio, https_release_hub, monkeypatch):
+@pytest.mark.parametrize("source", ["legacy", "file"])
+def test_automatic_https_attach_requires_exact_owner_callback_and_published_version(
+        studio, https_release_hub, monkeypatch, tmp_path, source, caplog):
     state = https_release_hub
     client, (first, _) = studio.client, studio.shops
     route = ROOT.format(first)
     headers = owner_headers(studio)
     public = {"Host": studio.hosts[0]}
+    if source == "file":
+        install_file_sources(monkeypatch, tmp_path, "STUDIO_RELEASE_VERIFIER_TOKEN",
+                             "STUDIO_RELEASE_OWNER_CALLBACK_TOKEN", "STUDIO_RELEASE_OWNER_REF_KEY")
     design = studio_design.initial_design(studio.product_ids[:1])
     revision = draft(studio, first, design).json()["draft_version"]
     started = client.post(route + "/license/start", headers=headers)
@@ -149,6 +155,7 @@ def test_automatic_https_attach_requires_exact_owner_callback_and_published_vers
     assert expired.status_code == 410 and expired.json() == {"detail": {"code": "release_enrollment_expired"}}
     monkeypatch.setenv("STUDIO_RELEASE_OWNER_CALLBACK_TOKEN", CREDENTIAL)
     assert client.get(PUBLIC, headers=public).json()["layout"] == "standard"
+    assert CALLBACK not in caplog.text and CREDENTIAL not in caplog.text
 
 
 def test_saas_restore_refreshes_exact_pinned_history_after_reset(studio, https_release_hub):
