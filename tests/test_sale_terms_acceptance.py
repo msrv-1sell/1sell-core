@@ -1,3 +1,4 @@
+import json
 from uuid import uuid4
 
 import pytest
@@ -9,6 +10,7 @@ from src.core.api.sale_terms import SaleTermsRepository
 from src.core.db import session_scope
 
 from test_agent_checkout import PREFIX, checkout, grant, headers, quote
+from test_agent_yookassa_purchase import buy, sandbox_checkout  # noqa: F401
 
 
 DOCUMENT = "https://example.test/offer-v1"
@@ -171,6 +173,85 @@ def test_quote_acceptance_checks_buyer_shop_and_version(store_terms, monkeypatch
         assert recorded.accepted_at == session.scalar(text("""
             SELECT confirmed_at FROM agent_checkout_quotes WHERE id = :id AND tenant_id = :shop
         """), {"id": subject, "shop": shop})
+
+
+def test_paid_purchase_uses_order_terms_and_pickup_after_quote_expiry(sandbox_checkout):  # noqa: F811
+    client, buyer, agent, url, _, _, controls = sandbox_checkout
+    shop = buyer["X-Tenant-Id"]
+    quote_id = url.rsplit("/", 1)[1]
+    saved_address = "Пункт B, 2"
+    settings = configured_sale()
+    settings["shipping"]["pickup"] = saved_address
+    values = {"shop": shop, "quote": quote_id, "document": DOCUMENT, "settings": json.dumps(settings)}
+    with session_scope(tenant_id=shop) as session:
+        session.execute(text("""
+            INSERT INTO store_sale_terms (tenant_id, version, document_url, settings)
+            VALUES (:shop, 'B', :document, CAST(:settings AS jsonb))
+        """), values)
+    try:
+        confirmed = client.post(f"{url}/confirm", headers=buyer, json=acceptance(shop, "B"))
+        assert confirmed.status_code == 200 and confirmed.headers["X-Sale-Terms-Version"] == "B"
+        purchased = buy(client, url, agent)
+        assert purchased.status_code == 200, purchased.text
+        assert "pickup_address" not in purchased.json()
+        values["order"] = purchased.json()["order_id"]
+        controls["read_override"]["status"] = "succeeded"
+        address_c = "Пункт C, 3"
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("""
+                UPDATE store_sale_terms SET version='C',
+                    settings=jsonb_set(settings, '{shipping,pickup}', to_jsonb(CAST(:pickup AS text)))
+                WHERE tenant_id=:shop
+            """), {**values, "pickup": address_c})
+            session.execute(text("""
+                UPDATE agent_checkout_quotes SET expires_at=now() - interval '1 second'
+                WHERE tenant_id=:shop AND id=:quote
+            """), values)
+            assert SaleTermsRepository(session, shop).find(order_id=values["order"]).version == "B"
+
+        assert client.get(url, headers=buyer).status_code == 410
+        for authorized in (buyer, agent):
+            recovered = client.get(f"{url}/purchase", headers=authorized)
+            assert recovered.status_code == 200
+            assert recovered.headers["Cache-Control"] == "no-store"
+            assert recovered.headers["X-Sale-Terms-Version"] == "B"
+            assert recovered.json()["pickup_address"] == saved_address
+            assert recovered.json()["payment_status"] == "succeeded"
+            assert recovered.json()["order_id"] == values["order"]
+            assert address_c not in recovered.text
+
+        buyer_token = buyer["Authorization"].removeprefix("Bearer ")
+        marker = buyer_token.removeprefix("buyer-123-")
+        for unauthorized, status in (
+            ({"X-Tenant-Id": shop}, 401),
+            (headers(shop, f"buyer-456-{marker}"), 404),
+            (headers(f"other-{shop}", buyer_token), 404),
+            (headers(shop, grant(client, shop, buyer_token)), 404),
+        ):
+            refused = client.get(f"{url}/purchase", headers=unauthorized)
+            assert refused.status_code == status
+            assert "X-Sale-Terms-Version" not in refused.headers and saved_address not in refused.text
+
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("""
+                UPDATE order_deliveries SET shipping='{"method":"delivery","address":{"display":"Private fixture"}}'
+                WHERE tenant_id=:shop AND order_id=:order
+            """), values)
+        delivery = client.get(f"{url}/purchase", headers=buyer)
+        assert delivery.headers["X-Sale-Terms-Version"] == "B"
+        assert "pickup_address" not in delivery.json() and "Private fixture" not in delivery.text
+
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("""
+                DELETE FROM sale_terms_acceptances WHERE tenant_id=:shop AND order_id=:order
+            """), values)
+            assert SaleTermsRepository(session, shop).find(quote_id=quote_id).version == "B"
+        legacy = client.get(f"{url}/purchase", headers=buyer)
+        assert legacy.status_code == 200
+        assert "X-Sale-Terms-Version" not in legacy.headers and legacy.json() == delivery.json()
+    finally:
+        with session_scope(tenant_id=shop) as session:
+            session.execute(text("DELETE FROM store_sale_terms WHERE tenant_id=:shop"), values)
 
 
 def test_saved_address_must_belong_to_order_user_and_shop(store_terms):

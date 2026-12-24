@@ -9,6 +9,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Header, HTTPException, Response, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import text
 
 from ..db import session_scope
 from ..payments.checkout_config import require_new_yookassa_dispatch, resolve_checkout_payment
@@ -400,6 +401,10 @@ class PurchaseResponse(BaseModel):
     refund_summary: RefundSummary | None = None
 
 
+class PurchaseReadResponse(PurchaseResponse):
+    pickup_address: str | None = None
+
+
 PURCHASE_PATH = "/quotes/{quote_id}/purchase"
 
 
@@ -569,7 +574,7 @@ def purchase_quote(
 
 
 @router.get(
-    PURCHASE_PATH, response_model=PurchaseResponse,
+    PURCHASE_PATH, response_model=PurchaseReadResponse, response_model_exclude_unset=True,
     responses={404: {"model": CheckoutError, "description": "Purchase not found within caller scope"}},
 )
 def get_purchase(
@@ -590,4 +595,16 @@ def get_purchase(
             payments.expire_agent_stock(quote, hold)
         elif quote.payment_provider == YOOKASSA_TEST_PROVIDER_NAME:
             payments.refresh_checkout_payment(quote)
-        return purchase_response(quote, payments.repo, stock.get(quote.order_id))
+        recorded = SaleTermsRepository(session, quote.tenant_id).find(order_id=quote.order_id)
+        if recorded is not None:
+            set_acceptance_version(response, recorded.version)
+        pickup = session.scalar(text("""
+            SELECT shipping #>> '{address,display}' FROM order_deliveries
+            WHERE tenant_id=:tenant_id AND order_id=:order_id AND shipping_address_id IS NULL
+              AND shipping->>'method'='pickup'
+              AND jsonb_typeof(shipping #> '{address,display}')='string'
+        """), {"tenant_id": quote.tenant_id, "order_id": quote.order_id})
+        purchase = purchase_response(quote, payments.repo, stock.get(quote.order_id)).model_dump()
+        if pickup and pickup.strip():
+            purchase["pickup_address"] = pickup
+        return purchase
