@@ -177,6 +177,18 @@ def cancel_payment_intent(
     response_model=PaymentRefundSchema,
     status_code=status.HTTP_201_CREATED,
     summary="Create payment refund",
+    responses={409: {
+        "description": (
+            "When test itemized refunds are enabled: fiscal_refund_lines_required or fiscal_refund_snapshot_unavailable."
+        ),
+        "content": {"application/json": {"schema": {
+            "type": "object",
+            "properties": {"error": {"type": "object", "properties": {
+                "code": {"type": "string"}, "message": {"type": "string"},
+                "details": {"type": "object", "additionalProperties": True}, "trace_id": {"type": "string"},
+            }}},
+        }}},
+    }},
 )
 def create_payment_refund(
     payload: PaymentRefundCreateSchema,

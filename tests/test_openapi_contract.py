@@ -122,6 +122,33 @@ def test_order_acceptance_headers_are_documented_only_for_successful_reads(contr
     assert "layout" not in appearance
 
 
+def test_purchase_read_and_test_refund_contract(contract):
+    path = "/agent-checkout/quotes/{quote_id}/purchase"
+    runtime = create_app().openapi()
+    for spec, prefix, previous_name in ((contract, "", "AgentPurchase"), (runtime, "/api/v1", "PurchaseResponse")):
+        read = operation(spec, prefix + path, "get")
+        create = operation(spec, prefix + path, "post")
+        assert response_schema(read) == schema_ref("PurchaseReadResponse")
+        assert response_schema(create) == schema_ref(previous_name)
+        headers = read["responses"]["200"]["headers"]
+        assert headers["X-Sale-Terms-Version"]["required"] is False
+        assert headers["Cache-Control"]["schema"]["enum"] == ["no-store"]
+        assert all(not response.get("headers") for code, response in read["responses"].items() if code != "200")
+        refund = operation(spec, prefix + "/payments/refunds", "post")
+        assert all(code in refund["responses"]["409"]["description"] for code in (
+            "fiscal_refund_lines_required", "fiscal_refund_snapshot_unavailable",
+        ))
+        assert all("/fiscal-refunds" not in path for path in spec["paths"])
+    public_refund = operation(contract, "/payments/refunds", "post")
+    runtime_refund = operation(runtime, "/api/v1/payments/refunds", "post")
+    assert response_schema(public_refund, "409") == schema_ref("ErrorResponse")
+    assert response_schema(runtime_refund, "409") == contract["components"]["schemas"]["ErrorResponse"]
+    read_model = runtime["components"]["schemas"]["PurchaseReadResponse"]
+    assert "pickup_address" in read_model["properties"] and "pickup_address" not in read_model["required"]
+    previous_model = runtime["components"]["schemas"]["PurchaseResponse"]
+    assert "pickup_address" not in previous_model["properties"]
+
+
 def test_saas_tariffs_and_ai_pack_contract(contract):
     api = create_app().openapi()["paths"]
     base = SHOP + "/hosting"
@@ -236,7 +263,7 @@ def test_order_contract_keeps_refund_summary_optional_and_payment_scoped(contrac
     schema = contract["components"]["schemas"]
     for path, methods, model in (
         (PAYMENT, ("get", "post"), "StorefrontOrderPayment"),
-        ("/agent-checkout/quotes/{quote_id}/purchase", ("get", "post"), "AgentPurchase"),
+        ("/agent-checkout/quotes/{quote_id}/purchase", ("post",), "AgentPurchase"),
         ("/orders/{order_id}", ("get",), "BuyerOrderDetail"),
         (SHOP + "/orders/detail", ("get",), "SellerOrderDetail"),
     ):
@@ -245,6 +272,10 @@ def test_order_contract_keeps_refund_summary_optional_and_payment_scoped(contrac
         output = schema[model]["allOf"][-1] if model == "BuyerOrderDetail" else schema[model]
         assert "refund_summary" not in output["required"]
         assert output["properties"]["refund_summary"] == schema_ref("RefundSummary")
+
+    purchase_read = operation(contract, "/agent-checkout/quotes/{quote_id}/purchase", "get")
+    assert response_schema(purchase_read) == schema_ref("PurchaseReadResponse")
+    assert schema["PurchaseReadResponse"]["allOf"][0] == schema_ref("AgentPurchase")
 
     summary = schema["RefundSummary"]
     assert summary["nullable"] and not summary["additionalProperties"]

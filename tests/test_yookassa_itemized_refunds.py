@@ -92,7 +92,12 @@ def test_itemized_refunds_use_saved_receipt_and_read_only_reconciliation(fiscal_
     old_path = client.post(REFUNDS, headers={**integration, "Idempotency-Key": "old-amount"}, json={
         "payment_id": payment, "amount": "1250.50",
     })
-    assert old_path.status_code == 409 and old_path.json()["error"]["code"] == "fiscal_refund_lines_required"
+    assert old_path.status_code == 409
+    envelope = old_path.json()
+    assert set(envelope) == {"error"}
+    assert set(envelope["error"]) == {"code", "message", "trace_id"}
+    assert envelope["error"]["code"] == "fiscal_refund_lines_required"
+    assert all(isinstance(value, str) for value in envelope["error"].values())
     if not supports_items():
         assert options.json()["block_reason"] == "fiscal_refund_provider_unavailable"
         assert request_refund(fiscal_trial, "receipt-0", "unsupported").status_code == 503

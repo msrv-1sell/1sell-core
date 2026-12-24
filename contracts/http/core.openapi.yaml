@@ -1,7 +1,7 @@
 openapi: 3.0.3
 info:
   title: 1sell Core API
-  version: 0.1.46
+  version: 0.1.47
   description: >-
     Публичный и административный REST API ядра 1sell. Описывает каталожные
     эндпоинты (товары, оферы, цены, остатки), корзину, аутентификацию, а также
@@ -1427,6 +1427,16 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorResponse' }
+        '409':
+          description: >-
+            Только при включённом тестовом режиме чеков по позициям.
+            fiscal_refund_lines_required — для частичного возврата с чеком
+            требуется выбор строк исходного чека.
+            fiscal_refund_snapshot_unavailable — исходный режим чека
+            нельзя подтвердить для автоматического частичного возврата.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorResponse' }
         '422':
           description: Не прошла валидация тела запроса
           content:
@@ -1797,10 +1807,20 @@ paths:
       responses:
         '200':
           description: Успешный ответ
+          headers:
+            X-Sale-Terms-Version:
+              description: >-
+                Версия принятой редакции заказа в percent-encoded UTF-8.
+                Заголовок отсутствует, если у заказа нет принятой редакции.
+              required: false
+              schema: { type: string }
+            Cache-Control:
+              required: true
+              schema: { type: string, enum: [no-store] }
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/AgentPurchase'
+                $ref: '#/components/schemas/PurchaseReadResponse'
         '401':
           description: unauthorized — требуется действительный токен указанного типа.
           content:
@@ -3831,6 +3851,16 @@ components:
             type: { type: string, enum: [redirect, client_secret] }
             redirect_url: { type: string, nullable: true }
             client_secret: { type: string, nullable: true }
+    PurchaseReadResponse:
+      allOf:
+        - $ref: '#/components/schemas/AgentPurchase'
+        - type: object
+          properties:
+            pickup_address:
+              type: string
+              description: >-
+                Сохранённый адрес самовывоза именно этой покупки.
+                Поле отсутствует без снимка самовывоза.
     BuyerOrderSummary:
       type: object
       required: [id, status, total, created_at, updated_at, payment_status, currency]

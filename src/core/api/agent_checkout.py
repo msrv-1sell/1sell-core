@@ -24,7 +24,7 @@ from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
 from ..repositories.payments import get_refund_summary
 from .orders_create import configured_shipping, persist_order
-from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
+from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
 from ..services.saas_legal import require_sale_configuration, require_store_policy
 
 
@@ -576,7 +576,13 @@ def purchase_quote(
 
 @router.get(
     PURCHASE_PATH, response_model=PurchaseReadResponse, response_model_exclude_unset=True,
-    responses={404: {"model": CheckoutError, "description": "Purchase not found within caller scope"}},
+    responses={
+        200: {"headers": {
+            "X-Sale-Terms-Version": {**ORDER_ACCEPTANCE_HEADERS["X-Sale-Terms-Version"], "required": False},
+            "Cache-Control": {"required": True, "schema": {"type": "string", "enum": ["no-store"]}},
+        }},
+        404: {"model": CheckoutError, "description": "Purchase not found within caller scope"},
+    },
 )
 def get_purchase(
     quote_id: str, response: Response, buyer_credentials: BuyerBearer, agent_credentials: AgentBearer,

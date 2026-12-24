@@ -259,7 +259,7 @@ def test_http_access_catalog_writes_and_public_fallback(offline, monkeypatch, tm
         tools = client.get(a + "/access", headers=owner)
         assert tools.status_code == 200
         assert tools.json()["extension_compatibility"] == {
-            "core": "0.1.46", "connector_api": "1", "appearance": "appearance-v1",
+            "core": "0.1.47", "connector_api": "1", "appearance": "appearance-v1",
         }
         assert "appearance.write" in tools.json()["operations"]
         assert client.get(a + "/access", headers=visitor).status_code == 403

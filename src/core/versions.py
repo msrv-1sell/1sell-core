@@ -2,6 +2,6 @@
 
 from typing import Final
 
-CORE_API_VERSION: Final[str] = "0.1.46"
+CORE_API_VERSION: Final[str] = "0.1.47"
 CONNECTOR_API_VERSION: Final[str] = "1"
 APPEARANCE_COMPATIBILITY: Final[str] = "appearance-v1"
