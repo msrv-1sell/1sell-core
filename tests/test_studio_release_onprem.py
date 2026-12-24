@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Event, Lock, Thread
+from threading import Event, Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -453,7 +453,8 @@ def enlarged_installation(studio, count):
 
 
 @pytest.mark.parametrize(("count", "use_file"), [(5, False), (12, True)])
-def test_registered_list_enrolls_and_revalidates_each_shop(studio, feed, monkeypatch, tmp_path, count, use_file):
+def test_registered_list_enrolls_and_revalidates_each_shop(studio, feed, monkeypatch, tmp_path, refresh_cursor,
+                                                          count, use_file):
     monkeypatch.delenv("STUDIO_RELEASE_MTLS_SHOP_ID")
     monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
     route = ROOT.format
@@ -504,23 +505,18 @@ def test_registered_list_enrolls_and_revalidates_each_shop(studio, feed, monkeyp
             return studio.client.get(PUBLIC, headers={"X-Tenant-Id": shop}).json()
 
         waiting, proceed = Event(), Event()
-        lock = Lock()
-        arrivals = 0
 
-        def hold_first_batch():
-            nonlocal arrivals
-            with lock:
-                arrivals += 1
-                if arrivals == studio_task.REFRESH_WORKERS:
-                    waiting.set()
+        def hold_first_check():
+            waiting.set()
             assert proceed.wait(3)
 
-        feed["during"] = hold_first_batch
+        feed["during"] = hold_first_check
         studio.clock.now = datetime.now(timezone.utc) + timedelta(seconds=1)
         with ThreadPoolExecutor(max_workers=1) as pool:
             refresh = pool.submit(refresh_onprem_release)
             try:
                 assert waiting.wait(3)
+                assert len(feed["seen"]) == before + 1
                 assert db._engine.pool.checkedout() == 0
                 assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).status_code == 200
             finally:
@@ -565,19 +561,8 @@ def test_registered_list_is_compatible_and_rejects_conflicting_sources(monkeypat
     assert delivery.registered_stores() == tuple(stores)
 
 
-def test_registered_refresh_rotates_through_multiple_slots(monkeypatch):
-    stores = tuple(f"shop-{index}" for index in range(57))
-    observed = []
-    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
-    monkeypatch.setenv("STUDIO_DESIGN_ENABLED", "1")
-    monkeypatch.setenv("STUDIO_RELEASE_MTLS_ENABLED", "1")
-    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
-    monkeypatch.setenv(delivery.STORES_KEY, json.dumps(stores))
-
-    def observe(shop):
-        observed.append(shop)
-        return "confirmed"
-
+@pytest.fixture
+def refresh_cursor(monkeypatch):
     counters = {}
 
     @contextmanager
@@ -586,6 +571,11 @@ def test_registered_refresh_rotates_through_multiple_slots(monkeypatch):
             @contextmanager
             def pipeline(self):
                 yield self
+
+            @contextmanager
+            def lock(self, key, *, timeout, blocking):
+                assert key.endswith(":lock") and timeout > 0 and not blocking
+                yield
 
             def incr(self, key):
                 self.key = key
@@ -601,10 +591,31 @@ def test_registered_refresh_rotates_through_multiple_slots(monkeypatch):
 
         yield Fixture()
 
-    monkeypatch.setattr(studio_task, "_refresh", observe)
     monkeypatch.setattr(studio_task.Redis, "from_url", redis_connection)
+
+
+def test_registered_refresh_rotates_through_multiple_slots(monkeypatch, refresh_cursor):
+    stores = tuple(f"shop-{index}" for index in range(57))
+    observed = []
+    clocks = []
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
+    monkeypatch.setenv("STUDIO_DESIGN_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
+    monkeypatch.setenv(delivery.STORES_KEY, json.dumps(stores))
+
+    def observe(shop):
+        observed.append(shop)
+        if clocks:
+            clocks[0] += 4
+        return "confirmed"
+
+    monkeypatch.setattr(studio_task, "_refresh", observe)
+    monkeypatch.setattr(studio_task, "monotonic", lambda: clocks[0] if clocks else 0)
     for size in (16, 16, 16, 9):
         assert refresh_onprem_release() == {"confirmed": size}
-    assert sorted(observed) == sorted(stores)
-    assert refresh_onprem_release() == {"confirmed": 16}
-    assert set(observed[-16:]) == set(stores[:16])
+    assert tuple(observed) == stores
+    clocks.append(0)
+    for offset in range(0, 16, 4):
+        assert refresh_onprem_release() == {"confirmed": 4}
+        assert tuple(observed[-4:]) == stores[offset:offset + 4]

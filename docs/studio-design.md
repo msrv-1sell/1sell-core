@@ -177,11 +177,12 @@ The owner starts and confirms each shop separately. Core generates and stores th
 reuses a still-active start request in the same session and keeps that session bound until
 confirmation. An open request in another live session cannot be taken over. The Hub verifies
 the purchase against each request and keeps the owner reference consistent for the same
-purchase on the installation. The existing Beat task checks up to sixteen shops
-per run, with up to four concurrent checks. For larger lists the worker uses
-the existing Redis service to advance the batch on each run, even if a run was
-delayed or missed. During normal operation a round takes about 30 seconds per
-batch, plus the time for the selected check. A delayed or unavailable service
+purchase on the installation. The existing Beat task checks shops in sequence.
+With five or more shops it uses the existing Redis service to serialize runs
+and advance a cursor after selecting each shop. A run starts at most sixteen
+checks and stops starting checks after sixteen seconds. The next run continues
+from the next shop even if a run was delayed or missed. In normal operation a
+round takes about 30 seconds per run. Slow checks or an unavailable service
 can extend the interval. The signed display deadline still applies. Publication
 checks the selected shop synchronously. A missing shop or a changed owner
 revision grants no rights.
