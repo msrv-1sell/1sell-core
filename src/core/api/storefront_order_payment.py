@@ -80,8 +80,9 @@ def _dispatch(service, stock, order, hold, *, preferred_host):
             config = resolve_storefront_payment(stock.tenant_id, order_id=order_id, currency=hold.currency,
                                                 session=service.session, preferred_host=preferred_host)
             reserve_receipt(
-                service.session, config, tenant_id=stock.tenant_id, order_id=order_id,
+                service.session, config.receipt, tenant_id=stock.tenant_id, order_id=order_id,
                 payment_id=payment_id, total=order["total"], currency=hold.currency,
+                record_disabled=config.provider == YOOKASSA_TEST_PROVIDER_NAME,
             )
         except ValueError:
             return "unavailable"

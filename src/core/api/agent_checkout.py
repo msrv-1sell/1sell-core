@@ -511,8 +511,9 @@ def purchase_quote(
                 sale_terms.record(accepted, accepted.accepted_at, order_id=order_id)
             try:
                 reserve_receipt(
-                    session, config, tenant_id=tenant_id, order_id=order_id,
+                    session, config.receipt, tenant_id=tenant_id, order_id=order_id,
                     payment_id=payment_id, total=terms.total, currency=terms.currency,
+                    record_disabled=config.provider == YOOKASSA_TEST_PROVIDER_NAME,
                 )
             except ValueError:
                 fail(503, "payment_provider_unavailable", "No agent checkout provider available")
