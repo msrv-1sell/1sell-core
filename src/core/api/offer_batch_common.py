@@ -10,6 +10,7 @@ from ..db import session_scope
 from ..mw.tenant import get_tenant_id
 from ..repositories.offer_batch import OfferBatchRepository
 from ..services.hosting import HostingSkuLimitReached
+from ..services.unf_stock_reconciliation import StockReconciliationError
 from .validation_errors import public_batch_replay, public_validation_errors
 
 
@@ -26,7 +27,7 @@ class BatchResult(BaseModel):
     errors: list[BatchError] | None = None
 
 
-def persist_batch(items, idempotency_key, model, item_name, write):
+def persist_batch(items, idempotency_key, model, item_name, write, *, prepare=None):
     operation = f"{item_name}s:batch"
     tenant_id = get_tenant_id()
     with session_scope(tenant_id=tenant_id) as session:
@@ -41,6 +42,8 @@ def persist_batch(items, idempotency_key, model, item_name, write):
                     raise HTTPException(status_code=409, detail="Idempotency key conflict: different request body")
                 return public_batch_replay(json.loads(bytes(replay.content)), model)
 
+        if prepare is not None:
+            prepare(repository, items)
         errors = []
         for index, raw in enumerate(items):
             try:
@@ -56,6 +59,8 @@ def persist_batch(items, idempotency_key, model, item_name, write):
                 errors.append(BatchError(
                     index=index, code="hosting_sku_limit_reached", message="Hosting SKU limit reached",
                 ))
+            except StockReconciliationError as error:
+                errors.append(BatchError(index=index, code=str(error), message="UNF stock reconciliation required"))
             except (DataError, IntegrityError, ValueError):
                 errors.append(BatchError(
                     index=index, code="validation_error", message=f"Invalid {item_name}",

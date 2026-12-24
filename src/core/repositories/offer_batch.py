@@ -7,10 +7,13 @@ from ..catalog_attributes import catalog_attributes, imported_attributes
 from ..catalog_media import update_catalog_images
 from ..media_scope import validate_managed_media
 from ..services.hosting import HostingSkuLimitReached, sku_slot_available
+from ..services.unf_stock_reconciliation import lock_snapshot_batch, protect_snapshot
 from .batch import BatchRepository
 
 
 class OfferBatchRepository(BatchRepository):
+    _guarded_stock_scopes: frozenset[tuple[str, str]] | None = None
+
     def table(self, name):
         return Table(name, self.metadata, autoload_with=self.session.connection())
 
@@ -47,8 +50,14 @@ class OfferBatchRepository(BatchRepository):
             values, price.updated_at,
         )
 
+    def prepare_stock_updates(self, rows):
+        self._guarded_stock_scopes = lock_snapshot_batch(self.session, self.tenant_id, rows)
+
     def upsert_stock(self, stock):
         self.require_owned_offer(stock.offer_id)
+        scope = (stock.offer_id, stock.warehouse_id)
+        if self._guarded_stock_scopes is None or scope in self._guarded_stock_scopes:
+            protect_snapshot(self.session, self.tenant_id, stock.offer_id, stock.warehouse_id, stock.qty)
         self.upsert(
             "stocks", {"warehouse_id": stock.warehouse_id, "offer_id": stock.offer_id},
             {"qty": stock.qty}, stock.updated_at,

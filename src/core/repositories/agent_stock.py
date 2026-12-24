@@ -5,6 +5,8 @@ import re
 
 from sqlalchemy import literal_column, text
 
+from ..services.unf_stock_reconciliation import record_consumption
+
 
 WAREHOUSE = "main"
 STOCK_HOLD_TTL = timedelta(minutes=15)
@@ -138,3 +140,4 @@ class AgentStockRepository:
                 SET qty = GREATEST(qty - :qty, 0), updated_at = clock_timestamp()
                 WHERE id = :id
             """), [row._asdict() for row in rows])
+            record_consumption(self.session, self.tenant_id, order_id, rows)

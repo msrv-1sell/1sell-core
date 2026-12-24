@@ -35,4 +35,7 @@ def stocks_batch(
     items: List[Dict[str, Any]],
     idempotency_key: Optional[str] = Header(default=None, alias="Idempotency-Key"),
 ):
-    return persist_batch(items, idempotency_key, StockModel, "stock", OfferBatchRepository.upsert_stock)
+    return persist_batch(
+        items, idempotency_key, StockModel, "stock", OfferBatchRepository.upsert_stock,
+        prepare=OfferBatchRepository.prepare_stock_updates,
+    )

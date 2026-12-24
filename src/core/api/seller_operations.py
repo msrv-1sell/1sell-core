@@ -36,6 +36,7 @@ from ..repositories.products_batch import ProductBatchRepository
 from ..services import ai_packs, hosting, paid_legal, saas_legal, seller_sync
 from ..services import on_prem_manual_payment as manual
 from ..services.checkout_shipping import ProviderStatus, cdek_configuration
+from ..services.unf_stock_reconciliation import StockReconciliationError
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
     MANUAL_PAYMENT_CONFIRM,
@@ -187,7 +188,10 @@ def catalog_categories(tenant_id: TenantId, user_id: SellerUser) -> list[SellerC
 
 def save_variant_terms(repository, offer_id, offer):
     repository.upsert_price(PriceModel(offer_id=offer_id, price_type="regular", amount=offer.price, currency="RUB"))
-    repository.upsert_stock(StockModel(offer_id=offer_id, warehouse_id=WAREHOUSE, qty=offer.stock))
+    try:
+        repository.upsert_stock(StockModel(offer_id=offer_id, warehouse_id=WAREHOUSE, qty=offer.stock))
+    except StockReconciliationError as error:
+        raise seller_error(409, str(error)) from None
 
 
 def save_storefront_offer(session, tenant_id, product_id, offer):

@@ -55,6 +55,7 @@ def test_catalog_batches_and_replay_are_tenant_scoped(integration_shops):
         role = session.scalar(text("SELECT current_user"))
     with db._engine.begin() as conn:
         conn.exec_driver_sql(f"GRANT SELECT, INSERT, UPDATE ON offers, prices, stocks TO {role}")
+        conn.exec_driver_sql(f"GRANT SELECT ON unf_stock_guards TO {role}")
         conn.exec_driver_sql(f"GRANT USAGE ON SEQUENCE prices_id_seq, stocks_id_seq TO {role}")
         conn.execute(text("UPDATE api_keys SET role = 'readwrite' WHERE key = :key"), {"key": reader})
 

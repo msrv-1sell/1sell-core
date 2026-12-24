@@ -818,6 +818,7 @@ def test_seller_publishes_priced_stocked_variant_atomically(seller_shops, monkey
         conn.exec_driver_sql(f"GRANT SELECT ON categories, hosting_invoices, tenant_hosting_plans, agent_stock_reservations, "
                              f"agent_stock_reservation_items TO {role}")
         conn.exec_driver_sql(f"GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO {role}")
+        conn.exec_driver_sql(f"GRANT UPDATE ON unf_stock_guards TO {role}")
     monkeypatch.setitem(SKU_LIMITS, HostingPlan.FREE, 1)
     monkeypatch.setenv("SAAS_VERIFIED_DOMAINS", json.dumps({
         "shop-a.example.test": shop_a, "shop-b.example.test": shop_b,
@@ -890,7 +891,26 @@ def test_seller_publishes_priced_stocked_variant_atomically(seller_shops, monkey
         assert offers[first["sku"]]["price"]["amount"] == 3199.10
         assert offers[first["sku"]]["available_quantity"] == 0
         assert offers[extra["sku"]]["price"]["amount"] == 1499.50
+
+        with db._engine.begin() as conn:
+            conn.execute(text("""
+                INSERT INTO unf_stock_guards (stock_id, tenant_id, source_id, active, revision)
+                SELECT id, :tenant, :source, true, 1 FROM stocks WHERE offer_id=:offer AND warehouse_id='main'
+            """), {"tenant": shop_a, "source": uuid4(), "offer": first["id"]})
+        forbidden = {"price": "11.00", "stock": 4}
+        increased = client.patch(f"{url}/variant", params=change, headers=owner, json=forbidden)
+        assert increased.status_code == 409 and increased.json()["error"]["code"] == "unf_stock_reconciliation_required"
+        increased = client.put(f"{url}/variant", params=scope, headers=owner, json={**forbidden, "sku": first["sku"]})
+        assert increased.status_code == 409 and increased.json()["error"]["code"] == "unf_stock_reconciliation_required"
+        increased = client.put(url, headers=owner, json={**payload, "offer": {**forbidden, "sku": first["sku"]}})
+        assert increased.status_code == 409 and increased.json()["error"]["code"] == "unf_stock_reconciliation_required"
+        offers = {o["sku"]: o for o in client.get(listing, headers={"Host": "shop-a.example.test"}).json()}
+        assert offers[first["sku"]]["price"]["amount"] == 3199.10
+        assert offers[first["sku"]]["available_quantity"] == 0
+        assert client.patch(f"{url}/variant", params=change, headers=owner, json=updated).status_code == 200
     finally:
+        with db._engine.begin() as conn:
+            conn.execute(text("DELETE FROM unf_stock_guards WHERE tenant_id=:tenant"), {"tenant": shop_a})
         with db.session_scope(tenant_id=shop_a) as session:
             for table in ("prices", "stocks"):
                 session.execute(text(f"""
