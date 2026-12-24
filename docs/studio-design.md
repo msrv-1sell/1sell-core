@@ -164,7 +164,10 @@ explicitly registered ones to the dedicated mTLS verifier.
 The release verifier also has an opt-in rehearsal mode for shops approved before the owner
 starts enrollment. In the existing on-prem mTLS configuration, set
 `STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED=1` and
-`STUDIO_RELEASE_MTLS_REGISTERED_STORES` to a JSON array of one to four exact shop IDs.
+`STUDIO_RELEASE_MTLS_REGISTERED_STORES` to a nonempty JSON array of unique, exact shop IDs.
+Alternatively set `STUDIO_RELEASE_MTLS_REGISTERED_STORES_FILE` to an absolute path
+to that array in UTF-8. Choose one source. The configuration document may contain
+up to 64 KiB.
 Leave `STUDIO_RELEASE_MTLS_SHOP_ID` and `STUDIO_RELEASE_MTLS_ASSIGNMENT_ID` unset.
 The installation, client certificate and current pinned release are shared by the listed shops.
 Register the same shop IDs and release at the Hub. Its preregistered installation mode is
@@ -174,8 +177,14 @@ The owner starts and confirms each shop separately. Core generates and stores th
 reuses a still-active start request in the same session and keeps that session bound until
 confirmation. An open request in another live session cannot be taken over. The Hub verifies
 the purchase against each request and keeps the owner reference consistent for the same
-purchase on the installation. Beat checks the confirmed assignments of all configured shops,
-including when one is unavailable. A missing shop or a changed owner revision grants no rights.
+purchase on the installation. The existing Beat task checks up to sixteen shops
+per run, with up to four concurrent checks. For larger lists the worker uses
+the existing Redis service to advance the batch on each run, even if a run was
+delayed or missed. During normal operation a round takes about 30 seconds per
+batch, plus the time for the selected check. A delayed or unavailable service
+can extend the interval. The signed display deadline still applies. Publication
+checks the selected shop synchronously. A missing shop or a changed owner
+revision grants no rights.
 After a refund, a newly confirmed purchase can authorize a replacement publication. The old
 publication remains in history. Showing a replacement requires an explicit publication by
 the current owner and a fresh display decision for its new publication UUID.

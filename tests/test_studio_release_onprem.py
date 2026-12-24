@@ -4,9 +4,10 @@ import ssl
 import subprocess
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from threading import Thread
+from threading import Event, Lock, Thread
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ from src.core.services import storefront_appearance as appearance
 from src.core.services import studio_design
 from src.core.services import studio_release as licenses
 from src.core.services import studio_release_onprem as delivery
+from src.core.tasks import studio_release as studio_task
 from src.core.tasks.studio_release import refresh_onprem_release
 from test_studio_release_secrets import install_file_sources
 
@@ -118,7 +120,7 @@ def feed(studio, monkeypatch, tmp_path):
             self.end_headers()
             if http_status == 200:
                 state["sequence"] += 1
-                status = state["decision"]
+                status = state.get("decisions", {}).get(store, state["decision"])
                 document = state["replay"] or signed(
                     studio, request["scope"], sequence=state["sequence"], status=status,
                     display=witness["published"] and status == "confirmed", term=False,
@@ -421,3 +423,188 @@ def test_registered_stores_create_and_refresh_independent_assignments(studio, fe
         with db._engine.begin() as conn:
             conn.execute(text("DELETE FROM seller_memberships WHERE tenant_id=:shop"), {"shop": outside})
             conn.execute(text("DELETE FROM tenants WHERE id=:shop"), {"shop": outside})
+
+
+@contextmanager
+def enlarged_installation(studio, count):
+    extra = {f"shop-{uuid4().hex}": f"product-{uuid4().hex}" for _ in range(count - len(studio.shops))}
+    outside = "outside-" + uuid4().hex
+    owner = studio.accounts["owner_a"][1]
+    with db._engine.begin() as conn:
+        conn.execute(text("UPDATE seller_memberships SET user_id=:owner WHERE tenant_id=:shop AND role='owner'"),
+                     {"owner": owner, "shop": studio.shops[1]})
+        for shop in (*extra, outside):
+            conn.execute(text("INSERT INTO tenants (id, name) VALUES (:shop, 'Test')"), {"shop": shop})
+            conn.execute(text("INSERT INTO seller_memberships (tenant_id, user_id, role) VALUES (:shop,:user,'owner')"),
+                         {"shop": shop, "user": owner})
+        for shop, product in extra.items():
+            conn.execute(text("INSERT INTO products (tenant_id, id, external_id, title) "
+                              "VALUES (:shop,:product,:product,'Test product')"), {"shop": shop, "product": product})
+    try:
+        yield dict(zip(studio.shops, studio.product_ids)) | extra, outside
+    finally:
+        with db._engine.begin() as conn:
+            for shop in (*extra, outside):
+                for table in ("storefront_studio_designs", "storefront_studio_decisions", "storefront_studio_assignments",
+                              "storefront_studio_drafts", "storefront_appearance_templates", "storefront_appearance",
+                              "storefront_appearance_publications", "products", "seller_memberships"):
+                    conn.execute(text(f"DELETE FROM {table} WHERE tenant_id=:shop"), {"shop": shop})
+                conn.execute(text("DELETE FROM tenants WHERE id=:shop"), {"shop": shop})
+
+
+@pytest.mark.parametrize(("count", "use_file"), [(5, False), (12, True)])
+def test_registered_list_enrolls_and_revalidates_each_shop(studio, feed, monkeypatch, tmp_path, count, use_file):
+    monkeypatch.delenv("STUDIO_RELEASE_MTLS_SHOP_ID")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
+    route = ROOT.format
+    actor = owner_headers(studio)
+    start = "/license/start"
+    confirm_path = "/license/confirm"
+    with enlarged_installation(studio, count) as (shops, outside):
+        shop_ids = tuple(shops)
+
+        def mount(registered):
+            raw = json.dumps(registered)
+            if use_file:
+                path = tmp_path / f"stores-{len(registered)}.json"
+                path.write_text(raw, encoding="utf-8")
+                monkeypatch.setenv(delivery.STORES_KEY + "_FILE", str(path))
+            else:
+                monkeypatch.setenv(delivery.STORES_KEY, raw)
+            feed.update(allowed_stores=registered, concurrent=True)
+
+        mount(shop_ids[:4] if use_file else shop_ids)
+        installation_id = licenses.trust_configuration().installation_id
+        assert studio.client.post(route(outside) + start, headers=actor).status_code == 404
+        assignments, designs, versions = {}, {}, {}
+        for index, (shop, product) in enumerate(shops.items()):
+            if use_file and index in {4, 5}:
+                assert studio.client.post(route(shop) + start, headers=actor).status_code == 404
+                assert refresh_onprem_release() == {"confirmed": index}
+                mount(shop_ids[:5] if index == 4 else shop_ids)
+                assert licenses.trust_configuration().installation_id == installation_id
+            created = studio.client.post(route(shop) + start, headers=actor)
+            assert created.status_code == 201
+            assignments[shop] = created.json()
+            payload = {"assignment_id": created.json()["assignment_id"]}
+            assert studio.client.post(route(outside) + confirm_path, headers=actor, json=payload).status_code == 404
+            assert studio.client.post(route(shop) + confirm_path, headers=actor, json=payload).status_code == 200
+            designs[shop] = studio_design.initial_design([product])
+            edited = draft(studio, shop, designs[shop]).json()["draft_version"]
+            versions[shop] = publication(studio, shop, edited)["published_version"]
+        first, *_, revoked, transferred = shops
+        assert len({item["assignment_id"] for item in assignments.values()}) == count
+        before = len(feed["seen"])
+        repeated = {"assignment_id": assignments[first]["assignment_id"]}
+        assert studio.client.post(route(first) + confirm_path, headers=actor, json=repeated).status_code == 200
+        assert studio.client.post(route(transferred) + confirm_path, headers=actor, json=repeated).status_code == 404
+        assert len(feed["seen"]) == before
+
+        def display(shop):
+            return studio.client.get(PUBLIC, headers={"X-Tenant-Id": shop}).json()
+
+        waiting, proceed = Event(), Event()
+        lock = Lock()
+        arrivals = 0
+
+        def hold_first_batch():
+            nonlocal arrivals
+            with lock:
+                arrivals += 1
+                if arrivals == studio_task.REFRESH_WORKERS:
+                    waiting.set()
+            assert proceed.wait(3)
+
+        feed["during"] = hold_first_batch
+        studio.clock.now = datetime.now(timezone.utc) + timedelta(seconds=1)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            refresh = pool.submit(refresh_onprem_release)
+            try:
+                assert waiting.wait(3)
+                assert db._engine.pool.checkedout() == 0
+                assert studio.client.get(PUBLIC, headers={"X-Tenant-Id": first}).status_code == 200
+            finally:
+                proceed.set()
+            assert refresh.result(timeout=12) == {"confirmed": count}
+        feed["during"] = None
+        assert {record["request"]["scope"]["store_id"] for record in feed["seen"][before:]} == set(shops)
+        assert all(display(shop)["studio_design"] == designs[shop] for shop in shops)
+        owner, other = (studio.accounts[name][1] for name in ("owner_a", "owner_b"))
+        with db._engine.begin() as conn:
+            conn.execute(text("UPDATE seller_memberships SET user_id=:other WHERE tenant_id=:shop AND user_id=:owner"),
+                         {"shop": transferred, "owner": owner, "other": other})
+        feed["decisions"] = {revoked: "revoked"}
+        studio.clock.now += timedelta(seconds=1)
+        assert refresh_onprem_release() == {"confirmed": count - 2, "revoked": 1, "unavailable": 1}
+        assert all(display(shop)["layout"] == ("standard" if shop in {revoked, transferred} else "editorial")
+                   for shop in shops)
+        for affected, credentials in ((revoked, actor), (transferred, owner_headers(studio, "owner_b"))):
+            state = studio.client.get(route(affected), headers=credentials).json()
+            assert state["draft"] == designs[affected] and state["published_version"] == versions[affected]
+            assert not state["can_publish"]
+
+
+@pytest.mark.parametrize("value", ['[]', '["well","well"]', '[".."]', '[1]', '{"shop":1}', '[' * 1200])
+def test_registered_list_rejects_empty_repeated_or_invalid_ids(monkeypatch, value):
+    monkeypatch.setenv(delivery.STORES_KEY, value)
+    with pytest.raises(ValueError):
+        delivery.registered_stores()
+
+
+def test_registered_list_is_compatible_and_rejects_conflicting_sources(monkeypatch, tmp_path):
+    for count in range(1, 5):
+        stores = [f"shop-{index}" for index in range(count)]
+        monkeypatch.setenv(delivery.STORES_KEY, json.dumps(stores))
+        assert delivery.registered_stores() == tuple(stores)
+    path = tmp_path / "store-list"
+    path.write_text(json.dumps(stores), encoding="utf-8")
+    monkeypatch.setenv(delivery.STORES_KEY + "_FILE", str(path))
+    with pytest.raises(ValueError):
+        delivery.registered_stores()
+    monkeypatch.delenv(delivery.STORES_KEY)
+    assert delivery.registered_stores() == tuple(stores)
+
+
+def test_registered_refresh_rotates_through_multiple_slots(monkeypatch):
+    stores = tuple(f"shop-{index}" for index in range(57))
+    observed = []
+    monkeypatch.setenv("INTEGRATION_ACCESS_MODE", "on-prem")
+    monkeypatch.setenv("STUDIO_DESIGN_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_ENABLED", "1")
+    monkeypatch.setenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES_ENABLED", "1")
+    monkeypatch.setenv(delivery.STORES_KEY, json.dumps(stores))
+
+    def observe(shop):
+        observed.append(shop)
+        return "confirmed"
+
+    counters = {}
+
+    @contextmanager
+    def redis_connection(*args, **kwargs):
+        class Fixture:
+            @contextmanager
+            def pipeline(self):
+                yield self
+
+            def incr(self, key):
+                self.key = key
+                counters[key] = counters.get(key, 0) + 1
+                return self
+
+            def expire(self, key, ttl):
+                assert key == self.key and ttl > 0
+                return self
+
+            def execute(self):
+                return counters[self.key], True
+
+        yield Fixture()
+
+    monkeypatch.setattr(studio_task, "_refresh", observe)
+    monkeypatch.setattr(studio_task.Redis, "from_url", redis_connection)
+    for size in (16, 16, 16, 9):
+        assert refresh_onprem_release() == {"confirmed": size}
+    assert sorted(observed) == sorted(stores)
+    assert refresh_onprem_release() == {"confirmed": 16}
+    assert set(observed[-16:]) == set(stores[:16])

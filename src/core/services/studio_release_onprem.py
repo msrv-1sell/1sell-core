@@ -26,7 +26,8 @@ DECISION_PATH = "/v1/studio-release/decision.signed"
 ENROLLMENT_PATH = "/v1/studio-release/enroll"
 WITNESS_HEADER = "X-1sell-Studio-Witness"
 HTTP_DEADLINE = 4
-REGISTERED_STORES_LIMIT = 4
+STORE_DOCUMENT_BYTES = 64 * 1024
+STORES_KEY = "STUDIO_RELEASE_MTLS_REGISTERED_STORES"
 
 
 def enabled() -> bool:
@@ -38,11 +39,26 @@ def registered_mode() -> bool:
 
 
 def registered_stores() -> tuple[str, ...]:
-    raw = os.getenv("STUDIO_RELEASE_MTLS_REGISTERED_STORES", "")
-    if len(raw) > 1024 or any(os.getenv("STUDIO_RELEASE_MTLS_" + name) for name in ("SHOP_ID", "ASSIGNMENT_ID")):
+    raw, filename = os.getenv(STORES_KEY), os.getenv(STORES_KEY + "_FILE")
+    if (raw is None) == (filename is None) or any(
+        os.getenv("STUDIO_RELEASE_MTLS_" + name) for name in ("SHOP_ID", "ASSIGNMENT_ID")
+    ):
         raise ValueError("Invalid Studio registered stores")
-    stores = json.loads(raw)
-    if (not isinstance(stores, list) or not 1 <= len(stores) <= REGISTERED_STORES_LIMIT
+    if filename is not None:
+        path = Path(filename)
+        if not path.is_absolute():
+            raise ValueError("Invalid Studio registered stores file")
+        try:
+            raw = licenses.legacy._read_file(path, STORE_DOCUMENT_BYTES).decode("utf-8")
+        except OSError:
+            raise ValueError("Invalid Studio registered stores file") from None
+    if raw is None or len(raw.encode("utf-8")) > STORE_DOCUMENT_BYTES:
+        raise ValueError("Invalid Studio registered stores")
+    try:
+        stores = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise ValueError("Invalid Studio registered stores") from None
+    if (not isinstance(stores, list) or not stores
             or any(not isinstance(shop, str) or not re.fullmatch(licenses.legacy.ID_PATTERN, shop) for shop in stores)
             or len(stores) != len(set(stores))):
         raise ValueError("Invalid Studio registered stores")
