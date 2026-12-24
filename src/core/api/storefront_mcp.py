@@ -131,7 +131,8 @@ def use_grant(name: str, arguments: BaseModel, origin: str, credentials: HTTPAut
     elif name == "purchase_quote":
         result = checkout.purchase_quote(arguments.quote_id, response, credentials, arguments.quote_id)
     else:
-        result = checkout.get_purchase(arguments.quote_id, response, None, credentials)
+        purchase = checkout.get_purchase(arguments.quote_id, response, None, credentials)
+        return purchase.model_dump(mode="json", include=set(checkout.PurchaseResponse.model_fields))
     data = result.model_dump(mode="json", exclude={"buyer_id"})
     if name in {"create_quote", "get_quote"}:
         data["confirmation_url"] = f"{origin}/agent-checkout/quotes/{result.id}"

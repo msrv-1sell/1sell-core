@@ -144,6 +144,9 @@ def test_mcp_checkout_reuses_confirmation_limits_and_one_payment(storefronts, mo
     assert bought["payment_status"] == "requires_action", bought
     assert bought["next_action"]["type"] == "redirect"
     assert call(client, host, "purchase_quote", quote_id, agent)["structuredContent"] == bought
+    rest_purchase = client.get(url.removesuffix("/confirm") + "/purchase", headers={"Host": host, **agent})
+    assert rest_purchase.status_code == 200 and rest_purchase.headers["X-Sale-Terms-Version"] == a["terms_version"]
+    assert rest_purchase.json()["pickup_address"] == configured_sale()["shipping"]["pickup"]
     assert call(client, host, "get_purchase", quote_id, agent)["structuredContent"] == bought
     assert called == [bought["order_id"]]
     with session_scope(tenant_id=a["tenant"]) as session:

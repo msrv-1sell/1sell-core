@@ -580,7 +580,7 @@ def purchase_quote(
 def get_purchase(
     quote_id: str, response: Response, buyer_credentials: BuyerBearer, agent_credentials: AgentBearer,
     x_tenant_id: ShopHeader = "default",
-):
+) -> PurchaseReadResponse:
     """Read the recorded order and current provider payment state."""
     response.headers["Cache-Control"] = "no-store"
     with session_scope() as session:
@@ -607,4 +607,4 @@ def get_purchase(
         purchase = purchase_response(quote, payments.repo, stock.get(quote.order_id)).model_dump()
         if pickup and pickup.strip():
             purchase["pickup_address"] = pickup
-        return purchase
+        return PurchaseReadResponse.model_validate(purchase)
