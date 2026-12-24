@@ -43,6 +43,8 @@ def _handle_service_error(exc: ValueError) -> HTTPException:
             status_code=status.HTTP_404_NOT_FOUND,
             detail={"code": "refund_not_found", "message": "Refund not found"},
         )
+    if message in {"fiscal_refund_lines_required", "fiscal_refund_snapshot_unavailable"}:
+        return HTTPException(status_code=409, detail={"code": message})
     if message == "invalid_signature":
         return HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -70,6 +70,9 @@ def _candidates(tenant: str, sweep: Sweep, limit: int):
                 FROM known_payments AS p JOIN payment_refunds AS r ON r.payment_id = p.id AND r.currency = p.currency
                 WHERE r.retry_deadline IS NOT NULL AND nullif(r.provider_refund_id, '') IS NOT NULL
                   AND ((p.status = 'succeeded' AND r.status = 'pending')
+                    OR (p.status IN ('succeeded', 'refunded') AND r.status = 'succeeded'
+                        AND r.payload->>'itemized_receipt' = 'true'
+                        AND COALESCE(r.payload->>'receipt_registration', 'pending') = 'pending')
                     OR (p.status = 'refunded' AND r.status = 'succeeded' AND r.amount = p.amount
                         AND r.payload->>'receipt_registration' = 'pending'))
                 UNION ALL

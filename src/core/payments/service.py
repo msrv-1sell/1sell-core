@@ -14,6 +14,7 @@ from ..repositories import payment_discrepancies
 from ..repositories.agent_stock import AgentStockRepository, is_on_prem_checkout_hold
 from ..repositories.payments import PaymentsRepository
 from ..services.on_prem_manual_payment import snapshot_for_hold
+from . import refund_receipts as fiscal
 from .schemas import (
     NextAction,
     PaymentIntentCreateSchema,
@@ -28,6 +29,7 @@ from .receipts import finish_pending_registration, has_pending_registration, loa
 from .connectors.yookassa import (
     IDEMPOTENCY_WINDOW,
     YOOKASSA_TEST_PROVIDER_NAME,
+    YooKassaError,
     YooKassaReadMismatch,
     YooKassaTestConnector,
 )
@@ -361,6 +363,10 @@ class PaymentService:
     # -------------------------------------------------------------------------
     # Refunds
     def _reserved_test_connector(self, payment: dict[str, Any]) -> YooKassaTestConnector:
+        reservation = self._test_payment_reservation(payment)
+        return reserved_yookassa(reservation, session=self.session)
+
+    def _test_payment_reservation(self, payment: dict[str, Any]):
         tenant_id = self.session.scalar(text("SELECT current_setting('app.tenant_id', true)"))
         order_id = payment["order_id"]
         order = self._get_order(order_id)
@@ -396,7 +402,7 @@ class PaymentService:
             raise ValueError("payment_provider_unavailable") from None
         if not expected_amount.is_finite() or expected_amount != payment["amount"]:
             raise ValueError("payment_provider_unavailable")
-        return reserved_yookassa(reservation, session=self.session)
+        return reservation
 
     @staticmethod
     def _test_payment_terms(payment: dict[str, Any]) -> dict[str, Any]:
@@ -410,6 +416,7 @@ class PaymentService:
 
     def _reserve_test_refund(
         self, payment: dict[str, Any], amount: Decimal, request_key: str | None,
+        *, allocation=None, owner_revision=None, recheck=None,
     ) -> dict[str, Any]:
         if not request_key or len(request_key) > 255:
             raise ValueError("yookassa_refund_idempotency_key_required")
@@ -417,7 +424,7 @@ class PaymentService:
         refunds = self.repo.list_refunds_for_payment(payment["id"])
         for refund in refunds:
             if refund["request_key_hash"] == key_hash:
-                if refund["amount"] != amount:
+                if refund["amount"] != amount or (refund["payload"] or {}).get(fiscal.ITEMIZED):
                     raise ValueError("yookassa_refund_idempotency_conflict")
                 return refund
 
@@ -433,22 +440,32 @@ class PaymentService:
             raise ValueError("yookassa_invalid_refund_amount")
         refund_id = f"pr_{uuid.uuid4().hex}"
         self.repo.create_refund(
-            refund_id, payment["id"], amount, payment["currency"], "created", {},
+            refund_id, payment["id"], amount, payment["currency"], "created",
+            {fiscal.ITEMIZED: True} if allocation is not None else {},
             request_key_hash=key_hash,
             retry_deadline=datetime.now(timezone.utc) + IDEMPOTENCY_WINDOW - timedelta(minutes=1),
         )
+        if allocation is not None:
+            fiscal.save_allocation(self.session, payment["tenant_id"], refund_id, owner_revision, allocation)
         self.session.commit()
         # The reservation survives a lost response. Retake the payment lock
         # before reading the dispatch state or applying a provider result.
+        if recheck is not None:
+            recheck()
         self.repo.get_by_id(payment["id"], lock=True)
         return self.repo.get_refund(refund_id)
 
     @staticmethod
     def _refund_receipt_pending(payment, refund) -> bool:
+        payload = refund["payload"] or {}
         return (
-            payment["status"] == "refunded" and refund["status"] == "succeeded"
-            and payment["amount"] == refund["amount"] and bool(refund["provider_refund_id"])
-            and (refund["payload"] or {}).get("receipt_registration") == "pending"
+            refund["status"] == "succeeded" and bool(refund["provider_refund_id"])
+            and (
+                (payload.get(fiscal.ITEMIZED) and payment["status"] in {"succeeded", "refunded"}
+                 and payload.get("receipt_registration") in {None, "pending"})
+                or (payment["status"] == "refunded" and payment["amount"] == refund["amount"]
+                    and payload.get("receipt_registration") == "pending")
+            )
         )
 
     def _dispatch_test_refund(
@@ -467,6 +484,9 @@ class PaymentService:
         )
         terms = self._test_payment_terms(payment)
         terms["payment_amount"] = terms.pop("amount")
+        payload = refund["payload"] or {}
+        if payload.get(fiscal.ITEMIZED) and not known_refund:
+            terms["receipt"] = fiscal.provider_receipt(self.session, payment, refund)
         try:
             result = connector.dispatch_test_refund(
                 **terms, amount=refund["amount"], refund_id=refund["id"],
@@ -488,9 +508,9 @@ class PaymentService:
             raise
         # Do not copy the payment receipt or the provider's raw response.
         # The 0.1.0 connector does not expose a refund registration status.
-        payload = refund["payload"] or {}
         registration = getattr(result, "receipt_registration", None)
-        if (refund["amount"] == payment["amount"] and registration in ("pending", "succeeded", "canceled")
+        if ((payload.get(fiscal.ITEMIZED) or refund["amount"] == payment["amount"])
+                and registration in fiscal.REGISTRATION_STATES
                 and payload.get("receipt_registration") not in ("succeeded", "canceled")):
             payload = {**payload, "receipt_registration": registration}
         if receipt_only:
@@ -512,6 +532,78 @@ class PaymentService:
             payment_discrepancies.resolve(self.session, tenant_id, order_id, "refund", refund["id"])
         return self._build_refund_model(self.repo.get_refund(refund["id"]))
 
+    def fiscal_refund_payment(self, tenant_id, order_id, payment_id=None):
+        latest_id = self.repo.latest_id_for_order(order_id)
+        payment = self.repo.get_by_id(latest_id, lock=payment_id is not None) if latest_id else None
+        if (payment is None or payment["tenant_id"] != tenant_id or payment["order_id"] != order_id
+                or payment["provider"] != YOOKASSA_TEST_PROVIDER_NAME or payment["currency"] != "RUB"
+                or (payment_id is not None and payment_id != latest_id)):
+            raise ValueError("fiscal_refund_not_found")
+        return payment
+
+    def fiscal_refund_options(self, payment):
+        snapshot = fiscal.original_receipt(self.session, payment)
+        refunds = sorted(self.repo.list_refunds_for_payment(payment["id"]), key=lambda row: (row["created_at"], row["id"]))
+        allocations = fiscal.load_allocations(self.session, payment)
+        lines, blocked = fiscal.available_lines(snapshot.receipt if snapshot else None, refunds, allocations)
+        if payment["status"] != "succeeded":
+            blocked = "fiscal_refund_payment_not_refundable"
+        elif blocked is None and snapshot.registration_status != "succeeded":
+            blocked = "fiscal_refund_receipt_not_registered"
+        elif blocked is None and not any(Decimal(line["available_quantity"]) > 0 for line in lines):
+            blocked = "fiscal_refund_line_unavailable"
+        return lines, blocked, refunds, allocations
+
+    def create_fiscal_refund(self, payment, requested, request_key, owner_revision, recheck):
+        selected = fiscal.normalized_lines(requested)
+        lines, blocked, refunds, allocations = self.fiscal_refund_options(payment)
+        key_hash = sha256(request_key.encode()).hexdigest()
+        refund = next((row for row in refunds if row["request_key_hash"] == key_hash), None)
+        if refund is not None:
+            saved = allocations.get(refund["id"], [])
+            if selected != {line["line_id"]: Decimal(line["quantity"]) for line in saved}:
+                raise ValueError("fiscal_refund_idempotency_conflict")
+            if refund["status"] in {"failed", "succeeded"} or refund["provider_refund_id"]:
+                return fiscal.result_view(refund, saved), False
+            if fiscal.allocation_revision(self.session, payment["tenant_id"], refund["id"]) != owner_revision:
+                raise ValueError("fiscal_refund_owner_changed")
+            if datetime.now(timezone.utc) >= refund["retry_deadline"]:
+                return fiscal.result_view(refund, saved), True
+        elif blocked is not None:
+            raise ValueError(blocked)
+
+        try:
+            connector = self._reserved_test_connector(payment)
+        except ValueError:
+            if refund is not None:
+                return fiscal.result_view(refund, saved), True
+            raise ValueError("fiscal_refund_provider_unavailable") from None
+        if not fiscal.connector_accepts_receipt(connector):
+            if refund is not None:
+                return fiscal.result_view(refund, saved), True
+            raise ValueError("fiscal_refund_provider_unavailable")
+        if refund is None:
+            saved = fiscal.allocate(lines, selected)
+            amount = sum(Decimal(line["amount"]) for line in saved)
+            if amount >= payment["amount"]:
+                raise ValueError("fiscal_refund_invalid_amount")
+            try:
+                refund = self._reserve_test_refund(
+                    payment, amount, request_key, allocation=saved, owner_revision=owner_revision, recheck=recheck,
+                )
+            except ValueError as exc:
+                if str(exc) != "yookassa_invalid_refund_amount":
+                    raise
+                raise ValueError("fiscal_refund_invalid_amount") from None
+        try:
+            self._dispatch_test_refund(payment, refund, connector)
+        except YooKassaError:
+            if refund["status"] == "created":
+                self.repo.update_refund(refund["id"], status="pending")
+            result = self.repo.get_refund(refund["id"])
+            return fiscal.result_view(result, saved), True
+        return fiscal.result_view(self.repo.get_refund(refund["id"]), saved), False
+
     def create_refund(
         self,
         payload: PaymentRefundCreateSchema,
@@ -526,7 +618,23 @@ class PaymentService:
 
         normalized_provider = payment_row["provider"]
         if normalized_provider == YOOKASSA_TEST_PROVIDER_NAME:
-            connector = self._reserved_test_connector(payment_row)
+            reservation = self._test_payment_reservation(payment_row)
+            if fiscal.enabled() and payload.amount != payment_row["amount"]:
+                mode = fiscal.receipt_mode(self.session, payment_row, reservation)
+                if mode != "disabled":
+                    # Previously reserved operations can still report their outcome.
+                    key_hash = sha256(request_key.encode()).hexdigest() if request_key else None
+                    prior = next(
+                        (row for row in self.repo.list_refunds_for_payment(payment_row["id"])
+                         if key_hash and row["request_key_hash"] == key_hash and row["amount"] == payload.amount
+                         and not (row["payload"] or {}).get(fiscal.ITEMIZED)),
+                        None,
+                    )
+                    if prior is not None:
+                        return self._build_refund_model(prior)
+                    raise ValueError("fiscal_refund_lines_required" if mode == "with_payment"
+                                     else "fiscal_refund_snapshot_unavailable")
+            connector = reserved_yookassa(reservation, session=self.session)
             refund = self._reserve_test_refund(payment_row, payload.amount, request_key)
             return self._dispatch_test_refund(payment_row, refund, connector)
         if provider:
@@ -719,6 +827,9 @@ class PaymentService:
         )
 
     def _build_refund_model(self, row: Dict[str, Any]) -> PaymentRefundSchema:
+        payload = dict(row["payload"] or {})
+        if row.get("retry_deadline") is not None:
+            payload.pop(fiscal.ITEMIZED, None)
         return PaymentRefundSchema(
             id=row["id"],
             payment_id=row["payment_id"],
@@ -726,7 +837,7 @@ class PaymentService:
             currency=row["currency"],
             status=row["status"],
             provider_refund_id=row.get("provider_refund_id"),
-            payload=row.get("payload") or {},
+            payload=payload,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

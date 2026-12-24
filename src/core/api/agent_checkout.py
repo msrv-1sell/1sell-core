@@ -506,7 +506,7 @@ def purchase_quote(
                 sale_terms.record(accepted, accepted.accepted_at, order_id=order_id)
             try:
                 reserve_receipt(
-                    session, config.receipt, tenant_id=tenant_id, order_id=order_id,
+                    session, config, tenant_id=tenant_id, order_id=order_id,
                     payment_id=payment_id, total=terms.total, currency=terms.currency,
                 )
             except ValueError:

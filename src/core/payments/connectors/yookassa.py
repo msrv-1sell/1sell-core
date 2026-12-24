@@ -323,6 +323,7 @@ class YooKassaTestConnector(PaymentConnector):
         payment_amount: Decimal, currency: str, amount: Decimal, refund_id: str,
         retry_deadline: datetime, provider_refund_id: str | None,
         on_payment_verified: Callable[[], None] | None = None,
+        receipt: dict[str, Any] | None = None,
     ) -> ConnectorRefundResult:
         value = _amount_value(amount)
         with self._client() as client:
@@ -342,10 +343,12 @@ class YooKassaTestConnector(PaymentConnector):
                     return self._validate_refund(refund, provider_intent_id, value, currency, provider_refund_id)
             if datetime.now(timezone.utc) >= retry_deadline:
                 raise YooKassaError("yookassa_retry_window_expired")
+            body = {"payment_id": provider_intent_id, "amount": {"value": value, "currency": currency}}
+            if receipt is not None:
+                body["receipt"] = receipt
             refund = self._request(
                 client, "POST", "refunds", headers={"Idempotence-Key": refund_id},
-                json={"payment_id": provider_intent_id,
-                      "amount": {"value": value, "currency": currency}},
+                json=body,
             )
         return self._validate_refund(refund, provider_intent_id, value, currency, None)
 

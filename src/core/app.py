@@ -183,6 +183,8 @@ def create_app() -> FastAPI:
     app.include_router(shipment_router(shipment_service()))
     from .api.seller_checkout_providers import router as seller_checkout_providers_router
     app.include_router(seller_checkout_providers_router)
+    from .api.seller_fiscal_refunds import router as seller_fiscal_refunds_router
+    app.include_router(seller_fiscal_refunds_router)
     from .api.seller_agent import router as seller_agent_router
     app.include_router(seller_agent_router)
     from .api.seller_catalog_ai import router as seller_catalog_ai_router

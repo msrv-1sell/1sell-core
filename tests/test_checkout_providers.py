@@ -429,7 +429,7 @@ def sandbox_payment(monkeypatch):
             remote_id = f"sandbox-{len(payments) + 1}"
             payments[remote_id] = {
                 "id": remote_id, "test": True, "status": "pending", "amount": body["amount"],
-                "metadata": body["metadata"], "receipt_registration": "pending",
+                "metadata": body["metadata"], "receipt_registration": "pending" if body.get("receipt") else None,
                 "confirmation": {"type": "redirect", "confirmation_url": "https://example.test/checkout"},
             }
             return httpx.Response(200, json=payments[remote_id])
@@ -444,18 +444,33 @@ def sandbox_payment(monkeypatch):
             return httpx.Response(200, json={**payments[remote_id], **controls["payment_read_override"]})
         if (method, path) == ("POST", "/v3/refunds"):
             body = json.loads(request.content)
+            receipt = body.pop("receipt", None)
+            assert receipt is None or controls.get("itemized")
             assert set(body) == {"payment_id", "amount"}
             assert payments[body["payment_id"]]["status"] == "succeeded"
+            if controls.get("itemized"):
+                transfers = controls.setdefault("refund_transfers", {})
+                key = request.headers["Idempotence-Key"]
+                submitted = {**body, "receipt": receipt}
+                if key in transfers:
+                    prior, refund_id = transfers[key]
+                    assert prior == submitted
+                    return httpx.Response(200, json=refunds[refund_id])
             refund_id = f"sandbox-refund-{len(refunds) + 1}"
             refunds[refund_id] = {"id": refund_id, **body, "status": "pending",
                                   **controls.get("refund_create_override", {})}
+            if controls.get("itemized"):
+                transfers[key] = (submitted, refund_id)
+                if controls.pop("lose_refund_response", False):
+                    raise httpx.ReadTimeout("test", request=request)
             return httpx.Response(200, json=refunds[refund_id])
         assert path.startswith("/v3/refunds/") and method == "GET"
         refund_id = path.split("/")[-1]
         if controls.get("refund_timeout"):
             raise httpx.ReadTimeout("test", request=request)
         return httpx.Response(200, json={**refunds[refund_id], "status": controls["refund_status"],
-                                         **controls["refund_read_override"]})
+                                         **controls["refund_read_override"],
+                                         **controls.get("per_refund_read", {}).get(refund_id, {})})
 
     def local_client(self):
         self._transport = httpx.MockTransport(handle)

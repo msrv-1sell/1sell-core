@@ -8,6 +8,9 @@ from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
+from . import refund_receipts
+from .connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
+
 
 @dataclass(frozen=True)
 class ReceiptConfig:
@@ -36,10 +39,15 @@ class ReceiptConfig:
 
 
 def reserve_receipt(session, config, *, tenant_id, order_id, payment_id, total, currency):
-    if config is None:
-        return
-
     scope = {"tenant": tenant_id, "order": order_id, "payment": payment_id}
+    if config.receipt is None:
+        if config.provider == YOOKASSA_TEST_PROVIDER_NAME and refund_receipts.enabled():
+            session.execute(text("""
+                INSERT INTO yookassa_payment_receipts (payment_id, order_id, tenant_id, receipt_disabled)
+                VALUES (:payment, :order, :tenant, true)
+            """), scope)
+        return
+    config = config.receipt
     email = session.scalar(text("""
         SELECT CASE WHEN o.user_id IS NULL THEN o.guest_email
                     WHEN u.is_confirmed THEN u.email END
