@@ -694,6 +694,7 @@ def create_order(
             terms = None
         sale_terms.validate(acceptance, terms)
 
+        shipping_address_id = payload.shipping_address_id
         if storefront:
             # Agent checkout takes the hosting lock before locking stock as well.
             lock_hosting(s, tenant_id)
@@ -710,11 +711,13 @@ def create_order(
             items, final_total, currency = _storefront_terms(s, tenant_id, payload.items, quantities)
             if neutral_quote:
                 try:
-                    carrier_delivery = checkout_adapter_flow.consume_quote(
+                    delivery, fee, saved_address_id = checkout_adapter_flow.consume_quote(
                         s, tenant_id, terms, quantities, token, payload.pickup_point_code, order_id=order_id,
                         currency=currency, recipient=(payload.recipient_name, payload.recipient_phone, payload.recipient_address),
-                        items=items, subtotal=final_total,
+                        items=items, subtotal=final_total, buyer_id=int(x_user_id) if x_user_id is not None else None,
                     )
+                    shipping_address_id = saved_address_id
+                    carrier_delivery = delivery, fee
                 except checkout_adapters.AdapterError as exc:
                     raise HTTPException(409, detail={"code": str(exc)}) from None
         else:
@@ -724,7 +727,7 @@ def create_order(
 
         # Определяем user_id для заказа
         order_user_id = x_user_id if x_user_id else None
-        shipping = order_shipping(s, payload, order_user_id, tenant_id)
+        shipping = None if carrier else order_shipping(s, payload, order_user_id, tenant_id)
 
         if storefront:
             if carrier:
@@ -744,7 +747,7 @@ def create_order(
             status="new" if storefront else payload.status,
             channel="web" if storefront else payload.channel or "web",
             guest_email=payload.guest_email, guest_phone=payload.guest_phone,
-            shipping_address_id=payload.shipping_address_id,
+            shipping_address_id=shipping_address_id,
             user_id=order_user_id, final_total=final_total, items=items,
             shipping=shipping,
         )

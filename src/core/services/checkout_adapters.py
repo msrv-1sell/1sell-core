@@ -41,20 +41,32 @@ OPTIONAL = {
     },
 }
 PARTIAL_REFUND = {"payment.partial-refund", "payment.refund.partial"}
+MERCHANT_QUOTE = "shipping.merchant-quote"
 
 
 class AdapterError(ValueError):
     pass
 
-def scale(currency):
+def _configured_scales():
     try:
         values = json.loads(os.getenv("CHECKOUT_ADAPTERS_V1_CURRENCY_SCALES", "{}"))
-        places = values.get(currency) if isinstance(values, dict) else None
     except (ValueError, RecursionError):
-        places = None
+        return {}
+    return values if isinstance(values, dict) else {}
+
+
+def scale(currency):
+    places = _configured_scales().get(currency)
     if type(places) is not int or not 0 <= places <= 2:
         raise AdapterError("checkout_adapter_currency_scale_unavailable")
     return places
+
+
+def settings_currency_scales(manifests):
+    declared = {currency for manifest in manifests for currency in manifest.currencies}
+    return {currency: value for currency, value in _configured_scales().items()
+            if currency in declared and type(value) is int and value in {0, 2}}
+
 
 def money(value, places):
     precise = Decimal(value)
@@ -141,7 +153,17 @@ class Manifest(Wire):
 
     @model_validator(mode="after")
     def consistent(self):
-        if (not set(METHODS[self.kind]) <= set(self.capabilities) <= set(METHODS[self.kind]) | set(OPTIONAL[self.kind]) or len(set(self.capabilities)) != len(self.capabilities)
+        flags = set(self.capabilities)
+        required = set(METHODS[self.kind])
+        supported = required | set(OPTIONAL[self.kind])
+        if MERCHANT_QUOTE in flags:
+            required = {"shipping.quote", MERCHANT_QUOTE}
+            supported = required | {"shipping.eta"}
+            if self.kind != "shipping" or len(self.methods) != 1 or (
+                self.methods[0].id, self.methods[0].delivery_mode
+            ) != ("door", "door"):
+                raise ValueError("Invalid merchant delivery method")
+        if (not required <= flags <= supported or len(flags) != len(self.capabilities)
                 or len({method.id for method in self.methods}) != len(self.methods)
                 or len({field.id for field in self.fields}) != len(self.fields)):
             raise ValueError("Invalid or unsupported capability set")
@@ -296,8 +318,9 @@ def installed(kind: Kind, adapter_id: str, version: str):
         adapter = matches[0].load()()
         manifest = Manifest.model_validate(adapter.manifest())
         optional = (method for flag, names in OPTIONAL[kind].items() if flag in manifest.capabilities for method in names)
+        required = ("quote_shipping",) if MERCHANT_QUOTE in manifest.capabilities else METHODS[kind].values()
         if ((manifest.kind, manifest.adapter_id, manifest.adapter_version) != (kind, adapter_id, version)
-                or not all(callable(getattr(adapter, method, None)) for method in ("check", *METHODS[kind].values(), *optional))):
+                or not all(callable(getattr(adapter, method, None)) for method in ("check", *required, *optional))):
             raise ValueError("Invalid adapter entry point")
     except Exception:
         raise AdapterError("checkout_adapter_unavailable") from None

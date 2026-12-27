@@ -859,9 +859,16 @@ def orders(tenant_id: TenantId, user_id: SellerUser, limit: Page = 50, offset: O
         """), {"tenant": tenant_id, "limit": limit, "offset": offset,
                "channel": channel, "channels": channels}).mappings().all()
         orders = [dict(row) for row in rows]
+        merchant_amounts = checkout_flow.merchant_delivery_money(session, tenant_id, orders)
         for order in orders:
             delivery = order["shipping"]
-            if isinstance(delivery, dict) and delivery.get("method") == "carrier":
+            amounts = merchant_amounts.get(order["id"])
+            if amounts is not None:
+                order_money, delivery_money = amounts
+                order["currency"] = order_money["currency"]
+                order["money"] = order_money
+                order["shipping"] = {**delivery, "money": delivery_money}
+            elif isinstance(delivery, dict) and delivery.get("method") == "carrier":
                 order["shipping"] = carrier_shipping_details(delivery)
         add_external_order_currencies(session, tenant_id, orders)
         return orders
@@ -1050,6 +1057,7 @@ class SellerOrderShipping(BaseModel):
     method: Literal["delivery", "pickup"] | None
     address: str | None
     fee: Decimal | None
+    money: checkout_wire.ClientMoney | None = None
 
 
 class SellerCarrierAddress(BaseModel):
@@ -1122,6 +1130,7 @@ class SellerOrderDetail(BaseModel):
     channel: str | None
     total: Decimal | None
     currency: str | None
+    money: checkout_wire.ClientMoney | None = None
     created_at: datetime | None
     updated_at: datetime | None
     payment_status: str | None
@@ -1156,6 +1165,7 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
             raise seller_error(404, "seller_order_not_found")
         delivery = row["shipping"]
         shipping = None
+        order_money = None
         if isinstance(delivery, dict) and delivery.get("method") == "carrier":
             shipping = carrier_shipping_details(delivery)
             if shipping is not None and checkout_wire.enabled():
@@ -1180,11 +1190,16 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
                 "address": address if isinstance(address, str) else None,
                 "fee": amount if amount is not None and amount.is_finite() and amount >= 0 else None,
             }
-        currency = saved_currency(row["currency"]) or ("RUB" if row["channel"] in MARKETPLACE_CHANNELS else None)
+            accepted_money = checkout_flow.merchant_delivery_money(session, tenant_id, [row]).get(order_id)
+            if accepted_money is not None:
+                order_money, shipping["money"] = accepted_money
+        currency = (order_money["currency"] if order_money is not None else
+                    saved_currency(row["currency"]) or ("RUB" if row["channel"] in MARKETPLACE_CHANNELS else None))
         refund_summary = get_refund_summary(
             session, tenant_id=tenant_id, order_id=order_id, payment_id=row["payment_id"],
         )
         return {**row, "currency": currency, "shipping": shipping,
+                **({"money": order_money} if order_money is not None else {}),
                 "items": order_items(session, tenant_id, [order_id])[order_id], "refund_summary": refund_summary}
 
 

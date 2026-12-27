@@ -17,8 +17,9 @@ from ..repositories.payments import managed_carrier_order
 from ..services import checkout_adapter_refunds as refunds
 from ..services import checkout_adapter_flow as flow, checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
 from ..services.checkout_common import claim_quote_attempt
+from ..services import checkout_merchant_address as merchant_address
 from ..services.saas_legal import require_sale_configuration, require_store_policy
-from .agent_checkout import BuyerBearer
+from .agent_checkout import BuyerBearer, require_buyer
 from .sale_terms import SaleTermsRepository, configured_sale_settings, set_acceptance_version
 from .seller_memberships import SellerUser, TenantId
 from .seller_operations import seller_session
@@ -62,9 +63,13 @@ class Item(wire.Wire):
     qty: Annotated[StrictInt, Field(ge=1, le=100)]
 
 
+class SavedAddressSelection(wire.Wire):
+    address_id: Annotated[StrictInt, Field(ge=1, le=9_223_372_036_854_775_807)]
+
+
 class QuoteRequest(Choice):
     items: list[Item] = Field(min_length=1, max_length=100)
-    destination: Annotated[str, Field(min_length=1, max_length=255)] | logistics.Destination
+    destination: Annotated[str, Field(min_length=1, max_length=255)] | logistics.Destination | SavedAddressSelection
 
 
 def require_enabled():
@@ -74,7 +79,9 @@ def require_enabled():
 
 def error(exc):
     code = str(exc)
-    if code.endswith("_not_found"):
+    if code == "shipping_merchant_authentication_required":
+        status = 401
+    elif code.endswith("_not_found"):
         status = 404
     elif code.endswith("_forbidden"):
         status = 403
@@ -99,8 +106,12 @@ def tenant_for_request(request):
 def list_profiles(tenant_id: TenantId, user_id: SellerUser):
     require_enabled()
     with seller_session(tenant_id, user_id, "integrations.manage") as session:
-        return {"contract": wire.CONTRACT, "adapters": wire.manifests(tenant_id),
-                "profiles": [storage.profile_view(row) for row in storage.profiles(session, tenant_id)]}
+        manifests = wire.manifests(tenant_id)
+        return {
+            "contract": wire.CONTRACT, "adapters": manifests,
+            "profiles": [storage.profile_view(row) for row in storage.profiles(session, tenant_id)],
+            "currency_scales": wire.settings_currency_scales(manifests),
+        }
 
 
 def draft(tenant, identity, data):
@@ -184,41 +195,71 @@ def disable_profile(tenant_id: TenantId, user_id: SellerUser, profile_id: UUID, 
 
 
 @storefront.get("")
-def choices(request: Request):
+def choices(request: Request, credentials: BuyerBearer):
     tenant = tenant_for_request(request)
     require_store_policy(tenant)
     with session_scope(tenant_id=tenant) as session:
         require_sale_configuration(SaleTermsRepository(session, tenant).current(lock=False))
         result = []
+        merchant_available = None
         for profile in storage.profiles(session, tenant):
             try:
                 _, _, manifest = storage.current(session, tenant, profile["profile_id"], profile["kind"])
                 storage.context(profile)
             except wire.AdapterError:
                 continue
+            merchant = wire.MERCHANT_QUOTE in manifest.capabilities
+            if merchant:
+                if merchant_available is None:
+                    try:
+                        buyer = (require_buyer(session, credentials)
+                                 if len(request.headers.getlist("Authorization")) == 1 else None)
+                    except HTTPException:
+                        buyer = None
+                    merchant_available = buyer is not None and merchant_address.confirmed_buyer(session, buyer["user_id"])
+                if not merchant_available:
+                    continue
             result.append({"profile_id": profile["profile_id"], "kind": profile["kind"], "title": manifest.title,
                            "methods": manifest.methods, "country": profile["country"], "currency": profile["currency"],
-                           "mode": manifest.mode, "profile_version": profile["version"]})
+                           "mode": manifest.mode, "profile_version": profile["version"],
+                           **({"address_source": "saved_account"} if merchant else {})})
         return {"contract": wire.CONTRACT, "choices": result}
 
 
 @storefront.post("/shipping/quotes")
-def estimate(request: Request, data: QuoteRequest):
+def estimate(request: Request, data: QuoteRequest, credentials: BuyerBearer):
     tenant = tenant_for_request(request)
     require_store_policy(tenant)
     cart = {}
     for item in data.items:
         cart[item.offer_id] = cart.get(item.offer_id, 0) + item.qty
     try:
-        address = data.destination if isinstance(data.destination, str) else data.destination.address
-        if sum(cart.values()) > 100 or not address.isprintable() or (
-            isinstance(data.destination, logistics.Destination) and not data.destination.locality.isprintable()
-        ):
+        if sum(cart.values()) > 100:
             raise wire.AdapterError("shipping_request_invalid")
+        saved = None
         with session_scope(tenant_id=tenant) as session:
             profile, adapter, manifest = storage.current(session, tenant, data.profile_id, "shipping", data.method_id)
             if profile["version"] != data.profile_version:
                 raise wire.AdapterError("checkout_adapter_profile_changed")
+            merchant = wire.MERCHANT_QUOTE in manifest.capabilities
+            if merchant:
+                if not isinstance(data.destination, SavedAddressSelection):
+                    raise wire.AdapterError("shipping_merchant_saved_address_required")
+                if len(request.headers.getlist("Authorization")) != 1:
+                    raise wire.AdapterError("shipping_merchant_authentication_required")
+                buyer = require_buyer(session, credentials)
+                saved = merchant_address.read_for_quote(
+                    session, tenant, buyer["user_id"], data.destination.address_id,
+                )
+                address = saved.display
+            else:
+                if isinstance(data.destination, SavedAddressSelection):
+                    raise wire.AdapterError("shipping_request_invalid")
+                address = data.destination if isinstance(data.destination, str) else data.destination.address
+                if not address.isprintable() or (
+                    isinstance(data.destination, logistics.Destination) and not data.destination.locality.isprintable()
+                ):
+                    raise wire.AdapterError("shipping_request_invalid")
             context = storage.context(profile)
             terms = SaleTermsRepository(session, tenant).current(lock=False)
             if configured_sale_settings(terms) is None:
@@ -228,25 +269,37 @@ def estimate(request: Request, data: QuoteRequest):
                    or not rows[key].amount.is_finite() or rows[key].amount < 0 or rows[key].qty is None
                    or not rows[key].qty.is_finite() or rows[key].qty < qty for key, qty in cart.items()):
                 raise wire.AdapterError("shipping_item_unavailable")
-            planned = logistics.plan(session, tenant, cart)
+            planned = {"parcels": []} if merchant else logistics.plan(session, tenant, cart)
             price_lines = [{"offer_id":key,"price":rows[key].amount} for key in cart]
             subtotal = sum((rows[key].amount * qty for key, qty in cart.items()), Decimal(0))
             delivery_mode = next(option.delivery_mode for option in manifest.methods if option.id == data.method_id)
             claim_quote_attempt(session, tenant)
+        places = wire.scale(profile["currency"])
         adapted = None
-        adapter_request = {"cart": cart, "method_id": data.method_id, "destination": address,
-                           "origin": planned["origin"], "warehouse_id": planned["warehouse_id"],
-                           "parcels": planned["parcels"]}
-        if "shipping.parcels" in manifest.capabilities:
+        if saved is not None:
+            adapter_request = {
+                "method_id": data.method_id, "destination": saved.destination(),
+                "subtotal_money": wire.money_view(profile["currency"], wire.minor_amount(subtotal, places)),
+            }
+        elif "shipping.parcels" in manifest.capabilities:
             adapted = logistics.adapter_dispatch(planned, data.destination)
             adapter_request = {"method_id": data.method_id, "currency": profile["currency"], "dispatch": adapted}
-        places = wire.scale(profile["currency"])
+        else:
+            adapter_request = {"cart": cart, "method_id": data.method_id, "destination": address,
+                               "origin": planned["origin"], "warehouse_id": planned["warehouse_id"],
+                               "parcels": planned["parcels"]}
         try:
-            quote, masses = wire.shipping_quote(adapter.quote_shipping(context, adapter_request),
-                                                capabilities=manifest.capabilities, currency=profile["currency"],
+            raw = adapter.quote_shipping(context, adapter_request)
+        except Exception as exc:
+            code = ("shipping_destination_out_of_zone" if saved is not None and
+                    isinstance(exc, ValueError) and str(exc) == "shipping_destination_out_of_zone" else
+                    "shipping_quote_unavailable")
+            raise wire.AdapterError(code) from None
+        try:
+            quote, masses = wire.shipping_quote(raw, capabilities=manifest.capabilities, currency=profile["currency"],
                                                 places=places, parcels=planned["parcels"])
-        except Exception:
-            raise wire.AdapterError("shipping_quote_unavailable") from None
+        except (ValueError, KeyError, TypeError):
+            raise wire.AdapterError("shipping_quote_invalid_result") from None
         delivery_mode = delivery_mode or ("pickup_point" if quote.points else "door")
         now = datetime.now(timezone.utc)
         if (quote.min_days > quote.max_days or bool(quote.points) != (delivery_mode == "pickup_point")
@@ -268,14 +321,19 @@ def estimate(request: Request, data: QuoteRequest):
             storage.lock(session, tenant, data.profile_id)
             active, _, _ = storage.current(session, tenant, data.profile_id, "shipping", data.method_id)
             if (active_terms is None or active_terms.version != terms.version or active["version"] != profile["version"]
-                    or logistics.plan(session, tenant, cart, locked=True) != planned
+                    or (saved is None and logistics.plan(session, tenant, cart, locked=True) != planned)
                     or expires <= session.scalar(select(func.clock_timestamp()))):
                 raise wire.AdapterError("checkout_adapter_profile_changed")
+            if saved is not None:
+                buyer = require_buyer(session, credentials)
+                merchant_address.verify_quote_address(session, tenant, buyer["user_id"], saved.binding())
+            destination_snapshot = ({"merchant_address": saved.binding()} if saved is not None else
+                                    {"destination": address, "logistics": planned})
             session.execute(insert(storage.table(session, storage.QUOTE)).values(id=identity, tenant_id=tenant,
                             profile_id=data.profile_id, profile_version=profile["version"], method_id=data.method_id,
                             terms_version=terms.version, cart=cart, expires_at=expires,
-                            snapshot={**quote.model_dump(mode="json"), "destination": address, "dispatch": adapted, "masses": masses, "currency_scale": places,
-                                      "logistics":planned, "delivery_mode":delivery_mode, "pricing":pricing}))
+                            snapshot={**quote.model_dump(mode="json"), **destination_snapshot, "dispatch": adapted, "masses": masses,
+                                      "currency_scale": places, "delivery_mode": delivery_mode, "pricing": pricing}))
         return {"quote_id": flow.QUOTE_PREFIX + str(identity), "expires_at": expires,
                 "profile_id": data.profile_id, "profile_version": data.profile_version, "method_id": data.method_id,
                 "amount": quote.amount, "currency": quote.currency, "points": quote.points, "min_days":quote.min_days,

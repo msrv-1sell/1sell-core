@@ -38,7 +38,9 @@ class UserAddressesRepository:
         )
         return int(self.session.execute(stmt).scalar_one())
 
-    def get_for_user(self, address_id: int, user_id: int, tenant_id: str) -> dict[str, Any] | None:
+    def get_for_user(
+        self, address_id: int, user_id: int, tenant_id: str, *, locked: bool = False
+    ) -> dict[str, Any] | None:
         stmt = (
             select(self._table)
             .where(
@@ -47,6 +49,8 @@ class UserAddressesRepository:
                 self._table.c.tenant_id == tenant_id,
             )
         )
+        if locked:
+            stmt = stmt.with_for_update(key_share=True)
         row = self.session.execute(stmt).mappings().first()
         return dict(row) if row else None
 

@@ -13,6 +13,7 @@ from ..repositories.payments import PaymentsRepository, apply_payment_order_stat
 from ..repositories.agent_stock import AgentStockRepository
 from . import checkout_adapter_refunds as refunds
 from . import checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
+from . import checkout_merchant_address as merchant_address
 
 QUOTE_PREFIX = "v1a_"
 TERMINAL_PAYMENTS = {"succeeded", "failed", "cancelled"}
@@ -65,7 +66,8 @@ def shipment_items(session, tenant, planned, pricing):
     }
 
 
-def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id, currency, recipient, items, subtotal):
+def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id, currency, recipient, items, subtotal,
+                  buyer_id=None):
     invalid = wire.AdapterError("shipping_quote_invalid")
     if not wire.enabled() or terms is None or terms.settings is None:
         raise invalid
@@ -79,7 +81,7 @@ def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id
     if quote is None or quote["cart"] != quantities or quote["terms_version"] != terms.version or quote["order_id"] is not None:
         raise invalid
     storage.lock(session, tenant, quote["profile_id"])
-    profile, _, _ = storage.current(session, tenant, quote["profile_id"], "shipping", quote["method_id"])
+    profile, _, manifest = storage.current(session, tenant, quote["profile_id"], "shipping", quote["method_id"])
     snapshot = quote["snapshot"]
     if profile["version"] != quote["profile_version"] or snapshot["currency"] != currency:
         raise invalid
@@ -93,6 +95,17 @@ def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id
         raise wire.AdapterError("checkout_shipping_quote_price_changed") from None
     if current != prices:
         raise wire.AdapterError("checkout_shipping_quote_price_changed")
+    if wire.MERCHANT_QUOTE in manifest.capabilities:
+        if pickup is not None or any(value is not None for value in recipient):
+            raise invalid
+        saved = merchant_address.verify_quote_address(session, tenant, buyer_id, snapshot.get("merchant_address"))
+        if quote["expires_at"] <= session.scalar(select(func.clock_timestamp())):
+            raise invalid
+        session.execute(update(table).where(table.c.id == key, table.c.tenant_id == tenant).values(order_id=order_id))
+        return {
+            "method": "delivery", "fee": snapshot["amount"], "currency": currency,
+            "address": {"display": saved.display}, "min_days": snapshot["min_days"], "max_days": snapshot["max_days"],
+        }, Decimal(snapshot["amount"]), saved.address_id
     if "logistics" in snapshot and logistics.plan(session, tenant, quantities, locked=True) != snapshot["logistics"]:
         raise invalid
     points = {point["id"]: point.get("address", point["label"]) for point in snapshot["points"]}
@@ -115,7 +128,7 @@ def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id
     return {"method": "carrier", "provider": profile["adapter_id"], "fee": snapshot["amount"],
             "currency": currency, "managed_checkout": True, "address": {"display": points[pickup] if pickup else address},
             **({"pickup_point_code": pickup} if pickup else {}),
-            **{key: snapshot[key] for key in ("min_days", "max_days") if key in snapshot}}, Decimal(snapshot["amount"])
+            **{key: snapshot[key] for key in ("min_days", "max_days") if key in snapshot}}, Decimal(snapshot["amount"]), None
 
 
 def prepare_payment(session, tenant, order, hold, profile_id, profile_version, method_id, preferred_host,
@@ -160,10 +173,57 @@ def prepare_payment(session, tenant, order, hold, profile_id, profile_version, m
     return _insert(session, tenant, profile, identity, request, "payment", refund_basis=basis), True
 
 
-def _quote_for_order(session, tenant, order_id):
+def _accepted_quote(session, tenant, order_id):
     table = storage.table(session, storage.QUOTE)
-    quote = session.execute(select(table).where(table.c.tenant_id == tenant, table.c.order_id == order_id)).mappings().one_or_none()
-    if quote is None:
+    return session.execute(
+        select(table).where(table.c.tenant_id == tenant, table.c.order_id == order_id)
+    ).mappings().one_or_none()
+
+
+def _merchant_money(order, snapshot):
+    delivery = order["shipping"]
+    if "merchant_address" not in snapshot:
+        return None
+    try:
+        pricing = snapshot["pricing"]
+        currency, places = pricing["currency"], pricing["scale"]
+        if (currency != delivery["currency"] or currency != snapshot["currency"]
+                or currency != (order.get("currency") or currency) or places != snapshot["currency_scale"]):
+            return None
+        fee = wire.minor_amount(snapshot["amount"], places)
+        final_total = pricing["total_minor_units"]
+        if (fee != wire.minor_amount(delivery["fee"], places) or final_total != wire.minor_amount(order["total"], places)
+                or final_total != pricing["subtotal_minor_units"] + fee):
+            return None
+        return wire.client_money(currency, final_total, places), wire.client_money(currency, fee, places)
+    except (ValueError, TypeError, ArithmeticError, KeyError):
+        return None
+
+
+def merchant_delivery_money(session, tenant, orders):
+    candidates = {}
+    for order in orders:
+        shipping = order["shipping"]
+        if (isinstance(shipping, dict) and shipping.get("method") == "delivery"
+                and {"currency", "min_days", "max_days"} <= shipping.keys()):
+            candidates[order["id"]] = order
+    if not candidates:
+        return {}
+    table = storage.table(session, storage.QUOTE)
+    accepted = session.execute(select(table.c.order_id, table.c.snapshot).where(
+        table.c.tenant_id == tenant, table.c.order_id.in_(list(candidates)),
+    ))
+    result = {}
+    for order_id, snapshot in accepted:
+        amounts = _merchant_money(candidates[order_id], snapshot)
+        if amounts is not None:
+            result[order_id] = amounts
+    return result
+
+
+def _quote_for_order(session, tenant, order_id):
+    quote = _accepted_quote(session, tenant, order_id)
+    if quote is None or "merchant_address" in quote["snapshot"]:
         raise wire.AdapterError("checkout_adapter_operation_not_found")
     return quote
 
