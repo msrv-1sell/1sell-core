@@ -38,6 +38,18 @@ build_pair cdek 0.2.1 \
     6f5acfb1ad9765a6a7a520e55522c924854057e1cc741aab64bf5a09d4093fe6 \
     97897e9a3b16a38641886cee3864d46e00a6591f
 
+merchant_sdk="$source_path/sdk"
+merchant_source="$merchant_sdk/examples/merchant-delivery"
+merchant_build="$checkout_wheels/merchant"
+merchant_wheel="onesell_merchant_delivery-0.1.0.dev1-py3-none-any.whl"
+[[ "$(git -C "$merchant_sdk" rev-parse HEAD)" == "e37f65a05f052989727063e34ad7777e26676f35" ]]
+mkdir "$merchant_build"
+cp "$merchant_source/pyproject.toml" "$merchant_build/"
+cp -R "$merchant_source/src" "$merchant_build/"
+find "$merchant_build" -type f -exec chmod 600 {} +
+python -m pip wheel --no-build-isolation --no-index --no-deps --wheel-dir "$checkout_wheels" "$merchant_build"
+verify "4a0aacc29c017a29d43e5ad01ae855ab4dd45d9e09198d76d69558467a741dd3" "$checkout_wheels/$merchant_wheel"
+
 python "$fixture_path/build.py" "$checkout_wheels"
 python -m pip install --no-index --no-deps "$checkout_wheels"/*.whl
 python -m pip check

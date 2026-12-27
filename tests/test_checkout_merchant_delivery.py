@@ -4,6 +4,7 @@ import json
 from base64 import urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from importlib.metadata import version
 from secrets import token_urlsafe
 from uuid import uuid4
 
@@ -25,7 +26,7 @@ MERCHANT = "merchant-delivery"
 @pytest.fixture
 def merchant(storefront, monkeypatch):
     client, tenant, offer, host, foreign, _, _ = storefront
-    pytest.importorskip("onesell_merchant_delivery")
+    assert version("onesell-merchant-delivery") == "0.1.0.dev1"
     monkeypatch.setenv("CHECKOUT_ADAPTERS_V1", "1")
     monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_CURRENCY_SCALES", '{"RUB":2,"JPY":0}')
     monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_INSTALLED", "shipping:merchant-delivery@0.1.0.dev1")

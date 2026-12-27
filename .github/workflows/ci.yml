@@ -51,6 +51,14 @@ jobs:
           path: .ci-checkout-inputs/cdek
           persist-credentials: false
 
+      - name: Checkout the pinned merchant delivery SDK example
+        uses: actions/checkout@v4
+        with:
+          repository: msrv-1sell/1sell-connector-sdk
+          ref: e37f65a05f052989727063e34ad7777e26676f35
+          path: .ci-checkout-inputs/sdk
+          persist-credentials: false
+
       - name: Install checked checkout test inputs
         run: |
           python -m pip install setuptools==79.0.1
