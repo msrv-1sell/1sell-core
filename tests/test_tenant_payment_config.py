@@ -6,9 +6,9 @@ import pytest
 from sqlalchemy import text
 
 from src.core.db import session_scope
-from src.core.payments.checkout_config import resolve_checkout_payment, resolve_storefront_payment, reserved_yookassa
+from src.core.payments.checkout_config import resolve_checkout_payment, resolve_storefront_payment, reserved_payment_connector
 from src.core.payments.connectors import get_connector
-from src.core.payments.connectors.yookassa import YooKassaError, YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaError, YooKassaTestConnector
 
 from test_agent_checkout import checkout
 from test_agent_yookassa_purchase import buy, sandbox_checkout
@@ -121,11 +121,11 @@ def test_production_settings_allow_only_explicit_verified_test_shop(profiles, mo
         resolve_checkout_payment("shop-a", currency="RUB")
 
     reservation = SimpleNamespace(
-        tenant_id="shop-a", payment_secret_ref=web_config.secret_ref,
+        tenant_id="shop-a", payment_provider="yookassa-test", payment_secret_ref=web_config.secret_ref,
         payment_shop_id=web_config.shop_id, payment_return_url=web_config.return_url,
     )
     with pytest.raises(YooKassaError, match="yookassa_test_shop_required"):
-        reserved_yookassa(reservation).create_intent(
+        reserved_payment_connector(reservation).create_intent(
             payment_id="pi_test", order_id="order-1", amount=12, currency="RUB", metadata={},
         )
     assert calls == [("GET", "/v3/me")] * 3
@@ -138,11 +138,11 @@ def test_legacy_reservation_without_secret_reference(monkeypatch):
     monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "123")
     monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "synthetic_legacy")
     monkeypatch.setenv("YOOKASSA_TEST_RETURN_URL", "https://legacy.example/return")
-    reservation = SimpleNamespace(tenant_id="legacy", payment_secret_ref=None, payment_shop_id="123")
-    assert reserved_yookassa(reservation).shop_id == "123"
+    reservation = SimpleNamespace(tenant_id="legacy", payment_provider="yookassa-test", payment_secret_ref=None, payment_shop_id="123")
+    assert reserved_payment_connector(reservation).shop_id == "123"
     reservation.tenant_id = "other"
     with pytest.raises(ValueError, match="payment_provider_unavailable"):
-        reserved_yookassa(reservation)
+        reserved_payment_connector(reservation)
 
 
 def test_reservation_pins_tenant_profile(sandbox_checkout, profiles, monkeypatch):

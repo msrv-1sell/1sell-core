@@ -132,7 +132,7 @@ curl --fail http://localhost:8000/healthz
 
 ### Тестовые провайдеры витрины
 
-Core работает автономно со встроенной ЮKassa. Доверенный wheel `onesell-connector-yookassa==0.1.0` выбирается через `YOOKASSA_TEST_CONNECTOR=external`. Настройки `AGENT_TENANT_PAYMENT_CONFIG`, `YOOKASSA_TEST_ENABLED` и ссылки на секреты в профиле сохраняют прежнюю семантику. При явном выборе отсутствующего пакета тестовая оплата недоступна.
+Для исторической тестовой оплаты через ЮKassa требуется доверенный wheel `onesell-connector-yookassa==0.2.2` и `YOOKASSA_TEST_CONNECTOR=external`. Настройки `AGENT_TENANT_PAYMENT_CONFIG`, `YOOKASSA_TEST_ENABLED` и ссылки на секреты в профиле сохраняют прежнюю семантику. При явном выборе отсутствующего пакета тестовая оплата недоступна.
 
 Для СДЭК требуются доверенный wheel `onesell-connector-cdek==0.1.0`, SaaS, `CDEK_TEST_ENABLED=1`, опубликованные условия магазина и товары с актуальными ценами в RUB. Задайте одинаковый `CHECKOUT_SHIPPING_QUOTE_SECRET` во всех репликах Core. Используйте случайный ключ размером не менее 32 байт. `CDEK_TEST_TENANT_CONFIG` принимает JSON с точными ID магазинов. Ниже профиль синтетического магазина.
 

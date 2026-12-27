@@ -14,9 +14,10 @@ from sqlalchemy.exc import DBAPIError
 from src.core import db
 from src.core.api.sale_terms import SaleTermsRepository, ShopSaleSettings
 from src.core.db import session_scope
-from src.core.payments.connectors.yookassa import YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaTestConnector
 from src.core.repositories.access_tokens import AccessTokensRepository
 from src.core.services import checkout_shipping
+from src.core.services.checkout_legacy_ports import legacy_port
 from src.core.services.payment_reconciliation import reconcile_once
 
 from test_agent_checkout import checkout
@@ -77,62 +78,46 @@ def cdek(monkeypatch):
                   or [PICKUP])
         return state, points
 
-    if os.getenv("CHECKOUT_TEST_INSTALLED_CONNECTORS") == "1":
-        from onesell_connector_cdek import CdekClient, CdekError
+    pytest.importorskip("onesell_connector_cdek")
 
-        def transport(request):
-            assert request.url.host == "api.edu.cdek.ru"
-            calls.append((request.method, request.url.path))
-            if request.url.path == "/v2/oauth/token":
-                assert request.method == "POST"
-                assert b"client_id=test-cdek-client-id" in request.content
-                return httpx.Response(200, json={"access_token": "synthetic-cdek-bearer"})
-            assert request.headers["authorization"] == "Bearer synthetic-cdek-bearer"
-            if request.url.path == "/v2/calculator/tariff":
-                assert request.method == "POST"
-                body = json.loads(request.content)
-                assert body == {
-                    "type": 1, "tariff_code": 136, "from_location": {"code": 270}, "to_location": {"code": 44},
-                    "packages": body["packages"],
-                }
-                state, _ = estimate(body["packages"])
-                if state == "unavailable":
-                    return httpx.Response(503)
-                if state == "no_tariff":
-                    return httpx.Response(422)
-                return httpx.Response(200, json={"total_sum": 345.5, "currency": "RUB", "period_min": 1,
-                                               "period_max": 2})
-            assert (request.method, request.url.path) == ("GET", "/v2/deliverypoints")
-            assert request.url.params["city_code"] == "44"
-            _, points = estimate([BOX])
-            return httpx.Response(200, json=[] if controls["state"] == "no_points" else [
-                {"type": "PVZ", "is_handout": True, "code": point["code"], "location": {
-                    "city_code": 44, "address": point["address"],
-                }} for point in points
-            ])
+    def transport(request):
+        assert request.url.host == "api.edu.cdek.ru"
+        calls.append((request.method, request.url.path))
+        if request.url.path == "/v2/oauth/token":
+            assert request.method == "POST"
+            assert b"client_id=test-cdek-client-id" in request.content
+            return httpx.Response(200, json={"access_token": "synthetic-cdek-bearer"})
+        assert request.headers["authorization"] == "Bearer synthetic-cdek-bearer"
+        if request.url.path == "/v2/calculator/tariff":
+            assert request.method == "POST"
+            body = json.loads(request.content)
+            assert body == {
+                "type": 1, "tariff_code": 136, "from_location": {"code": 270}, "to_location": {"code": 44},
+                "packages": body["packages"],
+            }
+            state, _ = estimate(body["packages"])
+            if state == "unavailable":
+                return httpx.Response(503)
+            if state == "no_tariff":
+                return httpx.Response(422)
+            return httpx.Response(200, json={"total_sum": 345.5, "currency": "RUB", "period_min": 1,
+                                           "period_max": 2})
+        assert (request.method, request.url.path) == ("GET", "/v2/deliverypoints")
+        assert request.url.params["city_code"] == "44"
+        _, points = estimate([BOX])
+        return httpx.Response(200, json=[] if controls["state"] == "no_points" else [
+            {"type": "PVZ", "is_handout": True, "code": point["code"], "location": {
+                "city_code": 44, "address": point["address"],
+            }} for point in points
+        ])
 
-        class TestCdek(CdekClient):
-            def __init__(self, client_id, client_secret):
-                super().__init__(client_id, client_secret, transport=httpx.MockTransport(transport))
-    else:
-        class CdekError(ValueError):
-            pass
+    port = legacy_port("shipping").adapter
+    make_client = type(port).make_client
 
-        class TestCdek:
-            def __init__(self, client_id, client_secret):
-                if not client_id or not client_secret:
-                    raise CdekError("cdek_invalid_credentials")
+    def mock_client(adapter, settings, credentials, **kwargs):
+        return make_client(adapter, settings, credentials, **kwargs, transport=httpx.MockTransport(transport))
 
-            def quote(self, *, origin_city_code, destination_city_code, tariff_code, packages):
-                assert (origin_city_code, destination_city_code, tariff_code) == (270, 44, 136)
-                calls.append(("POST", "/v2/calculator/tariff"))
-                state, points = estimate(packages)
-                if state != "ok":
-                    raise CdekError({"no_points": "cdek_no_points", "no_tariff": "cdek_no_tariff",
-                                     "unavailable": "cdek_http_error"}[state])
-                return {"fee": "345.50", "currency": "RUB", "min_days": 1, "max_days": 2, "points": points}
-
-    monkeypatch.setattr(checkout_shipping, "_cdek_package", lambda: (TestCdek, CdekError))
+    monkeypatch.setattr(type(port), "make_client", mock_client)
     return calls, controls
 
 
@@ -357,7 +342,9 @@ def test_failed_quotes_consume_shared_shop_budget_without_storing_snapshots(carr
     client, shop, offer, host, *_ = carrier
     calls, controls = cdek
     controls["state"] = "no_points"
-    monkeypatch.setattr(checkout_shipping, "QUOTES_PER_MINUTE", 2)
+    from src.core.services import checkout_common
+
+    monkeypatch.setattr(checkout_common, "QUOTES_PER_MINUTE", 2)
     with ThreadPoolExecutor(max_workers=4) as threads:
         responses = list(threads.map(lambda _: request_quote(client, host, offer), range(4)))
     assert sorted(response.status_code for response in responses) == [422, 422, 429, 429]
@@ -406,13 +393,6 @@ def sandbox_payment(monkeypatch):
     controls = {"payment_read_override": {}, "refund_read_override": {}, "refund_status": "pending"}
     calls, published_receipts, payments, refunds = [], [], {}, {}
     connector = YooKassaTestConnector
-    if os.getenv("CHECKOUT_TEST_INSTALLED_CONNECTORS") == "1":
-        from onesell_connector_yookassa.yookassa import YooKassaTestConnector as PackagedYooKassa
-
-        monkeypatch.setenv("YOOKASSA_TEST_CONNECTOR", "external")
-        connector = PackagedYooKassa
-    else:
-        monkeypatch.delenv("YOOKASSA_TEST_CONNECTOR", raising=False)
     original_client = connector._client
 
     def handle(request):
@@ -568,16 +548,13 @@ def test_carrier_total_receipt_cancellation_refund_and_discrepancies(
     assert calls.count(("POST", "/v3/refunds")) == 1
 
 
-def test_optional_yookassa_backend_requires_explicit_selection_and_import(monkeypatch):
-    from src.core.payments.connectors import yookassa_backend
+def test_legacy_payment_rejects_missing_manifest_and_unsupported_transport(monkeypatch):
+    from src.core.payments.checkout_config import payment_port
 
-    def no_package():
-        raise ImportError("optional package absent")
-
-    monkeypatch.setattr(yookassa_backend, "_external_connector", no_package)
-    monkeypatch.delenv("YOOKASSA_TEST_CONNECTOR", raising=False)
-    assert yookassa_backend.yookassa_connector_type() is YooKassaTestConnector
-    for unsupported in ("external", "typo"):
+    for unsupported in ("builtin", "typo"):
         monkeypatch.setenv("YOOKASSA_TEST_CONNECTOR", unsupported)
-        with pytest.raises(ValueError, match="^payment_provider_unavailable$"):
-            yookassa_backend.yookassa_connector_type()
+        with pytest.raises(ValueError):
+            payment_port("yookassa-test")
+    monkeypatch.delenv("CHECKOUT_LEGACY_TRANSPORTS_V1_FILE", raising=False)
+    with pytest.raises(ValueError, match="^checkout_legacy_port_unavailable$"):
+        payment_port("yookassa-test")

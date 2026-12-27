@@ -1,49 +1,39 @@
-"""Resolve a current or exact historical CDEK identity, never an arbitrary fallback."""
-
-import os
+"""Resolve a current or exact historical carrier identity."""
 
 from ..mw.tenant import integration_access_mode
 from .cdek_shipments import Profile, ShipmentService
-from .checkout_provider_profiles import (
-    decrypt_credentials,
-    profile_lock,
-    seller_profile,
-    seller_provider_allowed,
-)
-from .checkout_provider_schemas import CdekSettings
-from .checkout_shipping import (
-    build_cdek,
-    cdek_configuration,
-    operator_cdek_configuration,
-)
+from .checkout_legacy_ports import legacy_port, pin_for
+from .checkout_provider_profiles import decrypt_credentials, profile_lock, seller_profile, seller_provider_allowed
+from .checkout_shipping import build_carrier, carrier_configuration, operator_carrier_configuration
 
 
-def current(session, tenant_id):
-    profile_lock(session, tenant_id, "cdek")
-    _, config = cdek_configuration(tenant_id, session=session)
+def current(session, tenant_id, provider):
+    pin = pin_for("shipping", provider, persisted=True)
+    if pin is None:
+        return None
+    profile_lock(session, tenant_id, pin.adapter_id)
+    _, config = carrier_configuration(tenant_id, session=session, adapter_id=pin.adapter_id)
     if config is None or not config.profile.delivery_mode:
         return None
     return Profile(tenant_id, config.fingerprint, config.client, config.version)
 
 
-def historical(session, tenant_id, version, fingerprint):
-    if integration_access_mode() != "saas" or os.getenv("CDEK_TEST_ENABLED") != "1":
+def historical(session, tenant_id, provider, version, fingerprint):
+    pin = pin_for("shipping", provider, persisted=True)
+    if pin is None or integration_access_mode() != "saas" or pin.env("enabled") != "1":
         return None
-    profile_lock(session, tenant_id, "cdek")
+    profile_lock(session, tenant_id, pin.adapter_id)
     if version is None:
-        _, config = operator_cdek_configuration(tenant_id)
+        _, config = operator_carrier_configuration(tenant_id, adapter_id=pin.adapter_id)
     else:
-        if not seller_provider_allowed(tenant_id, "cdek"):
+        if not seller_provider_allowed(tenant_id, pin.adapter_id):
             return None
-        row = seller_profile(session, tenant_id, "cdek", version=version)
+        row = seller_profile(session, tenant_id, pin.adapter_id, version=version)
         if row is None or row.settings is None:
             return None
-        config = build_cdek(
-            tenant_id,
-            CdekSettings.model_validate(row.settings),
-            **decrypt_credentials(row),
-            version=row.version,
-        )
+        port = legacy_port("shipping", pin.adapter_id)
+        config = build_carrier(tenant_id, port.adapter.parse_settings(row.settings),
+                               decrypt_credentials(row), port=port, version=row.version)
     if config is None or config.fingerprint != fingerprint or not config.profile.delivery_mode:
         return None
     return Profile(tenant_id, config.fingerprint, config.client, config.version)

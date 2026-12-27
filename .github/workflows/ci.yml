@@ -35,8 +35,29 @@ jobs:
           pip install -r requirements.txt
           pip install ruff pytest alembic psycopg2-binary
 
+      - name: Checkout the pinned YooKassa legacy port
+        uses: actions/checkout@v4
+        with:
+          repository: msrv-1sell/1sell-connector-yookassa
+          ref: 5310e8fa20bfbbca25361f3ffa35c66fb32e5d71
+          path: .ci-checkout-inputs/yookassa
+          persist-credentials: false
+
+      - name: Checkout the pinned CDEK legacy port
+        uses: actions/checkout@v4
+        with:
+          repository: msrv-1sell/1sell-connector-cdek
+          ref: 97897e9a3b16a38641886cee3864d46e00a6591f
+          path: .ci-checkout-inputs/cdek
+          persist-credentials: false
+
+      - name: Install checked checkout test inputs
+        run: |
+          python -m pip install setuptools==79.0.1
+          bash tests/fixtures/checkout_adapter_wheels/install_pinned.sh "$PWD/.ci-checkout-inputs"
+
       - name: Check Python syntax and undefined names
-        run: ruff check --select E9,F63,F7,F82 .
+        run: ruff check --select E9,F63,F7,F82 --exclude .ci-checkout-inputs .
 
       - name: Verify the Core OpenAPI contract
         run: python scripts/validate_openapi.py

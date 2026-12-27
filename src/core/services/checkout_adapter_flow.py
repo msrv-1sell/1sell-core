@@ -1,0 +1,495 @@
+"""Quote binding and one-time external writes with version-pinned lookup."""
+
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, insert, select, update
+
+from ..db import session_scope
+from ..repositories.payments import PaymentsRepository, apply_payment_order_status, payment_order
+from ..repositories.agent_stock import AgentStockRepository
+from . import checkout_adapter_refunds as refunds
+from . import checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
+
+QUOTE_PREFIX = "v1a_"
+TERMINAL_PAYMENTS = {"succeeded", "failed", "cancelled"}
+TERMINAL_SHIPMENTS = {"delivered", "failed", "cancelled"}
+
+
+def public_operation(row, receipt=None):
+    result = row["result"] or {}
+    result_view = {"tracking_number": result["tracking_number"]} if result.get("tracking_number") else {}
+    if row["kind"] == "payment":
+        result_view["receipt_status"] = receipt
+        if row["request"].get("money") is not None:
+            amount = row["request"]["money"]
+            result_view["money"] = wire.client_money(amount["currency"], amount["minor_units"],
+                                                    row["request"]["currency_scale"])
+    elif "parcel_ids" in row["request"]:
+        result_view["parcel_ids"] = row["request"]["parcel_ids"]
+    if redirect := result.get("redirect_url"):
+        result_view["next_action"] = {"type": "redirect", "redirect_url": redirect}
+    return {"operation_id": row["id"], "profile_id": row["profile_id"], "profile_version": row["profile_version"],
+            "method_id": row["method_id"], "order_id": row["order_id"], "status": result.get("status", "unknown"),
+            "dispatch_state": "queued" if result.get("dispatch_state") == "queued" else (
+                "reconciliation_required" if result.get("status") in (None, "unknown") else "recorded"),
+            **({"shipment_id": row["target"]} if row["kind"] == "shipping" and row["target"] else {}),
+            **result_view}
+
+
+def priced_cart(lines, subtotal, currency, places, shipping_minor):
+    return {"currency": currency, "scale": places,
+            "unit_minor_units": {line["offer_id"]: wire.minor_amount(line["price"], places) for line in lines},
+            "subtotal_minor_units": wire.minor_amount(subtotal, places),
+            "total_minor_units": wire.minor_amount(subtotal, places) + shipping_minor}
+
+
+def shipment_items(session, tenant, planned, pricing):
+    offers = storage.table(session, "offers")
+    products = storage.table(session, "products")
+    prices = pricing["unit_minor_units"]
+    names = dict(session.execute(select(offers.c.id, products.c.title).select_from(
+        offers.join(products, offers.c.product_id == products.c.id)
+    ).where(offers.c.id.in_(prices.keys()), products.c.tenant_id == tenant)).all())
+    if names.keys() != prices.keys() or any(not title or not title.strip() for title in names.values()):
+        raise wire.AdapterError("checkout_shipping_items_unavailable")
+    places = pricing["scale"]
+    return {
+        offer: {"title": names[offer].strip()[:255],
+                "unit_price": format(Decimal(units).scaleb(-places), f".{places}f"),
+                "weight_g": planned["metrics"][offer]["weight_g"]}
+        for offer, units in prices.items()
+    }
+
+
+def consume_quote(session, tenant, terms, quantities, token, pickup, *, order_id, currency, recipient, items, subtotal):
+    invalid = wire.AdapterError("shipping_quote_invalid")
+    if not wire.enabled() or terms is None or terms.settings is None:
+        raise invalid
+    try:
+        key = UUID(token.removeprefix(QUOTE_PREFIX))
+    except ValueError:
+        raise invalid from None
+    table = storage.table(session, storage.QUOTE)
+    quote = session.execute(select(table).where(table.c.id == key, table.c.tenant_id == tenant,
+                                               table.c.expires_at > func.clock_timestamp()).with_for_update()).mappings().one_or_none()
+    if quote is None or quote["cart"] != quantities or quote["terms_version"] != terms.version or quote["order_id"] is not None:
+        raise invalid
+    storage.lock(session, tenant, quote["profile_id"])
+    profile, _, _ = storage.current(session, tenant, quote["profile_id"], "shipping", quote["method_id"])
+    snapshot = quote["snapshot"]
+    if profile["version"] != quote["profile_version"] or snapshot["currency"] != currency:
+        raise invalid
+    prices = snapshot.get("pricing")
+    if prices is None:
+        raise wire.AdapterError("checkout_shipping_quote_price_changed")
+    try:
+        shipping_minor = wire.minor_amount(snapshot["amount"], prices["scale"])
+        current = priced_cart(items, subtotal, currency, wire.scale(currency), shipping_minor)
+    except (ValueError, KeyError, ArithmeticError):
+        raise wire.AdapterError("checkout_shipping_quote_price_changed") from None
+    if current != prices:
+        raise wire.AdapterError("checkout_shipping_quote_price_changed")
+    if "logistics" in snapshot and logistics.plan(session, tenant, quantities, locked=True) != snapshot["logistics"]:
+        raise invalid
+    points = {point["id"]: point.get("address", point["label"]) for point in snapshot["points"]}
+    mode = snapshot.get("delivery_mode", "pickup_point" if points else "door")
+    if (mode == "pickup_point") != (pickup is not None) or (pickup is not None and pickup not in points):
+        raise invalid
+    name, phone, address = recipient
+    if (not name or not phone or (mode == "door" and address != snapshot.get("destination"))
+            or (mode == "pickup_point" and address is not None)
+            or any(value and not value.isprintable() for value in recipient)):
+        raise wire.AdapterError("shipping_recipient_invalid")
+    # The private snapshot contains recipient data and the external quote reference.
+    # The public order snapshot contains display fields only.
+    snapshot = {**snapshot, "pickup_point_id": pickup, "recipient": {"name": name, "phone": phone, "address": address}}
+    if snapshot.get("dispatch") is not None:
+        snapshot["items"] = shipment_items(session, tenant, snapshot["logistics"], prices)
+    if quote["expires_at"] <= session.scalar(select(func.clock_timestamp())):
+        raise invalid
+    session.execute(update(table).where(table.c.id == key, table.c.tenant_id == tenant).values(order_id=order_id, snapshot=snapshot))
+    return {"method": "carrier", "provider": profile["adapter_id"], "fee": snapshot["amount"],
+            "currency": currency, "managed_checkout": True, "address": {"display": points[pickup] if pickup else address},
+            **({"pickup_point_code": pickup} if pickup else {}),
+            **{key: snapshot[key] for key in ("min_days", "max_days") if key in snapshot}}, Decimal(snapshot["amount"])
+
+
+def prepare_payment(session, tenant, order, hold, profile_id, profile_version, method_id, preferred_host,
+                    *, quote_id=None):
+    from .checkout_common import seller_return_url
+
+    order_id = order["id"]
+    existing = storage.operation(session, tenant, "payment", order_id)
+    if existing is not None:
+        _same_choice(existing, profile_id, profile_version, method_id)
+        return existing, (existing["result"] or {}).get("dispatch_state") == "queued"
+    payments = PaymentsRepository(session)
+    if (order["status"] != "new" or hold.state != "held" or hold.due or hold.payment_id is not None
+            or payments.latest_id_for_order(order_id) is not None or not order["total"] or order["total"] <= 0):
+        raise wire.AdapterError("checkout_adapter_order_conflict")
+    storage.lock(session, tenant, profile_id)
+    profile, _, manifest = storage.current(session, tenant, profile_id, "payment", method_id)
+    if profile["version"] != profile_version:
+        raise wire.AdapterError("checkout_adapter_profile_changed")
+    if hold.currency != profile["currency"]:
+        raise wire.AdapterError("checkout_adapter_currency_mismatch")
+    storage.context(profile)
+    identity = uuid4()
+    places = wire.scale(hold.currency)
+    basis = (refunds.basis(session, tenant, order_id, order["total"], places)
+             if {"payment.refund", "payment.minor-units"}.intersection(manifest.capabilities) else None)
+    linked = {"quote_id": quote_id} if quote_id else {"order_id": order_id}
+    return_url = seller_return_url(session, tenant, preferred_host=preferred_host) + "?" + urlencode(linked)
+    request = {"operation_id": str(identity), "order_id": order_id, "method_id": method_id,
+               "amount": wire.money(order["total"], places), "currency": hold.currency, "observe_receipt": "payment.receipt" in manifest.capabilities,
+               "return_url": return_url}
+    if "payment.minor-units" in manifest.capabilities:
+        if basis is None:
+            raise wire.AdapterError("checkout_adapter_order_conflict")
+        request.update(money=wire.money_view(hold.currency, wire.minor_amount(order["total"], places)),
+                       allocations=refunds.adapter_allocations(basis["lines"]), currency_scale=places)
+    stock = AgentStockRepository(session, tenant)
+    config = SimpleNamespace(provider=profile["adapter_id"], shop_id=None, secret_ref=None, return_url=request["return_url"])
+    stock.reserve_payment(order_id, str(identity), order["total"], config)
+    payments.create_intent(str(identity), order_id, order["total"], hold.currency, profile["adapter_id"], "pending",
+                               {wire.PAYMENT_MARKER: True}, {})
+    return _insert(session, tenant, profile, identity, request, "payment", refund_basis=basis), True
+
+
+def _quote_for_order(session, tenant, order_id):
+    table = storage.table(session, storage.QUOTE)
+    quote = session.execute(select(table).where(table.c.tenant_id == tenant, table.c.order_id == order_id)).mappings().one_or_none()
+    if quote is None:
+        raise wire.AdapterError("checkout_adapter_operation_not_found")
+    return quote
+
+
+def shipment_target(session, tenant, order_id, target):
+    quote = _quote_for_order(session, tenant, order_id)
+    parcels = quote["snapshot"].get("logistics", {}).get("parcels", [])
+    if not parcels:
+        if target is not None:
+            raise wire.AdapterError("checkout_adapter_operation_not_found")
+        return quote, None
+    if target is None and len(parcels) != 1:
+        raise wire.AdapterError("checkout_adapter_shipment_target_conflict")
+    allowed = next((p for p in parcels if target is None or p["id"] == target), None)
+    if allowed is None:
+        raise wire.AdapterError("checkout_adapter_operation_not_found")
+    return quote, allowed
+
+
+def prepare_shipment(session, tenant, order_id, target=None, parcel_ids=None):
+    order = payment_order(session, order_id, lock=True)
+    if order is None or order["tenant_id"] != tenant:
+        raise wire.AdapterError("checkout_adapter_operation_not_found")
+    if target is not None and parcel_ids is None:
+        current = storage.operation(session, tenant, "shipping", order_id, target=target)
+        if current is not None:
+            return current, (current["result"] or {}).get("dispatch_state") == "queued"
+    if parcel_ids is None:
+        quote, parcel = shipment_target(session, tenant, order_id, target)
+        target = parcel["id"] if parcel else ""
+        parcel_ids = [target] if parcel else []
+    else:
+        quote = _quote_for_order(session, tenant, order_id)
+        known = {part["id"] for part in quote["snapshot"].get("logistics", {}).get("parcels", [])}
+        if not target or not parcel_ids or len(set(parcel_ids)) != len(parcel_ids) or not set(parcel_ids) <= known:
+            raise wire.AdapterError("checkout_adapter_shipment_target_conflict")
+        parcel = None
+    parcel_ids = sorted(parcel_ids)
+    existing = storage.operation(session, tenant, "shipping", order_id, target=target)
+    if existing is not None:
+        prior = existing["request"].get("parcel_ids", [target] if target else [])
+        if prior != parcel_ids:
+            raise wire.AdapterError("checkout_adapter_shipment_target_conflict")
+        return existing, (existing["result"] or {}).get("dispatch_state") == "queued"
+    if order["channel"] not in {"web", "agent"} or order["status"] != "paid":
+        raise wire.AdapterError("checkout_adapter_order_conflict")
+    profile = storage.profiles(session, tenant, quote["profile_id"], quote["profile_version"])
+    if profile is None or profile["kind"] != "shipping":
+        raise wire.AdapterError("checkout_adapter_profile_unavailable")
+    _, manifest = wire.installed("shipping", profile["adapter_id"], profile["adapter_version"])
+    storage.context(profile)
+    identity = uuid4()
+    snapshot = quote["snapshot"]
+    request = {"operation_id": str(identity), "order_id": order_id, "method_id": quote["method_id"],
+               "quote_ref": snapshot["quote_ref"], "pickup_point_id": snapshot["pickup_point_id"],
+               "recipient": snapshot["recipient"], "cart": parcel["contents"] if parcel else quote["cart"]}
+    if snapshot.get("dispatch") is not None:
+        if len(parcel_ids) != len(snapshot["dispatch"]["parcels"]) and "shipping.split" not in manifest.capabilities:
+            raise wire.AdapterError("checkout_adapter_method_unavailable")
+        operations = storage.table(session, storage.OPERATION)
+        prior = session.execute(select(operations.c.request).where(operations.c.tenant_id == tenant,
+                                operations.c.kind == "shipping", operations.c.order_id == order_id)).scalars()
+        if any(set(parcel_ids).intersection(req.get("parcel_ids", ())) for req in prior):
+            raise wire.AdapterError("checkout_adapter_shipment_target_conflict")
+        request.update(dispatch=snapshot["dispatch"], parcel_ids=parcel_ids, sender_ref=str(identity))
+        if snapshot.get("items") is not None:
+            request["items"] = snapshot["items"]
+        request.pop("cart")
+    elif parcel:
+        request.update(parcel=parcel, shipment_id=target, origin=snapshot["logistics"]["origin"],
+                       destination=snapshot["destination"])
+    elif parcel_ids:
+        raise wire.AdapterError("checkout_adapter_method_unavailable")
+    return _insert(session, tenant, profile, identity, request, "shipping", target), True
+
+
+def shipment_operation(session, tenant, order_id, target):
+    if target is not None:
+        return storage.operation(session, tenant, "shipping", order_id, target=target)
+    _, parcel = shipment_target(session, tenant, order_id, None)
+    return storage.operation(session, tenant, "shipping", order_id, target=parcel["id"] if parcel else "")
+
+
+def shipment_projection(session, tenant, order_id, *, status=None, seller_view=False, can_write=False):
+    if not wire.enabled():
+        return None
+    try:
+        quote = _quote_for_order(session, tenant, order_id)
+    except wire.AdapterError:
+        return None
+    snapshot = quote["snapshot"]
+    method = snapshot.get("delivery_mode")
+    parcels = snapshot.get("logistics", {}).get("parcels", [])
+    lookup = {parcel["id"]: parcel for parcel in parcels}
+    assigned = set()
+    profile = storage.profiles(session, tenant, quote["profile_id"], quote["profile_version"])
+    capabilities = set()
+    if seller_view and profile is not None:
+        try:
+            _, manifest = wire.installed("shipping", profile["adapter_id"], profile["adapter_version"])
+            capabilities = set(manifest.capabilities)
+        except wire.AdapterError:
+            pass
+    table = storage.table(session, storage.OPERATION)
+    operations = session.execute(select(table).where(table.c.tenant_id == tenant, table.c.kind == "shipping",
+                                 table.c.order_id == order_id).order_by(table.c.target)).mappings()
+    shipments = []
+    for row in operations:
+        ids = row["request"].get("parcel_ids", [row["target"]] if row["target"] in lookup else [])
+        assigned.update(ids)
+        items = {}
+        for identity in ids:
+            for offer, qty in lookup[identity]["contents"].items():
+                items[offer] = items.get(offer, 0) + qty
+        projected = {**public_operation(row), "parcel_ids":ids,
+                     "items":[{"offer_id":offer,"quantity":qty} for offer,qty in sorted(items.items())]}
+        if seller_view:
+            state = projected["status"]
+            actions = []
+            if capabilities and can_write and state not in TERMINAL_SHIPMENTS:
+                actions.append("reconcile")
+                if state in {"pending", "created"} and "shipping.cancel" in capabilities and (row["result"] or {}).get("external_id"):
+                    actions.append("cancel")
+            if state in {"created", "in_transit", "delivered"} and "shipping.label" in capabilities:
+                actions.append("label")
+            projected["actions"] = actions
+        shipments.append(projected)
+    if seller_view:
+        unassigned = sorted(lookup.keys() - assigned)
+        groups = ([[part] for part in unassigned] if "shipping.split" in capabilities or snapshot.get("dispatch") is None
+                  else [unassigned] if unassigned else [])
+        for group in groups:
+            target = group[0]
+            if any(row.get("shipment_id") == target for row in shipments):
+                target = "remaining-" + target
+            shipments.append({"shipment_id": target, "parcel_ids": group, "status": None,
+                              "actions": ["create"] if can_write and status == "paid" and capabilities else []})
+    expires_at = quote["expires_at"]
+    places = snapshot.get("currency_scale")
+    if places is None:
+        places = -Decimal(snapshot["amount"]).as_tuple().exponent
+    pickup_id = snapshot.get("pickup_point_id")
+    point = next((point for point in snapshot["points"] if point["id"] == pickup_id), None)
+    delivery = {"delivery_mode": method, "money": wire.client_money(snapshot["currency"], wire.minor_amount(snapshot["amount"], places), places),
+                "eta": {"min_days": snapshot["min_days"], "max_days": snapshot["max_days"]},
+                "address": point["address"] if point is not None else snapshot.get("destination"),
+                "label": point["label"] if point is not None else None, "pickup_point_id": pickup_id,
+                "expires_at": expires_at}
+    if seller_view:
+        mass = {row["parcel_id"]:row for row in snapshot.get("masses", [])}
+        delivery["parcels"] = [
+            {"parcel_id": parcel["id"],
+             "outer_mm": {key.removesuffix("_mm"): value for key, value in parcel["dimensions_mm"].items()},
+             "gross_g": parcel["gross_weight_g"],
+             "volumetric_weight_g": snapshot["volumetric_g"].get(parcel["id"]),
+             "chargeable_weight_g": mass.get(parcel["id"], {}).get("chargeable_g"),
+             "items": [{"offer_id":offer,"quantity":qty} for offer,qty in sorted(parcel["contents"].items())]}
+            for parcel in parcels
+        ]
+    return {**delivery, "shipments": shipments}
+
+
+def shipment_label(row):
+    tenant = row["tenant_id"]
+    result = row["result"] or {}
+    if result.get("status") in {None, "unknown", "failed", "cancelled"}:
+        raise wire.AdapterError("checkout_adapter_order_conflict")
+    with session_scope(tenant_id=tenant) as session:
+        profile = storage.profiles(session, tenant, row["profile_id"], row["profile_version"])
+        if profile is None:
+            raise wire.AdapterError("checkout_adapter_profile_unavailable")
+        adapter, manifest = wire.installed("shipping", profile["adapter_id"], profile["adapter_version"])
+        context = storage.context(profile)
+    if "shipping.label" not in manifest.capabilities:
+        raise wire.AdapterError("checkout_adapter_method_unavailable")
+    try:
+        label = adapter.label(context, {**row["request"], "external_id": result["external_id"]})
+        if (set(label) != {"status", "content_type", "content"} or label["status"] != "ready"
+                or label["content_type"] != "application/pdf" or type(label["content"]) is not bytes
+                or len(label["content"]) > 2_000_000 or not label["content"].startswith(b"%PDF-")):
+            raise ValueError("Invalid shipment label")
+    except Exception:
+        raise wire.AdapterError("checkout_adapter_label_unavailable") from None
+    return label["content"]
+
+
+def _same_choice(row, profile, version, method):
+    if (row["profile_id"], row["profile_version"], row["method_id"]) != (profile, version, method):
+        raise wire.AdapterError("checkout_adapter_operation_conflict")
+
+
+def _insert(session, tenant, profile, identity, request, kind, target="", *, refund_basis=None):
+    table = storage.table(session, storage.OPERATION)
+    return session.execute(insert(table).values(id=identity, tenant_id=tenant, kind=kind,
+                           order_id=request["order_id"], profile_id=profile["profile_id"],
+                           profile_version=profile["version"], method_id=request["method_id"], request=request,
+                           started_at=func.clock_timestamp(), target=target, refund_basis=refund_basis,
+                           result={"dispatch_state": "queued"}).returning(table)).mappings().one()
+
+
+def expire_queued_payment(session, tenant, order_id, payment_id):
+    """Expire only operations that have never crossed the dispatch fence."""
+    current = storage.operation(session, tenant, "payment", order_id, locked=True)
+    if (current is None or str(current["id"]) != payment_id
+            or (current["result"] or {}).get("dispatch_state") != "queued"):
+        return False
+    table = storage.table(session, storage.OPERATION)
+    session.execute(update(table).where(table.c.id == current["id"], table.c.tenant_id == tenant)
+                    .values(result={"status": "cancelled"}))
+    return True
+
+
+def _claim_dispatch(row):
+    tenant, kind, order_id = row["tenant_id"], row["kind"], row["order_id"]
+    with session_scope(tenant_id=tenant) as session:
+        order = payment_order(session, order_id, lock=True)
+        if order is None or order["tenant_id"] != tenant:
+            raise wire.AdapterError("checkout_adapter_operation_not_found")
+        current = storage.operation(session, tenant, kind, order_id, target=row["target"], locked=True)
+        if current is None or current["id"] != row["id"]:
+            raise wire.AdapterError("checkout_adapter_operation_not_found")
+        if (current["result"] or {}).get("dispatch_state") != "queued":
+            return False
+        if kind == "payment":
+            storage.lock(session, tenant, current["profile_id"])
+            active = storage.profiles(session, tenant, current["profile_id"])
+            if active is None or active["disabled"] or not wire.allowed(tenant, kind, active["adapter_id"]):
+                raise wire.AdapterError("checkout_adapter_profile_unavailable")
+            stock = AgentStockRepository(session, tenant)
+            hold = stock.get(order_id)
+            if (order["status"] != "new" or hold is None or hold.due or hold.state != "held"
+                    or hold.payment_id != str(row["id"])):
+                raise wire.AdapterError("checkout_adapter_order_conflict")
+            stock.mark_dispatch(order_id)
+            if not stock.get(order_id).dispatch_started:
+                raise wire.AdapterError("checkout_adapter_order_conflict")
+        elif order["status"] != "paid":
+            raise wire.AdapterError("checkout_adapter_order_conflict")
+        table = storage.table(session, storage.OPERATION)
+        session.execute(update(table).where(table.c.id == row["id"], table.c.tenant_id == tenant)
+                        .values(result={"dispatch_state": "in_flight"}))
+        return True
+
+
+def dispatch(row, start=False, *, cancel=False):
+    tenant, kind = row["tenant_id"], row["kind"]
+    terminal = TERMINAL_PAYMENTS if kind == "payment" else TERMINAL_SHIPMENTS
+    previous = row["result"] or {}
+    if previous.get("dispatch_state") == "queued" and not start:
+        return public_operation(row)
+    with session_scope(tenant_id=tenant) as session:
+        receipt = refunds.receipt_status(session,tenant,kind,row["id"]) if kind == "payment" else None
+        if previous.get("status") in terminal and (kind == "shipping" or receipt in {"succeeded","cancelled"}):
+            return public_operation(row, receipt)
+        profile = storage.profiles(session, tenant, row["profile_id"], row["profile_version"])
+        if profile is None:
+            raise wire.AdapterError("checkout_adapter_profile_unavailable")
+        adapter, manifest = wire.installed(kind, profile["adapter_id"], profile["adapter_version"])
+        context = storage.context(profile)
+    if previous.get("status") in terminal and "payment.receipt" not in manifest.capabilities:
+        return public_operation(row, receipt)
+
+    if cancel:
+        if f"{kind}.cancel" not in manifest.capabilities:
+            raise wire.AdapterError("checkout_adapter_method_unavailable")
+        if not previous.get("external_id"):
+            raise wire.AdapterError("checkout_adapter_order_conflict")
+        if previous.get("status") in terminal:
+            return public_operation(row, receipt)
+    if start:
+        start = _claim_dispatch(row)
+        row = {**row, "result": {"dispatch_state": "in_flight"}}
+    method = {"payment": "cancel_payment", "shipping": "cancel_shipment"}[kind] if cancel else (
+        {"payment": "start_payment", "shipping": "create_shipment"} if start else
+              {"payment": "lookup_payment", "shipping": "lookup_shipment"})[kind]
+    request = {key: value for key, value in row["request"].items() if key != "observe_receipt"}
+    if not start:
+        request["external_id"] = previous.get("external_id")
+    validator = wire.PaymentResult if kind == "payment" else wire.ShipmentResult
+    try:
+        if kind == "payment" and "money" in request:
+            request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
+        raw = getattr(adapter, method)(context, request)
+        validated = (wire.payment_wire_result(raw, validator, request, row["request"].get("currency_scale"))
+                     if kind == "payment" else validator.model_validate(raw))
+        result = validated.model_dump(exclude_none=True, exclude_defaults=True)
+    except Exception:
+        return public_operation(row, receipt)
+    redirect = result.get("redirect_url")
+    if redirect and urlsplit(redirect).hostname not in manifest.redirect_hosts:
+        return public_operation(row, receipt)
+    if kind == "shipping" and "parcel_ids" in request and sorted(result.get("parcel_ids", [])) != request["parcel_ids"]:
+        return public_operation(row)
+    if result["status"] == "unknown":
+        return public_operation(row, receipt)
+    if kind == "payment" and (result["amount"] != row["request"]["amount"] or result["currency"] != row["request"]["currency"]):
+        return public_operation(row, receipt)
+
+    with session_scope(tenant_id=tenant) as session:
+        current = storage.operation(session, tenant, kind, row["order_id"], target=row["target"], locked=True)
+        existing = current["result"] or {}
+        if (existing.get("dispatch_state") == "queued"
+                or existing.get("external_id") and existing["external_id"] != result.get("external_id")):
+            return public_operation(current, receipt)
+        status = result.pop("receipt_status", None)
+        if existing.get("status") in terminal and result["status"] != existing["status"]:
+            return public_operation(current, receipt)
+        if kind == "payment" and "payment.receipt" in manifest.capabilities:
+            refunds.record_receipt(session,tenant,"payment",row["id"],status)
+            receipt = refunds.receipt_status(session,tenant,"payment",row["id"])
+        if existing.get("status") in terminal:
+            return public_operation(current, receipt)
+        statuses = {"pending": 0, "created": 1, "in_transit": 2, "delivered": 3}
+        if kind == "shipping" and statuses.get(result["status"], 3) < statuses.get(existing.get("status"), -1):
+            return public_operation(current)
+        table = storage.table(session, storage.OPERATION)
+        session.execute(update(table).where(table.c.id == row["id"], table.c.tenant_id == tenant).values(result=result))
+        if kind == "payment":
+            payments = PaymentsRepository(session)
+            payment = payments.get_by_id(str(row["id"]), lock=True)
+            if payment is None or payment["tenant_id"] != tenant or payment["order_id"] != row["order_id"]:
+                raise wire.AdapterError("checkout_adapter_operation_conflict")
+            action = {"type": "redirect", "redirect_url": result["redirect_url"]} if result.get("redirect_url") else {}
+            payments.update_intent(payment["id"], status=result["status"], next_action=action,
+                                       provider_intent_id=result.get("external_id"))
+            if payment["status"] != result["status"]:
+                payments.add_event(payment["id"], "intent.reconciled", {"status": result["status"]}, None)
+                apply_payment_order_status(session, row["order_id"], result["status"])
+        return public_operation({**current, "result": result}, receipt)

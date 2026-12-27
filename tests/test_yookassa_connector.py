@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from src.core.payments.connectors import get_connector
-from src.core.payments.connectors.yookassa import YooKassaError, YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaError, YooKassaTestConnector
 
 
 # These transport tests exercise no database-backed entry points.

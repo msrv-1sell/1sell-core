@@ -12,17 +12,18 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import text
 
 from ..db import session_scope
-from ..payments.checkout_config import require_new_yookassa_dispatch, resolve_checkout_payment
-from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
+from ..payments.checkout_config import historic_payment, require_new_payment_dispatch, resolve_checkout_payment
 from ..payments.receipts import reserve_receipt
 from ..payments.schemas import NextAction, PaymentIntentCreateSchema, PaymentStatus, RefundSummary
-from ..payments.service import PaymentService, TERMINAL_STATUSES
+from ..payments.service import PaymentRetryWindowExpired, PaymentService, TERMINAL_STATUSES
 from ..mw.tenant import get_tenant_id, integration_access_mode
+from ..services import checkout_adapter_flow as installed_flow, checkout_adapter_storage as installed_storage
+from ..services import checkout_adapters as installed_wire
 from ..services.hosting import lock_hosting
 from ..repositories.access_tokens import AccessTokensRepository
 from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository, STOCK_HOLD_TTL
-from ..repositories.payments import get_refund_summary
+from ..repositories.payments import get_refund_summary, payment_order, PaymentsRepository
 from .orders_create import configured_shipping, persist_order
 from .sale_terms import ORDER_ACCEPTANCE_HEADERS, SaleTermsAcceptance, SaleTermsRepository, set_acceptance_version
 from ..services.saas_legal import require_sale_configuration, require_store_policy
@@ -459,6 +460,7 @@ def purchase_quote(
         fail(422, "invalid_idempotency_key", "Idempotency-Key must not be blank")
 
     tenant_id = get_tenant_id()
+    neutral_start = False
     with session_scope() as session:
         repository = AgentCheckoutRepository(session, tenant_id)
         grant = require_grant(repository, credentials, lock=True)
@@ -487,10 +489,13 @@ def purchase_quote(
             if not Decimal("0") < terms.total <= Decimal("9999999999.99"):
                 fail(422, "invalid_payment_amount", "Quote total is outside the supported payment range")
             try:
-                config = resolve_checkout_payment(tenant_id, currency=terms.currency, session=session, quote_id=quote.id)
+                chosen = installed_wire.agent_choice(tenant_id, terms.currency)
+                config = None if chosen is not None else resolve_checkout_payment(
+                    tenant_id, currency=terms.currency, session=session, quote_id=quote.id,
+                )
             except ValueError as exc:
                 if str(exc) == "invalid_payment_currency":
-                    fail(422, "invalid_payment_currency", "YooKassa checkout requires RUB")
+                    fail(422, "invalid_payment_currency", "The configured checkout does not support this currency")
                 fail(503, "payment_provider_unavailable", "No agent checkout provider available")
             reserved_at = utcnow()
             require_live_quote(quote, reserved_at)
@@ -509,26 +514,57 @@ def purchase_quote(
             )
             if shipping is not None:
                 sale_terms.record(accepted, accepted.accepted_at, order_id=order_id)
-            try:
-                reserve_receipt(
-                    session, config.receipt, tenant_id=tenant_id, order_id=order_id,
-                    payment_id=payment_id, total=terms.total, currency=terms.currency,
-                    record_disabled=config.provider == YOOKASSA_TEST_PROVIDER_NAME,
-                )
-            except ValueError:
-                fail(503, "payment_provider_unavailable", "No agent checkout provider available")
-            AgentStockRepository(session, tenant_id).hold(
+            stock = AgentStockRepository(session, tenant_id)
+            stock.hold(
                 order_id, {item.offer_id: item.qty for item in terms.items}, reserved_at + STOCK_HOLD_TTL,
+                currency=terms.currency if chosen is not None else None,
             )
+            if chosen is not None:
+                try:
+                    row, neutral_start = installed_flow.prepare_payment(
+                        session, tenant_id, payment_order(session, order_id), stock.get(order_id),
+                        chosen.profile_id, chosen.profile_version, chosen.method_id, None, quote_id=quote.id,
+                    )
+                except installed_wire.AdapterError:
+                    fail(503, "payment_provider_unavailable", "No agent checkout provider available")
+                payment_id = str(row["id"])
+                provider = installed_wire.PAYMENT_MARKER
+                shop_id = secret_ref = None
+                return_url = row["request"]["return_url"]
+            else:
+                try:
+                    reserve_receipt(
+                        session, config.receipt, tenant_id=tenant_id, order_id=order_id,
+                        payment_id=payment_id, total=terms.total, currency=terms.currency,
+                        record_disabled=historic_payment(config.provider), provider=config.provider,
+                    )
+                except ValueError:
+                    fail(503, "payment_provider_unavailable", "No agent checkout provider available")
+                provider, shop_id, return_url, secret_ref = config.provider, config.shop_id, config.return_url, config.secret_ref
             repository.reserve_purchase(
                 quote.id, order_id=order_id, payment_id=payment_id,
-                provider=config.provider, shop_id=config.shop_id, return_url=config.return_url,
-                secret_ref=config.secret_ref, reserved_at=reserved_at,
+                provider=provider, shop_id=shop_id, return_url=return_url,
+                secret_ref=secret_ref, reserved_at=reserved_at,
             )
             quote = repository.find_quote(quote_id, grant.buyer_id, grant_id=grant.id)
         buyer_id, grant_id = grant.buyer_id, grant.id
-        mark_dispatch = quote.payment_provider == YOOKASSA_TEST_PROVIDER_NAME
+        mark_dispatch = historic_payment(quote.payment_provider)
         order_id = quote.order_id
+
+    if quote.payment_provider == installed_wire.PAYMENT_MARKER:
+        with session_scope() as session:
+            repository = AgentCheckoutRepository(session, tenant_id)
+            require_grant(repository, credentials, lock=True)
+            row = installed_storage.operation(session, tenant_id, "payment", order_id)
+            if row is None or str(row["id"]) != quote.payment_id:
+                fail(503, "payment_provider_unavailable", "No agent checkout provider available")
+            try:
+                installed_flow.dispatch(row, neutral_start or (row["result"] or {}).get("dispatch_state") == "queued")
+            except installed_wire.AdapterError:
+                fail(503, "payment_provider_unavailable", "No agent checkout provider available")
+        with session_scope() as session:
+            stock = AgentStockRepository(session, tenant_id)
+            return purchase_response(quote, PaymentsRepository(session), stock.get(order_id))
 
     # Persist the possibility of a remote charge before sending any request.
     if mark_dispatch:
@@ -540,7 +576,7 @@ def purchase_quote(
             hold = stock.get(order_id)
             if hold is not None and not hold.dispatch_started and hold.state == "held" and not hold.due:
                 try:
-                    require_new_yookassa_dispatch(session, reserved)
+                    require_new_payment_dispatch(session, reserved)
                 except ValueError:
                     fail(503, "payment_provider_unavailable", "No agent checkout provider available")
                 stock.mark_dispatch(order_id)
@@ -567,9 +603,9 @@ def purchase_quote(
                     ),
                     provider=quote.payment_provider or "dev", payment_id=quote.payment_id,
                 )
-            except ValueError as exc:
-                if str(exc) == "yookassa_retry_window_expired":
-                    fail(503, "payment_retry_window_expired", "Payment requires reconciliation")
+            except PaymentRetryWindowExpired:
+                fail(503, "payment_retry_window_expired", "Payment requires reconciliation")
+            except ValueError:
                 fail(503, "payment_provider_unavailable", "No agent checkout provider available")
         return purchase_response(quote, payments.repo, hold)
 
@@ -590,6 +626,19 @@ def get_purchase(
 ) -> PurchaseReadResponse:
     """Read the recorded order and current provider payment state."""
     response.headers["Cache-Control"] = "no-store"
+    if installed_wire.enabled():
+        with session_scope() as session:
+            tenant = get_tenant_id()
+            repository = AgentCheckoutRepository(session, tenant)
+            accessible = find_readable_quote(repository, quote_id, buyer_credentials, agent_credentials, lock=False)
+            recorded_operation = (installed_storage.operation(session, tenant, "payment", accessible.order_id)
+                                  if accessible and accessible.order_id
+                                  and accessible.payment_provider == installed_wire.PAYMENT_MARKER else None)
+        if recorded_operation is not None:
+            try:
+                installed_flow.dispatch(recorded_operation)
+            except installed_wire.AdapterError:
+                pass  # The response below still shows the locally recorded state.
     with session_scope() as session:
         repository = AgentCheckoutRepository(session, get_tenant_id())
         quote = find_readable_quote(repository, quote_id, buyer_credentials, agent_credentials, lock=True)
@@ -600,7 +649,7 @@ def get_purchase(
         payments = PaymentService(session)
         if hold and hold.due:
             payments.expire_agent_stock(quote, hold)
-        elif quote.payment_provider == YOOKASSA_TEST_PROVIDER_NAME:
+        elif historic_payment(quote.payment_provider):
             payments.refresh_checkout_payment(quote)
         recorded = SaleTermsRepository(session, quote.tenant_id).find(order_id=quote.order_id)
         if recorded is not None:

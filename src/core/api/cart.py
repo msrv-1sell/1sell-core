@@ -26,6 +26,8 @@ from src.core.services.coupons import (
     CouponMinOrderAmountError,
     CouponValidationError,
 )
+from ..repositories.agent_checkout import AgentCheckoutRepository
+from ..services import checkout_adapters as wire
 from .orders_create import _storefront_user
 
 
@@ -140,6 +142,46 @@ class Cart(BaseModel):
     applied_coupon: Optional[str] = Field(default=None, description="Applied coupon code")
 
 
+class CartCheckoutItem(CartItem):
+    unit_money: wire.ClientMoney | None
+    line_money: wire.ClientMoney | None
+
+
+class CartCheckout(Cart):
+    items: list[CartCheckoutItem]
+    money: wire.ClientMoney | None
+
+
+def checkout_cart_money(session, cart):
+    tenant = get_tenant_id()
+    current = {row.id: row for row in AgentCheckoutRepository(session, tenant).catalog_rows(
+        [item.offer_id for item in cart.items], [],
+    )} if cart.items else {}
+    lines = []
+    for item in cart.items:
+        unit = line = None
+        row = current.get(item.offer_id)
+        if row is not None and row.currency and row.amount is not None and row.amount.is_finite() and row.amount >= 0:
+            try:
+                places = wire.scale(row.currency)
+                minor = wire.minor_amount(row.amount, places)
+                unit = wire.ClientMoney(currency=row.currency, minor_units=minor, scale=places)
+                line = wire.ClientMoney(currency=row.currency, minor_units=minor * item.qty, scale=places)
+            except ValueError:
+                unit = line = None
+        lines.append(CartCheckoutItem(**item.model_dump(), unit_money=unit, line_money=line))
+    total = None
+    currencies = {(item.line_money.currency, item.line_money.scale) for item in lines if item.line_money is not None}
+    if len(currencies) == 1 and all(item.line_money is not None for item in lines):
+        currency, places = currencies.pop()
+        try:
+            total = wire.ClientMoney(currency=currency, minor_units=sum(item.line_money.minor_units for item in lines),
+                                     scale=places)
+        except ValueError:
+            pass
+    return CartCheckout(**cart.model_dump(exclude={"items"}), items=lines, money=total)
+
+
 class AddItemRequest(BaseModel):
     offer_id: constr(min_length=1, max_length=128)
     qty: int
@@ -214,6 +256,7 @@ def load_cart_items(s: Session, cart_id: str, *, missing_price=None) -> list[Car
 
 @router.get(
     "/cart",
+    response_model=None,
     summary="Get current cart / Получить текущую корзину",
     description=(
         "English: Returns current cart for user or guest (by cookie) or by cart_id.\n\n"
@@ -246,7 +289,11 @@ def get_cart(
             response.headers["ETag"] = f'W/"{int(cart_row["version"]) }"'
         except Exception:
             pass
-        return Cart(id=cart_row["id"], items=items, total=round(total, 2), discount=None, applied_coupon=None)
+        cart = Cart(id=cart_row["id"], items=items, total=round(total, 2), discount=None, applied_coupon=None)
+        if wire.enabled() and integration_access_mode() == "saas":
+            response.headers["Cache-Control"] = "private, no-store"
+            return checkout_cart_money(s, cart)
+        return cart
 
 
 async def require_empty_cart_body(request: Request) -> None:

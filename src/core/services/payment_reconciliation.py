@@ -1,4 +1,4 @@
-"""Bounded background reads of known YooKassa test operations."""
+"""Bounded background reads of pinned checkout operations."""
 
 import logging
 import os
@@ -13,11 +13,13 @@ from sqlalchemy import create_engine, text
 
 from ..db import build_database_url, session_scope
 from ..mw.tenant import integration_access_mode
-from ..payments.checkout_config import reconciliation_tenants, reconciliation_yookassa
-from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
+from ..payments.checkout_config import historic_payment, reconciliation_tenants, reconciliation_connector
 from ..payments.service import PaymentService
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.tenants import maintenance_tenants
+from . import checkout_adapter_flow as installed_flow, checkout_adapter_refunds as installed_refunds
+from . import checkout_adapters as installed_wire
+from .checkout_legacy_ports import LegacyPortUnavailable, configured_pins
 from .checkout_provider_profiles import provider_encryption_key
 
 
@@ -47,11 +49,29 @@ class Sweep:
 _sweeps: dict[str, Sweep] = {}
 
 
+def _legacy_pins():
+    try:
+        return tuple(pin for pin in configured_pins("payment") if pin.env("reconcile") == "1")
+    except LegacyPortUnavailable:
+        return ()
+
+
+def _legacy_enabled():
+    return bool(_legacy_pins())
+
+
+def _installed_enabled():
+    return installed_wire.enabled() and os.getenv("CHECKOUT_ADAPTERS_V1_RECONCILIATION") == "1"
+
+
 def enabled() -> bool:
-    return integration_access_mode() == "saas" and os.getenv("YOOKASSA_TEST_RECONCILIATION_ENABLED") == "1"
+    return integration_access_mode() == "saas" and (_legacy_enabled() or _installed_enabled())
 
 
 def _candidates(tenant: str, sweep: Sweep, limit: int):
+    providers = [pin.persisted_id for pin in _legacy_pins()]
+    if not providers:
+        return []
     after_at, after_id, after_kind = sweep.after or (None, None, None)
     with session_scope(tenant_id=tenant, bind=_engine) as session:
         return session.execute(text("""
@@ -59,8 +79,8 @@ def _candidates(tenant: str, sweep: Sweep, limit: int):
                 SELECT p.id, p.order_id, p.currency, p.amount, p.status, p.created_at, o.channel
                 FROM payments AS p
                 JOIN orders AS o ON (o.tenant_id, o.id) = (p.tenant_id, p.order_id)
-                WHERE p.tenant_id = :tenant AND p.provider = :provider
-                  AND p.currency = 'RUB' AND nullif(p.provider_intent_id, '') IS NOT NULL
+                WHERE p.tenant_id = :tenant AND p.provider = ANY(:providers)
+                  AND nullif(p.provider_intent_id, '') IS NOT NULL
                   AND o.channel IN ('web', 'agent')
             ), operations AS (
                 SELECT 'payment' AS kind, id, id AS payment_id, order_id, channel, created_at
@@ -87,7 +107,7 @@ def _candidates(tenant: str, sweep: Sweep, limit: int):
             )
             ORDER BY created_at, id, kind LIMIT :limit
         """), {
-            "tenant": tenant, "provider": YOOKASSA_TEST_PROVIDER_NAME, "cutoff": sweep.cutoff,
+            "tenant": tenant, "providers": providers, "cutoff": sweep.cutoff,
             "after_at": after_at, "after_id": after_id, "after_kind": after_kind, "limit": limit,
         }).all()
 
@@ -120,15 +140,17 @@ def _reconcile(tenant: str, work, deadline: float) -> None:
         row = service.repo.get_by_id(work.payment_id, lock=True, skip_locked=True)
         if (
             row is None or row["tenant_id"] != tenant or row["order_id"] != reservation.order_id
-            or row["provider"] != YOOKASSA_TEST_PROVIDER_NAME or not row["provider_intent_id"]
-            or row["currency"] != "RUB" or reservation.terms["currency"] != row["currency"]
+            or not historic_payment(row["provider"]) or not row["provider_intent_id"]
+            or reservation.terms["currency"] != row["currency"]
             or row["amount"] != Decimal(reservation.terms["total"])
         ):
+            return
+        if row["provider"] not in {pin.persisted_id for pin in _legacy_pins()}:
             return
         if work.kind == "payment" and service.repo.latest_id_for_order(work.order_id) != work.payment_id:
             return
 
-        connector = reconciliation_yookassa(
+        connector = reconciliation_connector(
             reservation, deadline=min(deadline, monotonic() + OPERATION_SECONDS), session=session,
         )
         if work.kind == "payment":
@@ -142,7 +164,7 @@ def _reconcile(tenant: str, work, deadline: float) -> None:
 def _scan(deadline: float) -> int:
     global _last_tenant
     configured = reconciliation_tenants()
-    managed_enabled = provider_encryption_key() is not None and os.getenv("YOOKASSA_TEST_ENABLED") == "1"
+    managed_enabled = provider_encryption_key() is not None and any(pin.env("enabled") == "1" for pin in _legacy_pins())
     tenants = ([tenant for tenant in maintenance_tenants() if managed_enabled or tenant in configured]
                if managed_enabled or configured else [])
     if not tenants:
@@ -183,6 +205,84 @@ def _scan(deadline: float) -> int:
     return checked
 
 
+_installed_position = ("", {})
+_INSTALLED_CANDIDATES = """
+    SELECT * FROM (
+        SELECT started_at AS at, kind, id, order_id, target
+        FROM checkout_adapter_operations AS o
+        WHERE tenant_id=:tenant AND COALESCE(result->>'dispatch_state','') <> 'queued' AND (
+            (kind='payment' AND (COALESCE(result->>'status','unknown') IN ('unknown','pending')
+                OR ((request->>'observe_receipt')::boolean IS TRUE
+                    AND NOT EXISTS (SELECT FROM checkout_adapter_receipt_events e
+                        WHERE e.tenant_id=o.tenant_id AND e.kind='payment' AND e.operation_id=o.id
+                        AND e.status IN ('succeeded','cancelled')))))
+            OR (kind='shipping' AND COALESCE(result->>'status','unknown')
+                NOT IN ('delivered','failed','cancelled'))
+        )
+        UNION ALL
+        SELECT r.created_at, 'refund', r.id, o.order_id, ''
+        FROM checkout_adapter_refunds r
+        JOIN checkout_adapter_operations o ON (o.id,o.tenant_id)=(r.payment_id,r.tenant_id)
+        WHERE r.tenant_id=:tenant AND COALESCE(r.result->>'dispatch_state','') <> 'queued' AND (
+            COALESCE(r.result->>'status','pending')='pending'
+            OR ((o.request->>'observe_receipt')::boolean IS TRUE AND NOT EXISTS (
+                SELECT FROM checkout_adapter_receipt_events e WHERE e.tenant_id=r.tenant_id
+                AND e.kind='refund' AND e.operation_id=r.id AND e.status IN ('succeeded','cancelled')))
+        )
+    ) operations
+    WHERE CAST(:after_at AS timestamptz) IS NULL OR (at,id,kind) > (:after_at,:after_id,:after_kind)
+    ORDER BY at,id,kind LIMIT :limit
+"""
+
+
+def _scan_installed(deadline, budget):
+    global _installed_position
+    from . import checkout_adapter_storage as storage
+
+    tenants = maintenance_tenants()
+    if not tenants:
+        return 0
+    last_tenant, cursors = _installed_position
+    cursors = {tenant: value for tenant, value in cursors.items() if tenant in tenants}
+    start = bisect_right(tenants, last_tenant)
+    checked = 0
+    for offset in range(min(MAX_TENANTS, len(tenants))):
+        if checked >= budget or monotonic() >= deadline:
+            break
+        tenant = tenants[(start + offset) % len(tenants)]
+        last_tenant = tenant
+        after_at, after_id, after_kind = cursors.get(tenant, (None, None, None))
+        limit = min(PER_TENANT, budget - checked)
+        with session_scope(tenant_id=tenant, bind=_engine) as session:
+            installed_refunds.release_stale_queued(session, tenant)
+            work = session.execute(text(_INSTALLED_CANDIDATES), dict(
+                tenant=tenant, after_at=after_at, after_id=after_id, after_kind=after_kind, limit=limit,
+            )).all()
+        processed = 0
+        for item in work:
+            if monotonic() >= deadline:
+                break
+            cursors[tenant] = item.at, item.id, item.kind
+            processed += 1
+            checked += 1
+            try:
+                with session_scope(tenant_id=tenant, bind=_engine) as session:
+                    kind = "payment" if item.kind == "refund" else item.kind
+                    row = storage.operation(session, tenant, kind, item.order_id, target=item.target)
+                    refund = (next((r for r in installed_refunds.records(session, tenant, row) if r["id"] == item.id), None)
+                              if row is not None and item.kind == "refund" else None)
+                if refund is not None:
+                    installed_refunds.dispatch(row, refund, False)
+                elif row is not None and item.kind != "refund":
+                    installed_flow.dispatch(row)
+            except Exception:
+                logger.warning("Installed checkout reconciliation operation deferred")
+        if processed == len(work) < limit:
+            cursors.pop(tenant, None)
+    _installed_position = last_tenant, cursors
+    return checked
+
+
 def reconcile_once() -> int:
     """Run one locally bounded pass and return the number of candidates examined."""
     if not enabled() or not _pass_lock.acquire(blocking=False):
@@ -193,6 +293,12 @@ def reconcile_once() -> int:
             acquired = guard.scalar(text("""
                 SELECT pg_try_advisory_xact_lock(hashtextextended('onesell:test-payment-reconciliation', 0))
             """))
-            return _scan(deadline) if acquired else 0
+            if not acquired:
+                return 0
+            if _installed_enabled():
+                checked = _scan_installed(deadline, MAX_OPERATIONS // 2 if _legacy_enabled() else MAX_OPERATIONS)
+            else:
+                checked = 0
+            return checked + (_scan(deadline) if _legacy_enabled() and monotonic() < deadline else 0)
     finally:
         _pass_lock.release()

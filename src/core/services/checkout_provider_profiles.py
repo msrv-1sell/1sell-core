@@ -2,34 +2,21 @@
 
 from __future__ import annotations
 
-import base64
-import binascii
 import json
 import os
-import re
 from uuid import UUID, uuid4
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from sqlalchemy import insert, null, select, text
 
-from ..mw.tenant import DNS_LABEL, integration_access_mode, managed_storefront_hostname, verified_domains
+from ..mw.tenant import integration_access_mode
 from ..table_metadata import reflected_tables
+from .checkout_common import provider_encryption_key as provider_encryption_key, seller_return_url as seller_return_url
 from .checkout_provider_schemas import Provider
+from .checkout_legacy_ports import kind_for
 
 REF_PREFIX = "seller-checkout:"
-_KEY_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}=?")
-_LOCAL_DOMAIN_SUFFIXES = {"lan", "local", "localdomain", "localhost", "internal", "invalid", "home", "arpa"}
-
-
-def provider_encryption_key() -> bytes | None:
-    value = os.getenv("CHECKOUT_PROVIDER_ENCRYPTION_KEY", "")
-    if not _KEY_PATTERN.fullmatch(value):
-        return None
-    try:
-        return base64.b64decode(value.rstrip("=") + "=", altchars=b"-_", validate=True)
-    except (binascii.Error, ValueError):
-        return None
 
 
 def seller_provider_allowed(tenant_id: str, provider: Provider) -> bool:
@@ -40,7 +27,7 @@ def seller_provider_allowed(tenant_id: str, provider: Provider) -> bool:
     except (ValueError, RecursionError):
         return False
     providers = profiles.get(tenant_id) if isinstance(profiles, dict) else None
-    return isinstance(providers, list) and all(item in ("yookassa", "cdek") for item in providers) and provider in providers
+    return isinstance(providers, list) and all(isinstance(item, str) and kind_for(item) is not None for item in providers) and provider in providers
 
 
 def profile_lock(session, tenant_id: str, provider: Provider, *, write=False) -> None:
@@ -107,30 +94,3 @@ def audit_profile(session, tenant_id: str, provider: Provider, actor_id: int,
     table, = reflected_tables(session, "checkout_provider_audit")
     session.execute(insert(table).values(tenant_id=tenant_id, provider=provider, actor_id=actor_id,
                                         action=action, result=result, version=version))
-
-
-def _storefront_domain(host: str) -> bool:
-    labels = host.split(".")
-    return (len(host) <= 253 and len(labels) >= 2 and labels[-1] not in _LOCAL_DOMAIN_SUFFIXES
-            and any(char.isalpha() for char in labels[-1]) and all(DNS_LABEL.fullmatch(label) for label in labels))
-
-
-def seller_return_url(session, tenant_id: str, *, preferred_host: str | None = None) -> str:
-    managed = managed_storefront_hostname(session, tenant_id)
-    domains = verified_domains()
-    if not isinstance(domains, dict):
-        raise ValueError("payment_provider_unavailable")
-    eligible = {host for host, linked in domains.items() if linked == tenant_id and _storefront_domain(host)}
-    if managed is not None and _storefront_domain(managed) and domains.get(managed, tenant_id) == tenant_id:
-        eligible.add(managed)
-    else:
-        managed = None
-    if preferred_host in eligible:
-        host = preferred_host
-    elif managed is not None:
-        host = managed
-    elif len(eligible) == 1:
-        host, = eligible
-    else:
-        raise ValueError("payment_provider_unavailable")
-    return f"https://{host}/checkout/return"

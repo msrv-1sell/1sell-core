@@ -9,6 +9,8 @@ from fastapi.encoders import jsonable_encoder
 
 from ..db import session_scope
 from ..repositories.idempotency import IdempotencyRepository
+from ..payments.connectors.dev import DEV_PROVIDER_NAME
+from ..services.checkout_adapters import PAYMENT_MARKER
 from ..payments.schemas import (
     PaymentIntentCreateSchema,
     PaymentIntentSchema,
@@ -16,7 +18,15 @@ from ..payments.schemas import (
     PaymentRefundSchema,
 )
 from ..payments.service import PaymentService
-from ..payments.connectors.yookassa import YOOKASSA_TEST_PROVIDER_NAME
+
+
+_HISTORICAL_ERROR_MESSAGES = {
+    "refund_idempotency_key_required": "yookassa_refund_idempotency_key_required",
+    "refund_idempotency_conflict": "yookassa_refund_idempotency_conflict",
+    "payment_not_refundable": "yookassa_payment_not_refundable",
+    "invalid_refund_amount": "yookassa_invalid_refund_amount",
+    "refund_read_mismatch": "yookassa_invalid_response",
+}
 
 
 router = APIRouter(tags=["payments-intents"])
@@ -52,13 +62,13 @@ def _handle_service_error(exc: ValueError) -> HTTPException:
         )
     return HTTPException(
         status_code=status.HTTP_400_BAD_REQUEST,
-        detail={"code": "payment_error", "message": message},
+        detail={"code": "payment_error", "message": _HISTORICAL_ERROR_MESSAGES.get(message, message)},
     )
 
 
-def _is_test_payment(service: PaymentService, request: Request, payment_id: str) -> bool:
+def _require_historical_payment_access(service: PaymentService, request: Request, payment_id: str) -> bool:
     row = service.repo.get_by_id(payment_id)
-    if row is None or row["provider"] != YOOKASSA_TEST_PROVIDER_NAME:
+    if row is None or row["provider"] == DEV_PROVIDER_NAME or (row.get("metadata") or {}).get(PAYMENT_MARKER):
         return False
     if not getattr(request.state, "integration_authorized", False):
         raise HTTPException(status_code=401, detail={"code": "unauthorized"})
@@ -137,7 +147,7 @@ def cancel_payment_intent(
         service = PaymentService(s)
         idempotency_repo = IdempotencyRepository(s)
 
-        if _is_test_payment(service, request, payment_id):
+        if _require_historical_payment_access(service, request, payment_id):
             try:
                 return service.cancel_intent(payment_id)
             except ValueError as exc:
@@ -199,7 +209,7 @@ def create_payment_refund(
         service = PaymentService(s)
         idempotency_repo = IdempotencyRepository(s)
 
-        if _is_test_payment(service, request, payload.payment_id):
+        if _require_historical_payment_access(service, request, payload.payment_id):
             try:
                 return service.create_refund(payload, request_key=idempotency_key)
             except ValueError as exc:
@@ -244,7 +254,7 @@ def get_payment_refund(refund_id: str, request: Request):
         service = PaymentService(s)
         row = service.repo.get_refund(refund_id)
         if row is not None and row.get("retry_deadline") is not None:
-            _is_test_payment(service, request, row["payment_id"])
+            _require_historical_payment_access(service, request, row["payment_id"])
         try:
             refund = service.get_refund(refund_id)
         except ValueError as exc:

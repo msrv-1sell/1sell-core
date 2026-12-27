@@ -15,8 +15,7 @@ from sqlalchemy import event, text
 from src.core import db
 from src.core.app import create_app
 from src.core.db import session_scope
-from src.core.payments.connectors import yookassa
-from src.core.payments.connectors.yookassa import YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaTestConnector, rotate_defaults
 from src.core.repositories import payment_discrepancies
 from src.core.repositories.access_tokens import AccessTokensRepository
 from src.core.repositories.payments import PaymentsRepository
@@ -232,9 +231,12 @@ def read_only(sandbox):
     assert sandbox.calls and all(method == "GET" for _, method, _ in sandbox.calls)
 
 
-def test_background_recovers_shop_and_agent_checkouts_and_known_refund(shops):
+@pytest.mark.parametrize("rotate", [False, True])
+def test_background_recovers_shop_and_agent_checkouts_and_known_refund(shops, monkeypatch, tmp_path, rotate):
     client, profiles, _, sandbox = shops
     web, agent = [start(client, profiles[channel], channel) for channel in ("web", "agent")]
+    if rotate:
+        rotate_defaults(monkeypatch, tmp_path, "payment")
     for op in web, agent:
         assert stored(op)["stock_state"] == "held"
         sandbox.payment(op)["status"] = "succeeded"
@@ -732,7 +734,10 @@ def test_background_ignores_response_arriving_after_its_deadline(shops, monkeypa
             deadline_elapsed = True
 
     sandbox.before_read = before_response
-    monkeypatch.setattr(yookassa, "monotonic", lambda: monotonic() + (60 if deadline_elapsed else 0))
+    from importlib import import_module
+
+    package = import_module(YooKassaTestConnector.__module__)
+    monkeypatch.setattr(package, "monotonic", lambda: monotonic() + (60 if deadline_elapsed else 0))
     sandbox.calls.clear()
     assert reconciliation.reconcile_once() == 1
     assert deadline_elapsed and stored(web) == before
@@ -788,3 +793,114 @@ def test_background_finishes_only_pending_receipt_on_verified_paid_checkout(shop
     assert not sandbox.calls
     assert stored(web)["registration_status"] == "succeeded"
     assert stored(agent)["registration_status"] == "canceled"
+
+
+@pytest.mark.parametrize("guest_checkout", [True, False], ids=["guest", "buyer"])
+def test_adapter_summary_routes_bound_historical_payment_before_currency_scale(shops, monkeypatch, guest_checkout):
+    from base64 import urlsafe_b64encode
+
+    from test_checkout_adapters_v1 import FRONT, profile, put
+
+    client, stores, _, sandbox = shops
+    shop, foreign = stores["web"], stores["agent"]
+    tenant = shop["tenant"]
+    discover_tenants = reconciliation.maintenance_tenants
+
+    def simulator_tenants():
+        found = discover_tenants()
+        scope = {shop["tenant"], foreign["tenant"]}
+        assert scope <= set(found)
+        # This simulator owns only these shops. The sweep limit and fairness
+        # across other enrolled shops are checked by the worker budget tests.
+        return [tenant_id for tenant_id in found if tenant_id in scope]
+
+    monkeypatch.setattr(reconciliation, "maintenance_tenants", simulator_tenants)
+    host = {"Host": shop["host"]}
+    buyer = {**host, "Authorization": f"Bearer {shop['token']}"}
+    monkeypatch.setenv("CHECKOUT_ADAPTERS_V1", "1")
+    monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_CURRENCY_SCALES", '{"EUR":2,"JPY":0}')
+    monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_INSTALLED", "payment:fixture-pay@1.0.0")
+    monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_SHOPS", json.dumps({tenant: ["payment:fixture-pay"]}))
+    monkeypatch.setenv("CHECKOUT_PROVIDER_ENCRYPTION_KEY", urlsafe_b64encode(bytes(range(32))).decode())
+
+    actor = host if guest_checkout else buyer
+    body = {"items": [{"offer_id": shop["offer"], "qty": 1}]}
+    if guest_checkout:
+        body["guest_email"] = "checkout-fixture@example.test"
+
+    created = client.post("/api/v1/orders", headers=actor, json=body)
+    assert created.status_code == 201, created.text
+    order_id = created.json()["id"]
+    owner = {**actor, "X-Guest-Order-Session": created.headers["X-Guest-Order-Session"]} if guest_checkout else buyer
+    legacy_url = f"/api/v1/orders/{order_id}/checkout/payment"
+    url = f"{FRONT}/orders/{order_id}/summary"
+
+    # Before a payment is pinned these records do not establish which path owns payment.
+    unbound = client.get(url, headers=owner)
+    assert unbound.status_code == 503 and unbound.json()["error"]["code"] == "checkout_adapter_currency_scale_unavailable"
+    started = client.post(legacy_url, headers=owner)
+    assert started.status_code == 200 and started.json()["payment_status"] == "pending", started.text
+    payment_id = started.json()["payment_id"]
+    pending = client.get(url, headers=owner)
+    assert pending.status_code == 404 and pending.json()["error"]["code"] == "checkout_adapter_historical_payment"
+    sandbox.payment({"payment": payment_id}).update(status="succeeded", receipt_registration="succeeded")
+    assert reconciliation.reconcile_once() == 1
+    refund = client.post("/api/v1/payments/refunds", headers={**shop["integration"], "Idempotency-Key": "legacy-summary"},
+                         json={"payment_id": payment_id, "amount": "7.25"})
+    assert refund.status_code == 201, refund.text
+    sandbox.refunds[shop["account"], refund.json()["provider_refund_id"]]["status"] = "succeeded"
+    assert reconciliation.reconcile_once() == 1
+
+    sandbox.calls.clear()
+    denied = client.get(url, headers={**owner, "Host": foreign["host"]})
+    assert denied.status_code == 404 and denied.json()["error"]["code"] == "order_not_found", denied.text
+    wrong_owner = {**host, "X-Guest-Order-Session": "x" * 43}
+    denied = client.get(url, headers=wrong_owner)
+    assert denied.status_code == 404 and denied.json()["error"]["code"] == "order_not_found", denied.text
+    assert "X-Sale-Terms-Version" not in denied.headers
+    legacy = client.get(url, headers=owner)
+    assert legacy.status_code == 404, legacy.text
+    assert legacy.json()["error"]["code"] == "checkout_adapter_historical_payment"
+    assert legacy.headers["Cache-Control"] == "no-store"
+    assert not sandbox.calls
+
+    historical = client.get(legacy_url, headers=owner)
+    assert historical.status_code == 200, historical.text
+    assert historical.json()["payment_status"] == "succeeded"
+    assert historical.json()["currency"] == "RUB"
+    assert historical.json()["refund_summary"] == {"currency": "RUB", "refunded_amount": "7.25",
+                                                   "pending_amount": "0.00"}
+    assert all(method == "GET" for _, method, _ in sandbox.calls)
+
+    # The same tenant still uses the normal neutral summary for a new checkout.
+    with session_scope(tenant_id=tenant) as session:
+        session.execute(text("UPDATE prices SET currency='EUR' WHERE offer_id=:offer"), shop)
+    neutral = client.post("/api/v1/orders", headers=actor, json=body)
+    assert neutral.status_code == 201, neutral.text
+    neutral_owner = {**actor, "X-Guest-Order-Session": neutral.headers["X-Guest-Order-Session"]} if guest_checkout else buyer
+    neutral_base = f"{FRONT}/orders/{neutral.json()['id']}"
+    available = client.get(neutral_base + "/summary", headers=neutral_owner)
+    assert available.status_code == 200 and available.json()["can_start_payment"], available.text
+    assert available.json()["money"] == {"currency": "EUR", "minor_units": 2000, "scale": 2}
+
+    profile_id = str(uuid4())
+    try:
+        version = put(client, tenant, buyer, profile_id, profile("payment", "main"))
+        payment = client.post(neutral_base + "/payment", headers=neutral_owner,
+                              json={"profile_id": profile_id, "profile_version": version, "method_id": "card"})
+        assert payment.status_code == 200 and payment.json()["status"] == "unknown", payment.text
+        sandbox.calls.clear()
+        old_entry = client.post(f"/api/v1/orders/{neutral.json()['id']}/checkout/payment", headers=neutral_owner)
+        assert old_entry.status_code == 200 and old_entry.json()["payment_status"] == "pending", old_entry.text
+        assert old_entry.json()["payment_id"] == payment.json()["operation_id"]
+        assert not sandbox.calls
+
+        # A neutral v1.0.0 attempt has no frozen scale. Missing policy still fails closed.
+        monkeypatch.setenv("CHECKOUT_ADAPTERS_V1_CURRENCY_SCALES", '{"JPY":0}')
+        unavailable = client.get(neutral_base + "/summary", headers=neutral_owner)
+        assert unavailable.status_code == 503, unavailable.text
+        assert unavailable.json()["error"]["code"] == "checkout_adapter_currency_scale_unavailable"
+    finally:
+        with session_scope(tenant_id=tenant) as session:
+            session.execute(text("DELETE FROM checkout_adapter_operations WHERE tenant_id=:tenant"), {"tenant": tenant})
+            session.execute(text("DELETE FROM checkout_adapter_profiles WHERE tenant_id=:tenant"), {"tenant": tenant})

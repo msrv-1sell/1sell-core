@@ -143,6 +143,10 @@ def create_app() -> FastAPI:
 
     from .api.checkout_providers import router as checkout_providers_router
     app.include_router(checkout_providers_router, prefix="/api/v1")
+    from .api import checkout_adapters
+
+    app.include_router(checkout_adapters.seller)
+    app.include_router(checkout_adapters.storefront)
 
     # Заказы/экспорт
     try:

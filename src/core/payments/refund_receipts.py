@@ -1,7 +1,6 @@
 """Build test refund receipts from the original private receipt and immutable allocations."""
 
 import json
-import os
 from collections import defaultdict
 from decimal import Decimal
 from inspect import signature
@@ -11,13 +10,21 @@ from sqlalchemy import text
 
 from ..mw.tenant import integration_access_mode
 from ..services.checkout_provider_profiles import REF_PREFIX, seller_profile
+from ..services.checkout_legacy_ports import LegacyPortUnavailable, configured_pins, legacy_port, pin_for
 
 ITEMIZED = "itemized_receipt"
-REGISTRATION_STATES = {"pending", "succeeded", "canceled"}
 
 
-def enabled():
-    return integration_access_mode() == "saas" and os.getenv("YOOKASSA_TEST_ITEMIZED_REFUNDS_ENABLED") == "1"
+def enabled(provider=None):
+    if integration_access_mode() != "saas":
+        return False
+    try:
+        if provider is not None:
+            pin = pin_for("payment", provider, persisted=True)
+            return pin is not None and pin.env("itemized") == "1"
+        return any(pin.env("itemized") == "1" for pin in configured_pins("payment"))
+    except LegacyPortUnavailable:
+        return False
 
 
 def original_receipt(session, payment):
@@ -39,7 +46,10 @@ def receipt_mode(session, payment, reservation):
             version = UUID(ref.removeprefix(REF_PREFIX))
         except ValueError:
             return None
-        row = seller_profile(session, payment["tenant_id"], "yookassa", version=version)
+        pin = pin_for("payment", payment["provider"], persisted=True)
+        if pin is None:
+            return None
+        row = seller_profile(session, payment["tenant_id"], pin.adapter_id, version=version)
         if row and row.settings is not None and row.settings["shop_id"] == reservation.payment_shop_id:
             return "with_payment" if "receipt" in row.settings else "disabled"
     return None
@@ -75,9 +85,7 @@ def normalized_lines(requested):
     return {line.line_id: Decimal(line.quantity) for line in requested}
 
 
-def available_lines(receipt, refunds, allocations):
-    if not receipt or not receipt.get("items") or not receipt.get("customer", {}).get("email"):
-        return [], "fiscal_refund_snapshot_unavailable"
+def available_lines(receipt, refunds, allocations, provider):
     if any(row["status"] != "failed" and row["id"] not in allocations for row in refunds):
         return [], "fiscal_refund_history_unallocated"
 
@@ -88,48 +96,26 @@ def available_lines(receipt, refunds, allocations):
         for line in allocations[row["id"]]:
             used[line["line_id"]] += Decimal(line["quantity"])
 
-    lines = []
-    for index, item in enumerate(receipt["items"]):
-        line_id = f"receipt-{index}"
-        quantity = Decimal(str(item["quantity"]))
-        lines.append({
-            "line_id": line_id,
-            "kind": "delivery" if item["payment_subject"] == "service" else "item",
-            "description": item["description"],
-            "paid_quantity": f"{quantity:.3f}",
-            "available_quantity": f"{quantity - used[line_id]:.3f}",
-            "unit_amount": item["amount"]["value"],
-        })
-    return lines, None
+    try:
+        return legacy_port("payment", provider, persisted=True).adapter.project_receipt_lines(receipt, used), None
+    except ValueError as exc:
+        if str(exc) != "fiscal_refund_snapshot_unavailable":
+            raise
+        return [], str(exc)
 
 
-def allocate(lines, selected):
-    available = {line["line_id"]: line for line in lines}
-    result = []
-    for line_id, quantity in sorted(selected.items()):
-        line = available.get(line_id)
-        if (line is None or quantity > Decimal(line["available_quantity"])
-                or (line["kind"] == "delivery" and quantity != 1)):
-            raise ValueError("fiscal_refund_line_unavailable")
-        amount = Decimal(line["unit_amount"]) * quantity
-        if amount <= 0 or amount != amount.quantize(Decimal("0.01")):
-            raise ValueError("fiscal_refund_invalid_amount")
-        result.append({"line_id": line_id, "quantity": f"{quantity:.3f}", "amount": f"{amount:.2f}"})
-    return result
+
+def allocate(lines, selected, provider):
+    return legacy_port("payment", provider, persisted=True).adapter.allocate_refund(lines, selected)
 
 
 def provider_receipt(session, payment, refund):
     snapshot = original_receipt(session, payment)
     saved = load_allocations(session, payment).get(refund["id"])
-    if snapshot is None or not snapshot.receipt or not saved:
-        raise ValueError("fiscal_refund_snapshot_unavailable")
-    original = snapshot.receipt
-    items = [
-        {**original["items"][int(line["line_id"].removeprefix("receipt-"))],
-         "quantity": float(Decimal(line["quantity"]))}
-        for line in saved
-    ]
-    return {"customer": original["customer"], "items": items}
+    return legacy_port("payment", payment["provider"], persisted=True).adapter.format_refund_receipt(
+        snapshot.receipt if snapshot is not None else None, saved,
+    )
+
 
 
 def result_view(refund, lines):

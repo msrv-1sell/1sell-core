@@ -15,7 +15,7 @@ from sqlalchemy.exc import DBAPIError
 from src.core import db
 from src.core.db import session_scope
 from src.core.payments.checkout_config import resolve_checkout_payment
-from src.core.payments.connectors.yookassa_backend import yookassa_connector_type
+from checkout_legacy_test_support import YooKassaTestConnector, rotate_defaults
 from src.core.repositories.tenants import maintenance_tenants
 from src.core.services import payment_reconciliation
 
@@ -195,9 +195,9 @@ def test_competing_updates_and_forced_rls(management, cdek, monkeypatch):
 
     actual_check = api._run_network_check
 
-    def synchronized(provider, checker):
+    def synchronized(checker):
         gate.wait()
-        return actual_check(provider, checker)
+        return actual_check(checker)
 
     monkeypatch.setattr(api, "_run_network_check", synchronized)
     url = endpoint(shop, "cdek")
@@ -236,10 +236,8 @@ def test_competing_updates_and_forced_rls(management, cdek, monkeypatch):
 
 @pytest.fixture
 def versioned_yookassa(monkeypatch):
-    use_external = os.getenv("CHECKOUT_TEST_INSTALLED_CONNECTORS") == "1"
-    monkeypatch.setenv("YOOKASSA_TEST_CONNECTOR", "external" if use_external else "builtin")
     monkeypatch.setenv("YOOKASSA_TEST_RECONCILIATION_ENABLED", "1")
-    connector = yookassa_connector_type()
+    connector = YooKassaTestConnector
     original_client = connector._client
     calls, payments, refunds = [], {}, {}
     controls = {"test": True, "payment_network_error": False, "refund_network_error": False}
@@ -425,15 +423,41 @@ def test_refund_result_registration_is_optional_and_independent_of_payment_recei
         "id": "known-refund-source", "status": "succeeded", "test": True, "receipt_registration": "canceled",
         "amount": {"value": "1596.00", "currency": "RUB"}, "metadata": {"payment_id": "pi-known", "order_id": "ord-known"},
     }}
-    connector = yookassa_connector_type()("123", "synthetic-payment-key-a", "https://checkout.example.test/return")
+    connector = YooKassaTestConnector("123", "synthetic-payment-key-a", "https://checkout.example.test/return")
     data = {"provider_intent_id": "known-refund-source", "payment_id": "pi-known", "order_id": "ord-known",
             "payment_amount": 1596, "currency": "RUB", "amount": 1596, "refund_id": "pr-known",
             "retry_deadline": datetime.now(timezone.utc) + timedelta(hours=1)}
     created = connector.dispatch_test_refund(**data, provider_refund_id=None)
-    expected = (os.getenv("CHECKOUT_TEST_INSTALLED_CONNECTORS") != "1"
-                or version("onesell-connector-yookassa") != "0.1.0")
-    assert getattr(created, "receipt_registration", None) == ("pending" if expected else None)
+    assert created.receipt_registration == "pending"
     refunds[created.provider_refund_id]["response"].update(status="succeeded", receipt_registration="succeeded")
     fetched = connector.dispatch_test_refund(**data, provider_refund_id=created.provider_refund_id)
     assert fetched.status == "succeeded"
-    assert getattr(fetched, "receipt_registration", None) == ("succeeded" if expected else None)
+    assert fetched.receipt_registration == "succeeded"
+
+
+def test_legacy_discovery_and_first_payment_keep_the_same_route(
+    management, cdek, versioned_yookassa, monkeypatch, tmp_path,
+):
+    (client, shop, offer, host, _, _, _, terms), sellers = management
+    calls, payments, _, _ = versioned_yookassa
+    monkeypatch.delenv("AGENT_TENANT_PAYMENT_CONFIG", raising=False)
+    assert client.put(endpoint(shop, "yookassa"), headers=sellers["owner"], json=draft_yk()).status_code == 200
+
+    def begin():
+        quote = request_quote(client, host, offer)
+        assert quote.status_code == 200, quote.text
+        created = client.post(ORDERS, headers=host, json=carrier_order(offer, quote.json()["quote_id"], terms))
+        assert created.status_code == 201, created.text
+        return f"{ORDERS}/{created.json()['id']}/checkout/payment", {**host, GUEST_SESSION: created.headers[GUEST_SESSION]}
+
+    old_url, old_guest = begin()
+    assert client.post(old_url, headers=old_guest).json()["payment_status"] == "requires_action"
+    rotate_defaults(monkeypatch, tmp_path, "payment")
+    discovery = client.get(PROVIDERS, headers=host)
+    assert discovery.status_code == 200 and discovery.json()["payment"] == "yookassa-test", discovery.text
+    new_url, new_guest = begin()
+    started = client.post(new_url, headers=new_guest)
+    assert started.status_code == 200 and started.json()["payment_status"] == "requires_action", started.text
+    assert client.get(old_url, headers=old_guest).json()["payment_status"] == "requires_action"
+    assert len(payments) == 2
+    assert len([path for method, path, _ in calls if method == "POST" and path == "/v3/payments"]) == 2

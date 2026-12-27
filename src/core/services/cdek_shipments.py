@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
-from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
-from decimal import Decimal
 from typing import Literal, Protocol
 from uuid import UUID, uuid4
 
@@ -18,7 +15,8 @@ from sqlalchemy.orm import Session
 
 from ..db import session_scope
 from .cdek_dispatch import unseal
-from .checkout_shipping import cdek_signing_key
+from .checkout_shipping import shipping_signing_key
+from .checkout_legacy_ports import LegacyPortUnavailable, configured_pins, legacy_port
 from .saas_legal import require_store_policy
 from .seller_memberships import lock_active_shop, require_membership
 
@@ -52,38 +50,43 @@ class Shipment:
     refund_review_required: bool
 
 
-_TERMINAL = {"REMOVED", "DELETED", "DELIVERED"}
-_STATES = _TERMINAL | {
-    "UNKNOWN",
-    "PENDING",
-    "ACCEPTED",
-    "CREATED",
-    "CANCEL_PENDING",
-    "RECEIVED_AT_SENDER_WAREHOUSE",
-    "READY_FOR_SHIPMENT_IN_SENDER_CITY",
-    "RETURNED_TO_SENDER_CITY_WAREHOUSE",
-    "TAKEN_BY_TRANSPORTER_FROM_SENDER_CITY",
-    "SENT_TO_TRANSIT_CITY",
-    "ACCEPTED_IN_TRANSIT_CITY",
-    "ACCEPTED_AT_TRANSIT_WAREHOUSE",
-    "RETURNED_TO_TRANSIT_WAREHOUSE",
-    "READY_FOR_SHIPMENT_IN_TRANSIT_CITY",
-    "TAKEN_BY_TRANSPORTER_FROM_TRANSIT_CITY",
-    "SENT_TO_RECIPIENT_CITY",
-    "ARRIVED_AT_RECIPIENT_CITY",
-    "ACCEPTED_AT_RECIPIENT_CITY_WAREHOUSE",
-    "ACCEPTED_AT_PICK_UP_POINT",
-    "TAKEN_BY_COURIER",
-    "RETURNED_TO_RECIPIENT_CITY_WAREHOUSE",
-    "NOT_DELIVERED",
-}
 _SCOPE = "tenant_id=:tenant AND order_id=:order"
 _INVALID = "shipment_snapshot_invalid"
 
 
+def _saved_provider(session, key):
+    provider = session.scalar(text(f"""
+        SELECT shipping->>'provider' FROM order_deliveries
+        WHERE {_SCOPE} AND shipping->>'method'='carrier' AND shipping->>'managed_checkout' IS DISTINCT FROM 'true'
+    """), key)
+    _assert(isinstance(provider, str) and bool(provider), "shipment_profile_unavailable")
+    return provider
+
+
+def _policy(provider):
+    try:
+        return legacy_port("shipping", provider, persisted=True).adapter
+    except LegacyPortUnavailable:
+        raise ShipmentError("shipment_profile_unavailable") from None
+
+
+def _carrier_rule(method, *args):
+    try:
+        return method(*args)
+    except ValueError as exc:
+        code = str(exc)
+        if code not in {"shipment_status_invalid", "shipment_mismatch", "shipment_snapshot_missing",
+                        "shipment_snapshot_invalid"}:
+            code = "shipment_snapshot_invalid"
+        raise ShipmentError(code) from None
+
+
 def _public(session, row) -> Shipment:
     # A refund never automatically cancels a shipment or blocks its reconciliation.
-    review = row["status"] not in _TERMINAL and session.scalar(
+    provider = _saved_provider(session, {"tenant": row["tenant_id"], "order": row["order_id"]})
+    policy = _policy(provider)
+    _carrier_rule(policy.stage_advances, row["status"], row["status"])
+    review = not policy.is_terminal(row["status"]) and session.scalar(
         text("""
         SELECT EXISTS (
             SELECT FROM payments p JOIN payment_refunds r ON r.payment_id=p.id
@@ -92,8 +95,6 @@ def _public(session, row) -> Shipment:
     """),
         {"tenant": row["tenant_id"], "order": row["order_id"]},
     )
-    if row["status"] not in _STATES:
-        raise ShipmentError("shipment_status_invalid")
     return Shipment(
         row["status"], row["cdek_number"], row["cancel_requested"], row["label_requested"], review
     )
@@ -102,21 +103,6 @@ def _public(session, row) -> Shipment:
 def _assert(condition, code=_INVALID):
     if not condition:
         raise ShipmentError(code)
-
-
-def _clean(value, length=255):
-    _assert(isinstance(value, str) and value.isprintable() and 0 < len(value.strip()) <= length)
-    return value.strip()
-
-
-def _positive(value):
-    _assert(type(value) is int and 0 < value <= 2_147_483_647)
-    return value
-
-
-def _point(value):
-    _assert(isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value))
-    return value
 
 
 def _uuid(value):
@@ -154,6 +140,11 @@ def _require_record(session, key, *, lock=False):
 
 def _paid_order(session, key):
     # Lock the same payment used by the refund reservation before testing for refunds.
+    try:
+        providers = [pin.persisted_id for pin in configured_pins("payment")]
+    except LegacyPortUnavailable:
+        providers = []
+    _assert(bool(providers), "shipment_paid_order_required")
     order = (
         session.execute(
             text("""
@@ -163,12 +154,12 @@ def _paid_order(session, key):
         JOIN payments p ON p.tenant_id=r.tenant_id AND p.order_id=r.order_id AND p.id=r.payment_id
         JOIN order_deliveries d ON d.tenant_id=o.tenant_id AND d.order_id=o.id
         WHERE o.id=:order AND o.tenant_id=:tenant AND o.channel='web' AND o.status IN ('paid','packed')
-          AND r.state='consumed' AND p.status='succeeded' AND p.provider='yookassa-test'
+          AND r.state='consumed' AND p.status='succeeded' AND p.provider=ANY(:historical_payments)
           AND r.payment_provider=p.provider AND r.payment_amount=p.amount AND r.currency=p.currency
-          AND p.currency='RUB' AND p.amount=o.total AND p.amount>0 AND NULLIF(p.provider_intent_id,'') IS NOT NULL
+          AND p.currency=d.shipping->>'currency' AND p.amount=o.total AND p.amount>0 AND NULLIF(p.provider_intent_id,'') IS NOT NULL
         FOR UPDATE OF p,o,r,d
     """),
-            key,
+            {**key, "historical_payments": providers},
         )
         .mappings()
         .one_or_none()
@@ -188,90 +179,19 @@ def _paid_order(session, key):
 def _prepare(session, key):
     order = _paid_order(session, key)
     shipping = order["shipping"]
-    _assert(
-        isinstance(shipping, dict)
-        and shipping.get("provider") == "cdek"
-        and shipping.get("method") == "carrier"
-        and shipping.get("currency") == "RUB"
-    )
+    _assert(isinstance(shipping, dict) and shipping.get("method") == "carrier")
     try:
-        dispatch = unseal(cdek_signing_key(), key["tenant"], key["order"], shipping)
+        dispatch = unseal(shipping_signing_key(), key["tenant"], key["order"], shipping)
     except ValueError:
         dispatch = None
-    _assert(isinstance(dispatch, dict), "shipment_snapshot_missing")
-    fingerprint = dispatch.get("profile_hash")
-    _assert(isinstance(fingerprint, str) and re.fullmatch("[0-9a-f]{64}", fingerprint))
-    fee = shipping.get("fee")
-    _assert(isinstance(fee, str) and re.fullmatch(r"[0-9]{1,10}\.[0-9]{2}", fee))
-    tariff = _positive(shipping.get("tariff_code"))
-    _assert(tariff in {136, 137, 138, 139})
-    phone = dispatch.get("recipient_phone")
-    _assert(isinstance(phone, str) and re.fullmatch(r"\+[1-9][0-9]{7,14}", phone))
-    expense = {
-        "tariff_code": tariff,
-        "origin_city_code": _positive(dispatch.get("origin_city_code")),
-        "destination_city_code": _positive(shipping.get("city_code")),
-    }
-    request = {
-        **expense,
-        "recipient_name": _clean(dispatch.get("recipient_name")),
-        "recipient_phone": phone,
-    }
-    if tariff in {136, 137}:
-        request["shipment_point"] = _point(dispatch.get("shipment_point"))
-    else:
-        request["origin_address"] = _clean(dispatch.get("origin_address"))
-    if tariff in {136, 138}:
-        request["delivery_point"] = _point(shipping.get("pickup_point_code"))
-    else:
-        _assert(not shipping.get("pickup_point_code"))
-        request["destination_address"] = _clean(dispatch.get("destination_address"))
     lines = session.execute(
-        text(f"""
-        SELECT offer_id, qty, price FROM order_items WHERE {_SCOPE} ORDER BY id FOR SHARE
-    """),
+        text(f"SELECT offer_id, qty, price FROM order_items WHERE {_SCOPE} ORDER BY id FOR SHARE"),
         key,
-    )
-    prices = {}
-    expected = Counter()
-    for offer, qty, price in lines:
-        _assert(qty == int(qty) and 0 < qty <= 100 and price is not None and price > 0)
-        _assert(prices.setdefault(offer, price) == price)
-        expected[offer] += int(qty)
-    packages = dispatch.get("packages")
-    _assert(isinstance(packages, list) and 1 <= len(packages) <= 100)
-    request["packages"] = []
-    expense.update(fee=fee, currency="RUB", total=f"{order['total']:.2f}", packages=[])
-    total = Decimal(fee)
-    for parcel in packages:
-        _assert(isinstance(parcel, dict))
-        offer = _clean(parcel.get("offer_id"), 64)
-        _assert(expected[offer] > 0)
-        expected[offer] -= 1
-        total += prices[offer]
-        dimensions = {k: _positive(parcel.get(k)) for k in ("length", "width", "height", "weight")}
-        grams = _positive(parcel.get("item_weight"))
-        _assert(grams <= dimensions["weight"])
-        cost = f"{prices[offer]:.2f}"
-        expense["packages"].append({**dimensions, "item_weight": grams, "cost": cost})
-        request["packages"].append(
-            {
-                **dimensions,
-                "items": [
-                    {
-                        "ware_key": offer
-                        if len(offer) <= 50
-                        else "id_" + hashlib.sha256(offer.encode()).hexdigest()[:46],
-                        "name": _clean(parcel.get("name")),
-                        "weight": grams,
-                        "amount": 1,
-                        "cost": cost,
-                    }
-                ],
-            }
-        )
-    _assert(not any(expected.values()) and total == order["total"])
-    return fingerprint, expense, request
+    ).all()
+    provider = shipping.get("provider")
+    _assert(isinstance(provider, str) and bool(provider), "shipment_profile_unavailable")
+    return provider, _carrier_rule(_policy(provider).prepare_order, shipping, dispatch, lines, order["total"])
+
 
 
 def _call(method, **kwargs):
@@ -292,18 +212,18 @@ def _reference(row):
 class ShipmentService:
     def __init__(
         self,
-        current: Callable[[Session, str], Profile | None],
-        historical: Callable[[Session, str, UUID | None, str], Profile | None],
+        current: Callable[[Session, str, str], Profile | None],
+        historical: Callable[[Session, str, str, UUID | None, str], Profile | None],
     ):
         self.current = current
         self.historical = historical
 
-    def _resolve(self, session, key, fingerprint, *, new=False, version=None):
+    def _resolve(self, session, key, provider, fingerprint, *, new=False, version=None):
         try:
             profile = (
-                self.current(session, key["tenant"])
+                self.current(session, key["tenant"], provider)
                 if new
-                else self.historical(session, key["tenant"], version, fingerprint)
+                else self.historical(session, key["tenant"], provider, version, fingerprint)
             )
         except Exception:  # noqa: BLE001 - resolve encrypted profiles without leaking details
             profile = None
@@ -328,8 +248,8 @@ class ShipmentService:
             if existing is not None:
                 return _public(session, existing)
             require_store_policy(tenant_id)
-            fingerprint, expense, request = _prepare(session, key)
-            profile = self._resolve(session, key, fingerprint, new=True)
+            provider, (fingerprint, expense, request) = _prepare(session, key)
+            profile = self._resolve(session, key, provider, fingerprint, new=True)
             client = profile.client
             row = (
                 session.execute(
@@ -354,46 +274,35 @@ class ShipmentService:
                 return _public(session, _require_record(session, key))
         # The claim is committed before the only permitted POST, even if the worker dies here.
         result = _call(client.create_shipment, order_number=row["dispatch_id"].hex, **request)
-        return self._record(key, user_id, row, result)
+        return self._record(key, user_id, row, result, provider)
 
     def reconcile(self, *, tenant_id: str, user_id: int, order_id: str) -> Shipment:
         key = {"tenant": tenant_id, "order": order_id}
         with _authorized(key, user_id) as session:
             row = _require_record(session, key)
+            provider = _saved_provider(session, key)
             client = self._resolve(
-                session, key, row["profile_hash"], version=row["profile_version"]
+                session, key, provider, row["profile_hash"], version=row["profile_version"]
             ).client
         result = _call(client.fetch_shipment, **_reference(row))
-        return self._record(key, user_id, row, result)
+        return self._record(key, user_id, row, result, provider)
 
-    def _record(self, key, user_id, previous, result):
-        _assert(
-            isinstance(result, dict) and result.get("order_number") == previous["dispatch_id"].hex,
-            "shipment_mismatch",
-        )
-        status = result.get("status")
-        tracking = result.get("cdek_number")
-        _assert(isinstance(status, str) and status in _STATES, "shipment_status_invalid")
-        _assert(
-            tracking is None
-            or (isinstance(tracking, str) and re.fullmatch("[0-9]{1,32}", tracking)),
-            "shipment_mismatch",
-        )
-        shipment = _uuid(result["shipment_id"]) if result.get("shipment_id") is not None else None
-        _assert(shipment or (status == "UNKNOWN" and tracking is None), "shipment_mismatch")
+    def _record(self, key, user_id, previous, result, provider):
+        policy = _policy(provider)
+        observation = _carrier_rule(policy.observe_shipment, result, previous["dispatch_id"].hex)
+        status, tracking, shipment = observation.stage, observation.tracking_number, observation.shipment_id
         with _authorized(key, user_id) as session:
             current = _require_record(session, key, lock=True)
+            _assert(_saved_provider(session, key) == provider, "shipment_mismatch")
             _assert(current["dispatch_id"] == previous["dispatch_id"], "shipment_mismatch")
-            if current["version"] != previous["version"] or status == "UNKNOWN":
+            if current["version"] != previous["version"] or shipment is None:
                 return _public(session, current)
             _assert(
                 current["shipment_id"] in (None, shipment)
                 and (not tracking or current["cdek_number"] in (None, tracking)),
                 "shipment_mismatch",
             )
-            if current["status"] in _TERMINAL or (
-                current["status"] not in {"UNKNOWN", "PENDING"} and status == "PENDING"
-            ):
+            if not _carrier_rule(policy.stage_advances, current["status"], status):
                 return _public(session, current)
             updated = (
                 session.execute(
@@ -413,14 +322,16 @@ class ShipmentService:
         key = {"tenant": tenant_id, "order": order_id}
         with _authorized(key, user_id) as session:
             row = _require_record(session, key, lock=True)
-            if row["cancel_requested"] or row["status"] in {"REMOVED", "DELETED"}:
+            provider = _saved_provider(session, key)
+            policy = _policy(provider)
+            if row["cancel_requested"] or policy.cancellation_complete(row["status"]):
                 return _public(session, row)
             _assert(
-                row["status"] in {"CREATED", "ACCEPTED"} and row["shipment_id"],
+                policy.can_cancel(row["status"], row["shipment_id"]),
                 "shipment_not_cancellable",
             )
             client = self._resolve(
-                session, key, row["profile_hash"], version=row["profile_version"]
+                session, key, provider, row["profile_hash"], version=row["profile_version"]
             ).client
             reserved = (
                 session.execute(
@@ -434,7 +345,7 @@ class ShipmentService:
                 .one()
             )
         result = _call(client.cancel_shipment, **_reference(reserved))
-        return self._record(key, user_id, reserved, result)
+        return self._record(key, user_id, reserved, result, provider)
 
     def label(
         self,
@@ -449,15 +360,14 @@ class ShipmentService:
         key = {"tenant": tenant_id, "order": order_id}
         with _authorized(key, user_id) as session:
             row = _require_record(session, key, lock=True)
+            provider = _saved_provider(session, key)
             _assert(
-                row["shipment_id"]
-                and row["cdek_number"]
-                and not row["cancel_requested"]
-                and row["status"] not in _TERMINAL,
+                _policy(provider).can_label(row["status"], row["shipment_id"], row["cdek_number"],
+                                    cancel_requested=row["cancel_requested"]),
                 "shipment_label_unavailable",
             )
             client = self._resolve(
-                session, key, row["profile_hash"], version=row["profile_version"]
+                session, key, provider, row["profile_hash"], version=row["profile_version"]
             ).client
             if not row["label_requested"]:
                 _assert(mode != "read", "shipment_label_not_requested")
@@ -498,8 +408,9 @@ class ShipmentService:
             _assert(
                 live["label_id"] == row["label_id"]
                 and live["dispatch_id"] == row["dispatch_id"]
-                and not live["cancel_requested"]
-                and live["status"] not in _TERMINAL,
+                and _saved_provider(session, key) == provider
+                and _policy(provider).can_label(live["status"], live["shipment_id"], live["cdek_number"],
+                                        cancel_requested=live["cancel_requested"]),
                 "shipment_label_unavailable",
             )
             try:

@@ -17,6 +17,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 
 from src.core import db
+from checkout_legacy_test_support import rotate_defaults
+
 from src.core.db import session_scope
 from src.core.services.cdek_dispatch import seal
 from src.core.services.cdek_shipments import Profile, ShipmentError, ShipmentService
@@ -109,8 +111,8 @@ class Simulator:
 
     def service(self):
         return ShipmentService(
-            lambda s, t: Profile(t, FINGERPRINT, self.client(), self.version),
-            lambda s, t, v, f: Profile(t, FINGERPRINT, self.client(), self.version),
+            lambda s, t, provider: Profile(t, FINGERPRINT, self.client(), self.version),
+            lambda s, t, provider, v, f: Profile(t, FINGERPRINT, self.client(), self.version),
         )
 
 
@@ -262,19 +264,21 @@ def test_parallel_reservations_durable_across_clients(case):
     assert remote.service().reconcile(**key).status == "CREATED"
 
 
-def test_lost_response_restart_and_rotation(case):
+def test_lost_response_restart_and_rotation(case, monkeypatch, tmp_path):
     key, remote = case()
     remote.lost = remote.invisible = True
     assert remote.service().create(**key).status == "UNKNOWN"
+    rotate_defaults(monkeypatch, tmp_path, "payment", "shipping")
     other = Simulator()
     seen = []
 
-    def archived(session, tenant, version, fingerprint):
+    def archived(session, tenant, provider, version, fingerprint):
+        assert provider == "cdek"
         assert version == remote.version
         seen.append((tenant, fingerprint))
         return Profile(tenant, FINGERPRINT, remote.client(), version)
 
-    replacement = ShipmentService(lambda s, t: Profile(t, "b" * 64, other.client()), archived)
+    replacement = ShipmentService(lambda s, t, provider: Profile(t, "b" * 64, other.client()), archived)
     assert replacement.create(**key).status == "UNKNOWN"
     remote.invisible = False
     assert replacement.reconcile(**key).status == "CREATED"
@@ -340,8 +344,8 @@ def test_foreign_membership_and_force_rls(case):
 def test_mismatched_history_never_contacts_carrier(case):
     key, remote = case()
     service = ShipmentService(
-        lambda s, t: Profile(t, FINGERPRINT, remote.client()),
-        lambda s, t, v, h: Profile("other", h, remote.client(), v),
+        lambda s, t, provider: Profile(t, FINGERPRINT, remote.client()),
+        lambda s, t, provider, v, h: Profile("other", h, remote.client(), v),
     )
     service.create(**key)
     with pytest.raises(ShipmentError, match="shipment_profile_unavailable"):
@@ -368,7 +372,7 @@ def test_mismatched_version_never_contacts_another_profile(case):
     remote.service().create(**key)
     other = Simulator()
     service = ShipmentService(
-        lambda s, t: None, lambda s, t, v, h: Profile(t, h, other.client(), other.version)
+        lambda s, t, provider: None, lambda s, t, provider, v, h: Profile(t, h, other.client(), other.version)
     )
     with pytest.raises(ShipmentError, match="shipment_profile_unavailable"):
         service.reconcile(**key)
@@ -390,7 +394,7 @@ def test_revoke_before_pdf_delivery(case, admin):
 def test_wrong_profile_prevents_initial_claim(case):
     key, remote = case()
     service = ShipmentService(
-        lambda s, t: Profile(t, "0" * 64, remote.client()), lambda *args: None
+        lambda s, t, provider: Profile(t, "0" * 64, remote.client()), lambda *args: None
     )
     with pytest.raises(ShipmentError, match="shipment_profile_unavailable"):
         service.create(**key)
@@ -423,7 +427,7 @@ def test_crash_after_post_only_get_on_another_worker(case):
             raise WorkerStopped()
 
     service = ShipmentService(
-        lambda s, t: Profile(t, FINGERPRINT, Worker(), remote.version), lambda *args: None
+        lambda s, t, provider: Profile(t, FINGERPRINT, Worker(), remote.version), lambda *args: None
     )
     with pytest.raises(WorkerStopped):
         service.create(**key)

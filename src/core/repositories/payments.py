@@ -11,7 +11,41 @@ from sqlalchemy.orm import Session
 from ..payments.schemas import RefundSummary
 
 
+from ..table_metadata import reflected_tables
+from .agent_stock import AgentStockRepository
+
+
 PaymentRow = Dict[str, Any]
+
+
+def payment_order(session, order_id, *, lock=False, skip_locked=False):
+    orders, = reflected_tables(session, "orders")
+    query = select(orders).where(orders.c.id == order_id)
+    if lock:
+        query = query.with_for_update(key_share=True, skip_locked=skip_locked)
+    result = session.execute(query).mappings().one_or_none()
+    return dict(result) if result is not None else None
+
+
+def managed_carrier_order(session, tenant, order_id):
+    return session.scalar(text("""
+        SELECT (shipping->'managed_checkout') = 'true'::jsonb FROM order_deliveries
+        WHERE tenant_id=:tenant AND order_id=:order
+    """), {"tenant": tenant, "order": order_id}) is True
+
+
+def apply_payment_order_status(session, order_id, payment_status, *, stock_state=None):
+    status = {"succeeded": "paid", "failed": "payment_failed", "cancelled": "payment_failed",
+              "refunded": "refunded"}.get(payment_status)
+    if status is None:
+        return
+    orders, = reflected_tables(session, "orders")
+    order = session.execute(update(orders).where(orders.c.id == order_id)
+                            .values(status=status, updated_at=datetime.now(timezone.utc))
+                            .returning(orders.c.tenant_id)).one_or_none()
+    if order:
+        state = stock_state or ("consumed" if payment_status == "succeeded" else "released")
+        AgentStockRepository(session, order.tenant_id).settle(order_id, state)
 
 
 def get_refund_summary(

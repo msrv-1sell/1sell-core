@@ -25,7 +25,7 @@ from ..media_config import media_config
 from ..media_scope import lock_media_store, media_prefix, media_public_url, owns_media_key
 from ..mw.auth import SELLER_PREFIX
 from ..mw.tenant import integration_access_mode, managed_storefront_hostname, on_prem_checkout_enabled, verified_domains
-from ..payments.checkout_config import resolve_checkout_payment, storefront_yookassa_status
+from ..payments.checkout_config import resolve_checkout_payment, storefront_payment_status
 from ..payments.schemas import RefundSummary
 from ..repositories.agent_stock import AgentStockRepository, WAREHOUSE, is_on_prem_checkout_hold
 from ..repositories.connector_jobs import MARKETPLACE_CHANNELS, ConnectorJobsRepository
@@ -35,7 +35,11 @@ from ..repositories.payments import get_refund_summary
 from ..repositories.products_batch import ProductBatchRepository
 from ..services import ai_packs, hosting, paid_legal, saas_legal, seller_sync
 from ..services import on_prem_manual_payment as manual
-from ..services.checkout_shipping import ProviderStatus, cdek_configuration
+from ..services import checkout_adapter_flow as checkout_flow, checkout_adapters as checkout_wire
+from ..services import checkout_logistics
+from ..services.checkout_legacy_ports import legacy_port
+from ..services.checkout_provider_schemas import HISTORICAL_CARRIER, HISTORICAL_PAYMENT
+from ..services.checkout_shipping import ProviderStatus, carrier_configuration
 from ..services.unf_stock_reconciliation import StockReconciliationError
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
@@ -292,6 +296,8 @@ class CatalogVariant(BaseModel):
     photo_url: str | None
     gallery: CatalogGallery
 
+    logistics: checkout_logistics.Metrics | None = None
+
 
 class CatalogProductDetail(BaseModel):
     external_id: str
@@ -389,7 +395,7 @@ def seller_specifications(attributes, overrides, snapshot, *, variant=False):
     )
 
 
-@router.get("/{tenant_id}/catalog/detail")
+@router.get("/{tenant_id}/catalog/detail", response_model_exclude_unset=True)
 def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: ExternalId, limit: Page = 25,
                    offset: Offset = 0) -> CatalogProductDetail:
     with seller_session(tenant_id, user_id, "catalog.read") as session:
@@ -405,7 +411,7 @@ def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: Extern
         if product is None:
             raise seller_error(404, "seller_product_not_found")
         variants = session.execute(
-            select(offers.c.id, offers.c.sku, offers.c.attributes, offers.c.images,
+            select(offers.c.id, offers.c.sku, offers.c.attributes, offers.c.images, offers.c.weight, offers.c.dimensions,
                    offers.c.seller_attribute_overrides, offers.c.attribute_import_snapshot,
                    prices.c.amount.label("price"), prices.c.currency, stocks.c.qty.label("stock"),
                    func.greatest(AgentStockRepository.available_quantity(), 0).label("available"))
@@ -423,6 +429,10 @@ def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: Extern
             specifications = seller_specifications(
                 attributes, data.pop("seller_attribute_overrides"), data.pop("attribute_import_snapshot"), variant=True,
             )
+            data.pop("weight")
+            data.pop("dimensions")
+            if checkout_wire.enabled():
+                data["logistics"] = checkout_logistics.metrics_or_none(row)
             items.append(CatalogVariant(
                 **data, specifications=specifications,
                 color=variant_axis_label(attributes, "color"), size=variant_axis_label(attributes, "size"),
@@ -1046,22 +1056,62 @@ class SellerCarrierAddress(BaseModel):
     display: str
 
 
+class SellerShipmentActions(BaseModel):
+    shipment_id: str
+    parcel_ids: list[str]
+    status: str | None
+    tracking_number: str | None = None
+    actions: list[Literal["create", "reconcile", "cancel", "label"]]
+
+
+class SellerCarrierParcelSize(BaseModel):
+    length: int
+    width: int
+    height: int
+
+
+class SellerCarrierParcelItem(BaseModel):
+    offer_id: str
+    quantity: int
+
+
+class SellerCarrierParcel(BaseModel):
+    parcel_id: str
+    outer_mm: SellerCarrierParcelSize
+    gross_g: int
+    volumetric_weight_g: int | None
+    chargeable_weight_g: int | None
+    items: list[SellerCarrierParcelItem]
+
+
 class SellerCarrierShipping(BaseModel):
     method: Literal["carrier"]
     address: SellerCarrierAddress
     fee: Decimal
-    provider: Literal["cdek"]
+    provider: str
     pickup_point_code: str | None = None
+    pickup_point_id: str | None = None
+    delivery_mode: Literal["pickup_point", "door"] | None = None
+    label: str | None = None
+    money: checkout_wire.ClientMoney | None = None
+    eta: dict[str, int] | None = None
+    shipments: list[SellerShipmentActions] | None = None
+    parcels: list[SellerCarrierParcel] | None = None
 
 
 def carrier_shipping_details(delivery):
     snapshot = {key: delivery.get(key) for key in ("method", "address", "fee", "provider", "pickup_point_code")}
     address = snapshot["address"]
     snapshot["address"] = {"display": address.get("display")} if isinstance(address, dict) else None
-    if delivery.get("tariff_code") in (137, 139):
-        snapshot.pop("pickup_point_code", None)
-        snapshot["address"] = {"display": "Курьерская доставка"}
-    if not all(value is not None for value in snapshot.values()):
+    provider = snapshot["provider"]
+    if isinstance(provider, str):
+        try:
+            projection = legacy_port("shipping", provider, persisted=True).adapter.project_order_shipping(delivery)
+        except ValueError:
+            projection = None
+        if projection is not None:
+            return projection
+    if not all(snapshot[key] is not None for key in ("method", "fee", "provider", "address")) or not snapshot["address"].get("display"):
         return None
     return snapshot
 
@@ -1082,7 +1132,7 @@ class SellerOrderDetail(BaseModel):
     refund_summary: RefundSummary | None = None
 
 
-@router.get("/{tenant_id}/orders/detail", response_model=SellerOrderDetail)
+@router.get("/{tenant_id}/orders/detail", response_model=SellerOrderDetail, response_model_exclude_unset=True)
 def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
     with seller_session(tenant_id, user_id, "orders.read") as session:
         channels = allowed_order_read_channels(tenant_id)
@@ -1108,6 +1158,16 @@ def order_detail(tenant_id: TenantId, user_id: SellerUser, order_id: OrderId):
         shipping = None
         if isinstance(delivery, dict) and delivery.get("method") == "carrier":
             shipping = carrier_shipping_details(delivery)
+            if shipping is not None and checkout_wire.enabled():
+                from ..services.seller_memberships import ROLE_OPERATIONS
+                membership = require_membership(session, tenant_id, user_id)
+                projection = checkout_flow.shipment_projection(
+                    session, tenant_id, order_id, status=row["status"], seller_view=True,
+                    can_write="orders.write" in ROLE_OPERATIONS[membership["role"]],
+                )
+                if projection is not None:
+                    projection.pop("address", None)
+                    shipping.update(projection)
         elif isinstance(delivery, dict):
             method, address, fee = delivery.get("method"), delivery.get("address"), delivery.get("fee")
             address = address.get("display") if isinstance(address, dict) else None
@@ -1214,10 +1274,11 @@ class SellerCheckoutProviders(BaseModel):
             response_model=SellerCheckoutProviders)
 def seller_checkout_providers(tenant_id: TenantId, user_id: SellerUser):
     with seller_session(tenant_id, user_id, "integrations.manage") as session:
-        cdek_status, _ = cdek_configuration(tenant_id, session=session)
+        shipping_status, _ = carrier_configuration(tenant_id, session=session, adapter_id=HISTORICAL_CARRIER)
+        payment_status = storefront_payment_status(tenant_id, session=session, adapter_id=HISTORICAL_PAYMENT)
         return SellerCheckoutProviders(providers=[
-            SellerCheckoutProvider(id="yookassa", status=storefront_yookassa_status(tenant_id, session=session)),
-            SellerCheckoutProvider(id="cdek", status=cdek_status),
+            SellerCheckoutProvider(id=HISTORICAL_PAYMENT, status=payment_status),
+            SellerCheckoutProvider(id=HISTORICAL_CARRIER, status=shipping_status),
         ])
 
 

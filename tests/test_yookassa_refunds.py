@@ -11,7 +11,7 @@ from sqlalchemy import event, text
 
 from src.core import db
 from src.core.db import session_scope
-from src.core.payments.connectors.yookassa import YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaTestConnector
 from src.core.payments.service import PaymentService
 from src.core.repositories.access_tokens import AccessTokensRepository
 from src.core.repositories.payments import PaymentsRepository

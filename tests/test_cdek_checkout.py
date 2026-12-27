@@ -27,7 +27,7 @@ from test_seller_checkout_providers import (
 from test_storefront_order_payment import GUEST_SESSION
 
 from src.core.db import session_scope
-from src.core.services import checkout_shipping
+from src.core.services.checkout_legacy_ports import legacy_port
 
 pytestmark = pytest.mark.skipif(
     not hasattr(CdekClient, "create_shipment"), reason="CDEK 0.2.0 required"
@@ -60,14 +60,15 @@ def dispatch(management, monkeypatch):
             )
         return remote(request)
 
-    class Client(CdekClient):
-        def __init__(self, client_id, client_secret):
-            transports.append(client_id)
-            super().__init__(client_id, client_secret, transport=httpx.MockTransport(network))
+    port = legacy_port("shipping").adapter
+    make_client = type(port).make_client
 
-    from onesell_connector_cdek import CdekError
+    def mock_client(adapter, settings, credentials, **kwargs):
+        account = credentials["client_id"] if isinstance(credentials, dict) else credentials.client_id.get_secret_value()
+        transports.append(account)
+        return make_client(adapter, settings, credentials, **kwargs, transport=httpx.MockTransport(network))
 
-    monkeypatch.setattr(checkout_shipping, "_cdek_package", lambda: (Client, CdekError))
+    monkeypatch.setattr(type(port), "make_client", mock_client)
     yield (*management, remote, transports)
     with session_scope(tenant_id=shop) as s:
         s.execute(text("DELETE FROM cdek_shipments WHERE tenant_id=:shop"), {"shop": shop})

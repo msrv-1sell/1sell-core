@@ -20,7 +20,9 @@ _SELLER_CHECKOUT_PROFILE_PATH = re.compile(r"/api/v1/seller/shops/[^/]+/checkout
 
 
 def is_sensitive_checkout_profile_path(path: str) -> bool:
-    return _SELLER_CHECKOUT_PROFILE_PATH.fullmatch(path) is not None
+    return (_SELLER_CHECKOUT_PROFILE_PATH.fullmatch(path) is not None
+            or (path.startswith("/internal/v1/seller/shops/") and "/checkout-adapters" in path)
+            or path.startswith("/internal/v1/storefront/checkout-adapters"))
 
 
 def get_tenant_id() -> str:

@@ -1,6 +1,5 @@
 """Seller-managed sandbox adapters, with provider checks outside write locks."""
 
-import os
 from typing import Any
 from uuid import UUID
 
@@ -9,12 +8,8 @@ from pydantic import ValidationError
 from sqlalchemy import text
 
 from ..mw.auth import SELLER_PREFIX
-from ..payments.checkout_config import (
-    _configured_yookassa,
-    operator_storefront_yookassa,
-    storefront_yookassa_status,
-)
-from ..payments.connectors.yookassa_backend import yookassa_connector_type
+from ..payments.checkout_config import configured_payment, operator_payment_configuration, storefront_payment_status
+from ..services.checkout_legacy_ports import kind_for, legacy_port
 from ..services.checkout_provider_profiles import (
     append_profile,
     audit_profile,
@@ -27,23 +22,15 @@ from ..services.checkout_provider_profiles import (
     seller_return_url,
 )
 from ..services.checkout_provider_schemas import (
-    CdekWrite,
     CheckStatus,
     Provider,
     ProviderCheck,
     ProviderChecked,
     ProviderSettings,
     VersionInput,
-    YookassaWrite,
 )
-from ..services import checkout_shipping
 from ..services.saas_legal import require_store_policy
-from ..services.checkout_shipping import (
-    build_cdek,
-    cdek_configuration,
-    cdek_signing_key,
-    operator_cdek_configuration,
-)
+from ..services.checkout_shipping import carrier_configuration, operator_carrier_configuration, shipping_signing_key
 from ..services.seller_memberships import require_membership, seller_error
 from .seller_memberships import SellerUser, TenantId
 from .seller_operations import seller_session
@@ -51,17 +38,21 @@ from .seller_operations import seller_session
 router = APIRouter(prefix=SELLER_PREFIX + "/shops/{tenant_id}/checkout-providers", tags=["seller"])
 
 
+def _port(provider):
+    kind = kind_for(provider)
+    if kind is None:
+        raise ValueError("provider_disabled")
+    return legacy_port(kind, provider)
+
+
 def _check_installed(session, tenant_id, provider):
-    if provider == "yookassa":
-        if os.getenv("YOOKASSA_TEST_ENABLED") != "1":
-            raise ValueError("provider_disabled")
-        yookassa_connector_type()
+    port = _port(provider)
+    if port.pin.env("enabled") != "1":
+        raise ValueError("provider_disabled")
+    if port.pin.kind == "payment":
         seller_return_url(session, tenant_id)
     else:
-        if os.getenv("CDEK_TEST_ENABLED") != "1":
-            raise ValueError("provider_disabled")
-        checkout_shipping._cdek_package()
-        cdek_signing_key()
+        shipping_signing_key()
 
 
 def _can_manage(session, tenant_id, provider) -> bool:
@@ -95,23 +86,28 @@ def _require_management(session, tenant_id, provider, *, require_adapter=True):
 def _settings(session, tenant_id, provider) -> ProviderSettings:
     row = seller_profile(session, tenant_id, provider)
     settings = None
-    if provider == "yookassa":
+    kind = kind_for(provider)
+    if kind == "payment":
         if row is not None:
-            status = storefront_yookassa_status(tenant_id, session=session)
+            status = storefront_payment_status(tenant_id, session=session, adapter_id=provider)
         else:
-            status, config = operator_storefront_yookassa(tenant_id)
+            status, config = operator_payment_configuration(tenant_id, provider)
             if config is not None:
-                settings = {"shop_id": config.shop_id}
+                fields = {"shop_id": config.shop_id}
                 if config.receipt is not None:
-                    settings["receipt"] = {key: value for key, value in vars(config.receipt).items() if value is not None}
-                    settings["receipt"]["mode"] = "with_payment"
-    else:
+                    fields["receipt"] = {key: value for key, value in vars(config.receipt).items() if value is not None}
+                    fields["receipt"]["mode"] = "with_payment"
+                port = _port(provider)
+                settings = port.adapter.public_settings(port.adapter.parse_settings(fields))
+    elif kind == "shipping":
         if row is not None:
-            status, _ = cdek_configuration(tenant_id, session=session)
+            status, _ = carrier_configuration(tenant_id, session=session, adapter_id=provider)
         else:
-            status, config = operator_cdek_configuration(tenant_id)
+            status, config = operator_carrier_configuration(tenant_id, adapter_id=provider)
             if config is not None:
-                settings = config.profile.model_dump(exclude={"client_id_ref", "client_secret_ref"}, exclude_none=True)
+                settings = config.port.adapter.public_settings(config.profile)
+    else:
+        status = "disabled"
     source = "none" if status == "disabled" else "operator"
     if row is not None:
         source, settings = "seller", row.settings
@@ -119,59 +115,54 @@ def _settings(session, tenant_id, provider) -> ProviderSettings:
                             can_manage=_can_manage(session, tenant_id, provider), settings=settings)
 
 
-def _parse_payload(provider, payload):
+def _parse_payload(port, payload):
     try:
-        model = YookassaWrite if provider == "yookassa" else CdekWrite
-        return model.model_validate(payload)
+        return port.adapter.parse_write(payload)
     except ValidationError:
         raise seller_error(422, "checkout_provider_invalid_input") from None
 
 
-def _validate_shop_offers(session, tenant_id, draft):
-    if not isinstance(draft, CdekWrite):
+def _validate_shop_offers(session, tenant_id, port, settings):
+    offers = set(port.adapter.offer_ids(settings))
+    if not offers:
         return
     count = session.scalar(text("""
-        SELECT count(*) FROM offers f JOIN products p ON f.product_id = p.id
+        SELECT count(*) FROM offers f JOIN products p ON p.id = f.product_id
         WHERE p.tenant_id = :tenant AND f.id = ANY(:offers)
-    """), {"tenant": tenant_id, "offers": list(draft.settings.packages)})
-    if count != len(draft.settings.packages):
+    """), {"tenant": tenant_id, "offers": list(offers)})
+    if count != len(offers):
         raise seller_error(422, "checkout_provider_invalid_offers")
 
 
-def _draft_checker(session, tenant_id, draft):
-    if isinstance(draft, YookassaWrite):
-        return yookassa_connector_type()(draft.settings.shop_id, draft.credentials.secret_key.get_secret_value(),
-                                        seller_return_url(session, tenant_id))
-    return build_cdek(tenant_id, draft.settings, draft.credentials.client_id.get_secret_value(),
-                      draft.credentials.client_secret.get_secret_value())
+def _make_checker(session, tenant_id, port, settings, credentials):
+    return_url = seller_return_url(session, tenant_id) if port.pin.kind == "payment" else None
+    return port, settings, port.adapter.make_client(settings, credentials, return_url=return_url)
+
+
+def _draft_checker(session, tenant_id, port, draft):
+    return _make_checker(session, tenant_id, port, draft.settings, draft.credentials)
 
 
 def _saved_checker(session, tenant_id, provider):
+    port = _port(provider)
     row = seller_profile(session, tenant_id, provider)
-    if provider == "cdek":
-        return cdek_configuration(tenant_id, session=session)[1]
-    if row is None:
-        _, config = operator_storefront_yookassa(tenant_id)
-        return _configured_yookassa(config) if config is not None else None
-    if row.settings is None:
+    if row is not None:
+        if row.settings is None:
+            return None
+        return _make_checker(session, tenant_id, port, port.adapter.parse_settings(row.settings),
+                             decrypt_credentials(row))
+    if port.pin.kind == "shipping":
+        _, config = operator_carrier_configuration(tenant_id, adapter_id=provider)
+        return (port, config.profile, config.client) if config is not None else None
+    _, config = operator_payment_configuration(tenant_id, provider)
+    if config is None:
         return None
-    credentials = decrypt_credentials(row)
-    return yookassa_connector_type()(row.settings["shop_id"], credentials["secret_key"], seller_return_url(session, tenant_id))
+    return port, port.adapter.parse_settings({"shop_id": config.shop_id}), configured_payment(config)
 
 
-def _run_network_check(provider: Provider, checker) -> CheckStatus:
-    try:
-        if provider == "yookassa":
-            checker.verify_shop()
-        else:
-            profile = checker.profile
-            checker.client.quote(origin_city_code=profile.origin_city_code, destination_city_code=profile.cities[0].code,
-                                 tariff_code=profile.tariff_code, packages=[next(iter(profile.packages.values())).model_dump()])
-    except ValueError as exc:
-        if str(exc) in {"yookassa_test_shop_required", "cdek_auth_error", "cdek_no_points", "cdek_no_tariff"}:
-            return "rejected"
-        return "unavailable"
-    return "verified"
+def _run_network_check(checker) -> CheckStatus:
+    port, settings, client = checker
+    return port.adapter.check(client, settings)
 
 
 def _observe(tenant_id, user_id, provider, action, result, version):
@@ -184,13 +175,14 @@ def _check_draft(tenant_id, user_id, provider, payload, action):
     with seller_session(tenant_id, user_id, "integrations.manage") as session:
         require_store_policy(tenant_id)
         _require_management(session, tenant_id, provider)
-        draft = _parse_payload(provider, payload)
+        port = _port(provider)
+        draft = _parse_payload(port, payload)
         current = seller_profile(session, tenant_id, provider)
         version = current.version if current else None
         if draft.expected_version == version:
-            _validate_shop_offers(session, tenant_id, draft)
+            _validate_shop_offers(session, tenant_id, port, draft.settings)
             try:
-                checker = _draft_checker(session, tenant_id, draft)
+                checker = _draft_checker(session, tenant_id, port, draft)
             except (ValueError, ImportError):
                 raise seller_error(503, "checkout_provider_unavailable") from None
             return draft, checker
@@ -207,7 +199,7 @@ def get_provider_settings(tenant_id: TenantId, provider: Provider, user_id: Sell
 @router.put("/{provider}", operation_id="putSellerCheckoutProviderSettings", response_model=ProviderSettings)
 def put_provider_settings(tenant_id: TenantId, provider: Provider, user_id: SellerUser, payload: Any = Body(...)):
     draft, checker = _check_draft(tenant_id, user_id, provider, payload, "put")
-    result = _run_network_check(provider, checker)
+    result = _run_network_check(checker)
     if result != "verified":
         _observe(tenant_id, user_id, provider, "put", result, draft.expected_version)
         raise seller_error(422 if result == "rejected" else 503, "checkout_provider_" + result)
@@ -233,7 +225,7 @@ def check_provider_settings(tenant_id: TenantId, provider: Provider, user_id: Se
         if checker is None:
             _observe(tenant_id, user_id, provider, "check", "conflict", version)
             raise seller_error(409, "checkout_provider_settings_unavailable")
-    result = _run_network_check(provider, checker)
+    result = _run_network_check(checker)
     with seller_session(tenant_id, user_id, "integrations.manage", write=True) as session:
         _require_management(session, tenant_id, provider)
         state = _settings(session, tenant_id, provider)

@@ -1,0 +1,43 @@
+{
+  "contract": "checkout-legacy/v1",
+  "ports": [
+    {
+      "kind": "payment",
+      "adapter_id": "yookassa",
+      "persisted_id": "yookassa-test",
+      "distribution": "onesell-checkout-legacy-yookassa",
+      "version": "0.1.0.dev4",
+      "sha256": "276dc16a04826769b0a0cde6fcf98bbc307defdf4356868fdcda1f48a0522ad9",
+      "native_distribution": "onesell-connector-yookassa",
+      "native_version": "0.2.2",
+      "environment": {
+        "enabled": "YOOKASSA_TEST_ENABLED",
+        "single_tenant": "YOOKASSA_TEST_TENANT_ID",
+        "single_shop": "YOOKASSA_TEST_SHOP_ID",
+        "single_secret": "YOOKASSA_TEST_SECRET_KEY",
+        "single_return_url": "YOOKASSA_TEST_RETURN_URL",
+        "reconcile": "YOOKASSA_TEST_RECONCILIATION_ENABLED",
+        "itemized": "YOOKASSA_TEST_ITEMIZED_REFUNDS_ENABLED",
+        "transport_mode": "YOOKASSA_TEST_CONNECTOR"
+      }
+    },
+    {
+      "kind": "shipping",
+      "adapter_id": "cdek",
+      "persisted_id": "cdek",
+      "distribution": "onesell-checkout-legacy-cdek",
+      "version": "0.1.0.dev4",
+      "sha256": "6f5acfb1ad9765a6a7a520e55522c924854057e1cc741aab64bf5a09d4093fe6",
+      "native_distribution": "onesell-connector-cdek",
+      "native_version": "0.2.1",
+      "environment": {
+        "enabled": "CDEK_TEST_ENABLED",
+        "operator_settings": "CDEK_TEST_TENANT_CONFIG"
+      }
+    }
+  ],
+  "defaults": {
+    "payment": "yookassa",
+    "shipping": "cdek"
+  }
+}

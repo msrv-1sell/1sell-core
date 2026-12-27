@@ -23,6 +23,8 @@ from ..repositories.agent_stock import AgentStockRepository, GUEST_SESSION_PATTE
 from ..repositories.idempotency import IdempotencyRepository
 from ..repositories.user_addresses import UserAddressesRepository
 from ..mw.tenant import get_tenant_id, integration_access_mode, on_prem_checkout_enabled, storefront_tenant
+from ..services import checkout_adapter_flow, checkout_adapters
+from ..services.checkout_provider_schemas import HISTORICAL_CARRIER
 from ..services.checkout_shipping import shipping_for_order
 from ..services.hosting import lock_hosting, order_slot_available
 from .sale_terms import SaleTermsAcceptance, SaleTermsRepository, configured_sale_settings, set_acceptance_version
@@ -696,13 +698,25 @@ def create_order(
             # Agent checkout takes the hosting lock before locking stock as well.
             lock_hosting(s, tenant_id)
             quantities = _storefront_quantities(payload.items)
-            if carrier:
+            token = payload.shipping_quote_id or ""
+            neutral_quote = carrier and token.startswith(checkout_adapter_flow.QUOTE_PREFIX)
+            if carrier and not neutral_quote:
                 carrier_delivery = shipping_for_order(
                     s, tenant_id, terms, quantities, payload.shipping_quote_id, payload.pickup_point_code,
-                    order_id=order_id, recipient_name=payload.recipient_name, recipient_phone=payload.recipient_phone,
+                    adapter_id=HISTORICAL_CARRIER, order_id=order_id,
+                    recipient_name=payload.recipient_name, recipient_phone=payload.recipient_phone,
                     recipient_address=payload.recipient_address,
                 )
             items, final_total, currency = _storefront_terms(s, tenant_id, payload.items, quantities)
+            if neutral_quote:
+                try:
+                    carrier_delivery = checkout_adapter_flow.consume_quote(
+                        s, tenant_id, terms, quantities, token, payload.pickup_point_code, order_id=order_id,
+                        currency=currency, recipient=(payload.recipient_name, payload.recipient_phone, payload.recipient_address),
+                        items=items, subtotal=final_total,
+                    )
+                except checkout_adapters.AdapterError as exc:
+                    raise HTTPException(409, detail={"code": str(exc)}) from None
         else:
             validation_result = _validate_offers_and_prices(s, payload.items)
             items = validation_result["items"]
@@ -714,7 +728,7 @@ def create_order(
 
         if storefront:
             if carrier:
-                if currency != "RUB":
+                if currency != carrier_delivery[0]["currency"]:
                     raise HTTPException(422, detail={"code": "delivery_currency_mismatch"})
                 shipping, delivery_fee = carrier_delivery
             else:

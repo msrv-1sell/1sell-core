@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import text
 
 from src.core.db import session_scope
-from src.core.payments.connectors.yookassa import YooKassaTestConnector
+from checkout_legacy_test_support import YooKassaTestConnector
 
 from test_agent_checkout import PREFIX, checkout, grant, headers
 
@@ -67,11 +67,14 @@ def sandbox_checkout(checkout, monkeypatch):
             return httpx.Response(200, json={**payment, **controls["read_override"]})
         return httpx.Response(200, json={**payment, **controls["create_override"]})
 
-    from_env = YooKassaTestConnector.from_env
-    monkeypatch.setattr(
-        YooKassaTestConnector, "from_env",
-        staticmethod(lambda: from_env(transport=httpx.MockTransport(handle))),
-    )
+    original_client = YooKassaTestConnector._client
+
+    def transport(connector):
+        if connector._transport is None:
+            connector._transport = httpx.MockTransport(handle)
+        return original_client(connector)
+
+    monkeypatch.setattr(YooKassaTestConnector, "_client", transport)
     url = f"{PREFIX}/quotes/{quote_id}"
     yield client, buyer, agent, url, calls, attempts, controls
 

@@ -9,20 +9,21 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..db import session_scope
 from ..mw.tenant import get_tenant_id
-from ..payments.checkout_config import storefront_yookassa_status
+from ..payments.checkout_config import storefront_payment_status
 from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..services.checkout_shipping import (
     MAX_PACKAGES,
-    CarrierQuote,
     carrier_packages,
-    cdek_configuration,
+    carrier_configuration,
     claim_quote_attempt,
-    get_cdek_quote,
+    get_carrier_quote,
     save_quote,
     shipping_error,
 )
 from ..services.checkout_provider_profiles import profile_lock
-from ..services.checkout_provider_schemas import PositiveInt, ShippingCity
+from ..services.checkout_provider_schemas import (
+    HISTORICAL_CARRIER, HISTORICAL_PAYMENT, CarrierQuote, PositiveInt, ShippingCity,
+)
 from ..services.saas_legal import mode as legal_mode, require_store_policy, store_access_error
 from .sale_terms import SaleTermsRepository, configured_sale_settings
 
@@ -78,11 +79,12 @@ def checkout_providers() -> CheckoutProviders:
         terms = SaleTermsRepository(session, tenant_id)
         if strict and configured_sale_settings(terms.current(lock=False)) is None:
             return CheckoutProviders(payment=None, shipping=[])
-        payment = "yookassa-test" if storefront_yookassa_status(tenant_id, session=session) == "test" else None
-        _, config = cdek_configuration(tenant_id, session=session)
+        status = storefront_payment_status(tenant_id, session=session, adapter_id=HISTORICAL_PAYMENT)
+        payment = "yookassa-test" if status == "test" else None
+        _, config = carrier_configuration(tenant_id, session=session, adapter_id=HISTORICAL_CARRIER)
         if config is not None and (strict or configured_sale_settings(terms.current(lock=False)) is not None):
             mode = config.profile.delivery_mode
-            shipping.append(ShippingProvider(id="cdek", cities=config.profile.cities,
+            shipping.append(ShippingProvider(id="cdek", cities=[city.model_dump() for city in config.profile.cities],
                                              **({"delivery_mode": mode} if mode else {})))
     return CheckoutProviders(payment=payment, shipping=shipping)
 
@@ -92,7 +94,7 @@ def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
     tenant_id = get_tenant_id()
     require_store_policy(tenant_id)
     with session_scope() as session:
-        status, config = cdek_configuration(tenant_id, session=session)
+        status, config = carrier_configuration(tenant_id, session=session, adapter_id=payload.provider)
         if config is None:
             if status == "misconfigured":
                 raise shipping_error(503, "shipping_provider_unavailable")
@@ -106,20 +108,21 @@ def shipping_quote(payload: CheckoutShippingRequest) -> CheckoutShippingQuote:
         terms = SaleTermsRepository(session, tenant_id).current(lock=False)
         if configured_sale_settings(terms) is None:
             raise shipping_error(422, "shipping_sale_terms_unavailable")
+        estimate_currency = "RUB"  # Currency defined by the historical 0.1.47 response DTO.
         catalog = AgentCheckoutRepository(session, tenant_id)
         rows = {row.id: row for row in catalog.catalog_rows(quantities.keys(), [])}
         for offer_id, qty in quantities.items():
             row = rows.get(offer_id)
-            if (row is None or row.currency != "RUB" or row.amount is None or not row.amount.is_finite()
+            if (row is None or row.currency != estimate_currency or row.amount is None or not row.amount.is_finite()
                     or row.amount < 0 or row.qty is None or not row.qty.is_finite() or row.qty < qty):
                 raise shipping_error(422, "shipping_item_unavailable")
         claim_quote_attempt(session, tenant_id)
 
-    estimate = get_cdek_quote(config, payload.city_code, packages)
+    estimate = get_carrier_quote(config, payload.city_code, packages)
     with session_scope() as session:
         current = SaleTermsRepository(session, tenant_id).current()
-        profile_lock(session, tenant_id, "cdek")
-        _, current_config = cdek_configuration(tenant_id, session=session)
+        profile_lock(session, tenant_id, config.port.pin.adapter_id)
+        _, current_config = carrier_configuration(tenant_id, session=session, adapter_id=config.port.pin.adapter_id)
         if (current is None or current.version != terms.version or current_config is None
                 or current_config.fingerprint != config.fingerprint):
             raise shipping_error(422, "shipping_configuration_changed")
