@@ -1,9 +1,11 @@
 import json
 from decimal import Decimal
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
+from src.core.payments.checkout_config import reserved_payment_connector
 from src.core.payments.connectors import get_connector
 from checkout_legacy_test_support import YooKassaError, YooKassaTestConnector
 
@@ -50,18 +52,28 @@ def payment(**overrides):
 
 
 @pytest.mark.parametrize("env", ["dev", "development", "test", "production"])
-def test_registry_requires_development_and_configuration(monkeypatch, env):
+def test_legacy_single_account_requires_trusted_port_development_and_configuration(monkeypatch, env):
     monkeypatch.setenv("ENV", env)
     monkeypatch.delenv("ENVIRONMENT", raising=False)
+    monkeypatch.setenv("YOOKASSA_TEST_TENANT_ID", "default")
     monkeypatch.setenv("YOOKASSA_TEST_SHOP_ID", "123")
     monkeypatch.setenv("YOOKASSA_TEST_SECRET_KEY", "test_key")
     monkeypatch.setenv("YOOKASSA_TEST_RETURN_URL", RETURN_URL)
+    reservation = SimpleNamespace(
+        tenant_id="default", payment_provider="yookassa-test", payment_secret_ref=None, payment_shop_id="123",
+    )
+    with pytest.raises(ValueError, match="^payment_provider_unavailable$"):
+        get_connector(reservation.payment_provider)
+    with monkeypatch.context() as config:
+        config.delenv("CHECKOUT_LEGACY_TRANSPORTS_V1_FILE")
+        with pytest.raises(ValueError, match="^checkout_legacy_port_unavailable$"):
+            reserved_payment_connector(reservation)
     if env == "production":
-        with pytest.raises(ValueError, match="payment_provider_unavailable"):
-            get_connector("yookassa-test")
+        with pytest.raises(ValueError, match="^payment_provider_unavailable$"):
+            reserved_payment_connector(reservation)
         return
 
-    assert get_connector("yookassa-test").name == "yookassa-test"
+    assert reserved_payment_connector(reservation).shop_id == "123"
     for field, invalid in (
         ("SHOP_ID", "other-shop"),
         ("SECRET_KEY", ""),
@@ -69,12 +81,12 @@ def test_registry_requires_development_and_configuration(monkeypatch, env):
     ):
         with monkeypatch.context() as config:
             config.setenv(f"YOOKASSA_TEST_{field}", invalid)
-            with pytest.raises(ValueError, match="payment_provider_unavailable"):
-                get_connector("yookassa-test")
+            with pytest.raises(ValueError, match="^payment_provider_unavailable$"):
+                reserved_payment_connector(reservation)
 
     monkeypatch.setenv("ENVIRONMENT", "production")
-    with pytest.raises(ValueError, match="payment_provider_unavailable"):
-        get_connector("yookassa-test")
+    with pytest.raises(ValueError, match="^payment_provider_unavailable$"):
+        reserved_payment_connector(reservation)
 
 
 @pytest.mark.parametrize("shop", [
