@@ -1,8 +1,10 @@
 """Private fiscal snapshots for the neutral checkout adapter contract."""
 
 import json
+import logging
 import os
 import re
+from contextvars import ContextVar
 from decimal import Decimal
 from uuid import uuid4
 
@@ -14,6 +16,27 @@ from . import checkout_adapter_storage as storage, checkout_adapters as wire
 
 ACCEPTANCES = "checkout_fiscal_acceptances"
 DOCUMENTS = "checkout_fiscal_documents"
+_private_transport = ContextVar("checkout_fiscal_private_transport", default=False)
+
+
+def _transport_log_allowed(_record):
+    return not _private_transport.get()
+
+
+for _name in (
+    "httpx", "httpx2", "httpcore", "httpcore.connection", "httpcore.connection_pool",
+    "httpcore.http11", "httpcore.http2", "httpcore.proxy", "httpcore.socks_proxy",
+):
+    logging.getLogger(_name).addFilter(_transport_log_allowed)
+
+
+def call_adapter(method, context, request):
+    # HTTP client diagnostics can include private receipt IDs and headers.
+    token = _private_transport.set(True)
+    try:
+        return method(context, request)
+    finally:
+        _private_transport.reset(token)
 
 
 def enabled():
@@ -368,7 +391,7 @@ def reconcile_settlement(tenant, identity, *, bind):
             session.execute(update(table).where(table.c.tenant_id == tenant, table.c.id == identity).values(dispatch="in_flight"))
     try:
         method = adapter.issue_fiscal_document if start else adapter.lookup_fiscal_document
-        result = wire.FiscalObservation.model_validate(method(context, request))
+        result = wire.FiscalObservation.model_validate(call_adapter(method, context, request))
     except Exception:
         return
     with session_scope(tenant_id=tenant, bind=bind) as session:

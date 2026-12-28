@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from decimal import Decimal
 import json
+import logging
 from threading import Barrier, Event, Lock
 from time import monotonic
 from types import SimpleNamespace
@@ -21,6 +22,22 @@ from test_checkout_providers import publish
 from test_payment_reconciliation import runtime_role  # noqa: F401
 from test_saas_order_checkout import ORDERS, storefront  # noqa: F401
 from test_sale_terms_acceptance import configured_sale
+
+
+def test_fiscal_transport_logs_stay_private(caplog):
+    from src.core.services import checkout_fiscal
+
+    def adapter_call(_context, _request):
+        logging.getLogger("httpx").info("private receipt URL")
+        logging.getLogger("httpcore.http11").debug("private receipt headers")
+        raise TimeoutError
+
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(TimeoutError):
+            checkout_fiscal.call_adapter(adapter_call, {}, {})
+        logging.getLogger("httpx").info("public request outside fiscal dispatch")
+    assert "private receipt" not in caplog.text
+    assert "public request outside fiscal dispatch" in caplog.text
 
 
 class FiscalTransport:

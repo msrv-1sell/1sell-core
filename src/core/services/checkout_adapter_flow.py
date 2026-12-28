@@ -543,7 +543,8 @@ def dispatch(row, start=False, *, cancel=False):
                 request.update(fiscal.lookup_identity(document))
         if kind == "payment" and "money" in request:
             request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
-        raw = getattr(adapter, method)(context, request)
+        operation = getattr(adapter, method)
+        raw = fiscal.call_adapter(operation, context, request) if document is not None else operation(context, request)
         reported = None
         if document is not None:
             raw, reported = fiscal.split_observation(raw)

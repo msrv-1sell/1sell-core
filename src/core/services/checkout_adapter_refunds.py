@@ -340,7 +340,8 @@ def dispatch(payment, refund, start):
                     adapter_request["fiscal"] = fiscal.fiscal_input(session, document, refund["allocations"], parent)
             else:
                 adapter_request.update(fiscal.lookup_identity(document))
-        raw = (adapter.start_refund if start else adapter.lookup_refund)(context, adapter_request)
+        operation = adapter.start_refund if start else adapter.lookup_refund
+        raw = fiscal.call_adapter(operation, context, adapter_request) if document is not None else operation(context, adapter_request)
         reported = None
         if document is not None:
             raw, reported = fiscal.split_observation(raw)
