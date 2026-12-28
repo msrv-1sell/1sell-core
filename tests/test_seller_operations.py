@@ -11,6 +11,7 @@ from src.core import db
 from src.core.app import create_app
 from src.core.media_config import media_config
 from src.core.services.hosting import HostingPlan, SKU_LIMITS
+from src.core.services.markdown import markdown_renderer, seller_markdown_renderer
 from src.core.services.seller_memberships import ROLE_OPERATIONS
 from src.core.tasks.cleanup import cleanup_orphaned_media
 
@@ -424,6 +425,68 @@ def test_seller_edits_product_and_variant_specifications_without_overwriting_oth
         with db._engine.begin() as conn:
             conn.execute(text("DELETE FROM offers WHERE id IN (:id, :other)"), {"id": variant_id, "other": other_variant})
             conn.execute(text("DELETE FROM products WHERE id IN (:id, :other)"), {"id": product, "other": secondary})
+
+
+def test_descriptions_do_not_share_markdown_references():
+    for renderer in (markdown_renderer, seller_markdown_renderer):
+        source = "[Size][guide]\n\n[guide]: https://example.com/size"
+        assert 'href="https://example.com/size"' in renderer.render_product_description(source)
+        assert renderer.render_product_description("[Size][guide]") == "<p>[Size][guide]</p>"
+        assert renderer.render_offer_description("[Size][guide]") == "<p>[Size][guide]</p>"
+        assert renderer.render_product_description("  \n") is None
+    image = "![Size](https://example.com/size.png)"
+    assert "<img " in markdown_renderer.render_product_description(image)
+    assert "<img " not in seller_markdown_renderer.render_product_description(image)
+
+
+def test_seller_description_is_scoped_read_only_and_rendered(seller_shops, monkeypatch):
+    (shop, other), accounts = seller_shops
+    source = (
+        "## Sizes\n\n- **Small**\n- Large\n\n"
+        "| Width | Height |\n| --- | --- |\n| 10 | 20 |\n\n"
+        '<a href="https://example.com/size" class="button" target="_blank">Guide</a>\n\n'
+        '![Size](https://example.com/size.png) <button>Extra</button>'
+    )
+    with db.session_scope(tenant_id=shop) as session:
+        role = session.scalar(text("SELECT current_user"))
+    with db._engine.begin() as conn:
+        conn.exec_driver_sql(f"GRANT SELECT ON products, offers, prices, stocks, "
+                             f"agent_stock_reservation_items, agent_stock_reservations TO {role}")
+        conn.execute(text("""
+            INSERT INTO seller_memberships (tenant_id, user_id, role)
+            VALUES (:shop, :owner, 'owner'), (:shop, :reader, 'staff'), (:other, :foreign, 'owner')
+        """), {"shop": shop, "other": other, "owner": accounts["owner_a"][1],
+               "reader": accounts["active"][1], "foreign": accounts["owner_b"][1]})
+        conn.execute(text("""
+            INSERT INTO products (tenant_id, id, external_id, title, description_md)
+            VALUES (:tenant, :id, :external, 'Example', :description)
+        """), [{"tenant": tenant, "id": uuid4().hex, "external": external, "description": description}
+               for tenant, external, description in (
+                   (shop, "item", source), (shop, "empty", None),
+                   (other, "item", "Other shop"), (other, "other-only", "Other shop"),
+               )])
+    try:
+        monkeypatch.setitem(ROLE_OPERATIONS, "staff", ("catalog.read",))
+        client = TestClient(create_app())
+        url = f"/api/v1/seller/shops/{shop}/catalog/detail"
+        reader = accounts["active"][2]
+        result = client.get(url, params={"external_id": "item"}, headers=reader)
+        assert result.status_code == 200 and result.headers["Cache-Control"] == "no-store"
+        assert result.json()["description_md"] == source
+        html = result.json()["description_html"]
+        assert "<h2>Sizes</h2>" in html and "<li><strong>Small</strong></li>" in html
+        assert "<table>" in html and "<td>20</td>" in html
+        assert '<a href="https://example.com/size">Guide</a>' in html
+        assert all(part not in html for part in ("<img", "size.png", "<button", "class=", "target="))
+        empty = client.get(url, params={"external_id": "empty"}, headers=reader).json()
+        assert empty["description_md"] is None and empty.get("description_html") is None
+        assert client.get(url, params={"external_id": "other-only"}, headers=reader).status_code == 404
+        assert client.get(url, params={"external_id": "item"}, headers=accounts["owner_b"][2]).status_code == 403
+        monkeypatch.setitem(ROLE_OPERATIONS, "staff", ("orders.read",))
+        assert client.get(url, params={"external_id": "item"}, headers=reader).status_code == 403
+    finally:
+        with db._engine.begin() as conn:
+            conn.execute(text("DELETE FROM products WHERE tenant_id IN (:shop, :other)"), {"shop": shop, "other": other})
 
 
 def test_seller_catalog_filters_own_categories_and_minimum_regular_rub_price(seller_shops):

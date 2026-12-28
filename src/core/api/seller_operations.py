@@ -40,6 +40,7 @@ from ..services import checkout_logistics
 from ..services.checkout_legacy_ports import legacy_port
 from ..services.checkout_provider_schemas import HISTORICAL_CARRIER, HISTORICAL_PAYMENT
 from ..services.checkout_shipping import ProviderStatus, carrier_configuration
+from ..services.markdown import seller_markdown_renderer
 from ..services.unf_stock_reconciliation import StockReconciliationError
 from ..services.order_channels import BUILTIN_ORDER_CHANNELS, allowed_order_read_channels
 from ..services.seller_memberships import (
@@ -303,6 +304,7 @@ class CatalogProductDetail(BaseModel):
     external_id: str
     title: str
     description_md: str | None
+    description_html: str | None = None
     specifications: CatalogSpecifications
     gallery: CatalogGallery
     variants: list[CatalogVariant]
@@ -447,6 +449,7 @@ def catalog_detail(tenant_id: TenantId, user_id: SellerUser, external_id: Extern
     )
     return CatalogProductDetail(
         **product_details, gallery=gallery, specifications=specifications, variants=items,
+        description_html=seller_markdown_renderer.render_product_description(product_details["description_md"]),
         next_offset=offset + limit if len(variants) > limit else None,
     )
 

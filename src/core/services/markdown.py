@@ -32,9 +32,10 @@ class MarkdownRenderer:
     # Разрешенные схемы URL
     ALLOWED_PROTOCOLS = ['http', 'https', 'mailto']
     
-    def __init__(self):
-        """Инициализация рендера"""
-        self.md = markdown.Markdown(
+    @staticmethod
+    def _new_parser() -> markdown.Markdown:
+        # Reference definitions and extension state belong to one document.
+        return markdown.Markdown(
             extensions=[
                 'markdown.extensions.tables',
                 'markdown.extensions.fenced_code',
@@ -62,8 +63,7 @@ class MarkdownRenderer:
         if not markdown_text or not markdown_text.strip():
             return None
         
-        # Рендерим Markdown в HTML
-        html = self.md.convert(markdown_text)
+        html = self._new_parser().convert(markdown_text)
         
         # Санитизируем HTML
         sanitized_html = bleach.clean(
@@ -101,5 +101,12 @@ class MarkdownRenderer:
         return self.render(description_md)
 
 
-# Глобальный экземпляр рендера
+class SellerMarkdownRenderer(MarkdownRenderer):
+    """Keep external images and imported CSS classes out of the seller cabinet."""
+
+    ALLOWED_TAGS = [tag for tag in MarkdownRenderer.ALLOWED_TAGS if tag != 'img']
+    ALLOWED_ATTRIBUTES = {'a': ['href', 'title']}
+
+
 markdown_renderer = MarkdownRenderer()
+seller_markdown_renderer = SellerMarkdownRenderer()
