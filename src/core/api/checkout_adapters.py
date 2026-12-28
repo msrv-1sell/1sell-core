@@ -18,6 +18,7 @@ from ..services import checkout_adapter_refunds as refunds
 from ..services import checkout_adapter_flow as flow, checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
 from ..services.checkout_common import claim_quote_attempt
 from ..services import checkout_merchant_address as merchant_address
+from ..services import checkout_fiscal as fiscal
 from ..services.saas_legal import require_sale_configuration, require_store_policy
 from .agent_checkout import BuyerBearer, require_buyer
 from .sale_terms import SaleTermsRepository, configured_sale_settings, set_acceptance_version
@@ -102,6 +103,19 @@ def tenant_for_request(request):
     return tenant
 
 
+def profile_view(profile):
+    values = storage.profile_view(profile)
+    if profile["kind"] == "payment":
+        try:
+            adapter, manifest = wire.installed("payment", profile["adapter_id"], profile["adapter_version"])
+            policy = fiscal.policy(adapter, manifest, profile["settings"])
+        except wire.AdapterError:
+            policy = None
+        if policy is not None:
+            values["fiscal_policy"] = policy
+    return values
+
+
 @seller.get("")
 def list_profiles(tenant_id: TenantId, user_id: SellerUser):
     require_enabled()
@@ -109,7 +123,7 @@ def list_profiles(tenant_id: TenantId, user_id: SellerUser):
         manifests = wire.manifests(tenant_id)
         return {
             "contract": wire.CONTRACT, "adapters": manifests,
-            "profiles": [storage.profile_view(row) for row in storage.profiles(session, tenant_id)],
+            "profiles": [profile_view(row) for row in storage.profiles(session, tenant_id)],
             "currency_scales": wire.settings_currency_scales(manifests),
         }
 
@@ -123,6 +137,9 @@ def draft(tenant, identity, data):
         raise wire.AdapterError("checkout_adapter_region_mismatch")
     secrets = {key: value.get_secret_value() for key, value in data.secrets.items()}
     wire.check_fields(manifest, data.settings, secrets)
+    policy = fiscal.policy(adapter, manifest, data.settings)
+    if policy is not None and policy["mode"] != "off" and not fiscal.enabled():
+        raise wire.AdapterError("checkout_fiscal_unavailable")
     context = {"tenant_id": tenant, "profile_id": str(identity), "profile_version": str(data.expected_version) if data.expected_version else None,
                "country": data.country, "currency": data.currency, "settings": data.settings, "secrets": secrets}
     try:
@@ -131,7 +148,7 @@ def draft(tenant, identity, data):
         result = "unavailable"
     if result not in ("verified", "format_only", "rejected", "unavailable"):
         result = "unavailable"
-    return secrets, result
+    return secrets, result, policy
 
 
 def expected_profile(session, tenant, identity, expected):
@@ -147,8 +164,8 @@ def check_profile(tenant_id: TenantId, user_id: SellerUser, profile_id: UUID, da
     try:
         with seller_session(tenant_id, user_id, "integrations.manage") as session:
             expected_profile(session, tenant_id, profile_id, data.expected_version)
-        _, result = draft(tenant_id, profile_id, data)
-        return {"status": result}
+        _, result, policy = draft(tenant_id, profile_id, data)
+        return {"status": result, **({"fiscal_policy": policy} if policy is not None else {})}
     except wire.AdapterError as exc:
         raise error(exc) from None
 
@@ -160,7 +177,7 @@ def put_profile(tenant_id: TenantId, user_id: SellerUser, profile_id: UUID, data
         with seller_session(tenant_id, user_id, "integrations.manage") as session:
             expected_profile(session, tenant_id, profile_id, data.expected_version)
             require_store_policy(tenant_id)
-        secrets, result = draft(tenant_id, profile_id, data)
+        secrets, result, policy = draft(tenant_id, profile_id, data)
         if result not in {"verified", "format_only"}:
             raise wire.AdapterError("checkout_adapter_check_" + result)
         with seller_session(tenant_id, user_id, "integrations.manage", write=True) as session:
@@ -172,7 +189,7 @@ def put_profile(tenant_id: TenantId, user_id: SellerUser, profile_id: UUID, data
             values = data.model_dump(exclude={"expected_version", "secrets"})
             row = storage.save(session, {**values, "tenant_id": tenant_id, "profile_id": profile_id,
                                          "disabled": False, "actor_id": user_id}, secrets)
-            return storage.profile_view(row)
+            return {**storage.profile_view(row), **({"fiscal_policy": policy} if policy is not None else {})}
     except wire.AdapterError as exc:
         raise error(exc) from None
 
@@ -204,7 +221,10 @@ def choices(request: Request, credentials: BuyerBearer):
         merchant_available = None
         for profile in storage.profiles(session, tenant):
             try:
-                _, _, manifest = storage.current(session, tenant, profile["profile_id"], profile["kind"])
+                _, adapter, manifest = storage.current(session, tenant, profile["profile_id"], profile["kind"])
+                policy = fiscal.policy(adapter, manifest, profile["settings"])
+                if policy is not None and policy["mode"] != "off" and not fiscal.enabled():
+                    continue
                 storage.context(profile)
             except wire.AdapterError:
                 continue
@@ -414,6 +434,45 @@ def payment_status(order_id: str, request: Request, response: Response, credenti
         accepted_order_headers(session, tenant, order_id, response)
         result = flow.public_operation(row, refunds.receipt_status(session, tenant, "payment", row["id"]))
         return {**result, **refunds.buyer_projection(session, tenant, row)}
+
+
+def require_fiscal():
+    require_enabled()
+    if not fiscal.enabled():
+        raise error(wire.AdapterError("checkout_fiscal_not_found"))
+
+
+@storefront.get("/orders/{order_id}/fiscal-documents")
+def buyer_fiscal_documents(order_id: str, request: Request, response: Response, credentials: BuyerBearer,
+                           guest_session: GuestSession = None):
+    require_fiscal()
+    tenant = tenant_for_request(request)
+    with session_scope(tenant_id=tenant) as session:
+        if request.headers.get("Authorization") is None:
+            owned_payment(session, tenant, order_id, request, credentials, guest_session)
+        else:
+            if any(len(request.headers.getlist(name)) > 1 for name in ("Authorization", "X-Guest-Order-Session")):
+                raise HTTPException(401, detail={"code": "unauthorized"})
+            buyer = require_buyer(session, credentials)
+            orders = storage.table(session, "orders")
+            if session.scalar(select(orders.c.id).where(
+                orders.c.tenant_id == tenant, orders.c.id == order_id,
+                orders.c.user_id == str(buyer["user_id"]), orders.c.channel.in_(("web", "agent")),
+            )) is None:
+                raise error(wire.AdapterError("checkout_fiscal_not_found"))
+        accepted_order_headers(session, tenant, order_id, response)
+        return fiscal.project(session, tenant, order_id)
+
+
+@seller.get("/orders/{order_id}/fiscal-documents")
+def seller_fiscal_documents(tenant_id: TenantId, order_id: str, user_id: SellerUser, response: Response):
+    require_fiscal()
+    with seller_session(tenant_id, user_id, "orders.read") as session:
+        orders = storage.table(session, "orders")
+        if session.scalar(select(orders.c.id).where(orders.c.tenant_id == tenant_id, orders.c.id == order_id)) is None:
+            raise error(wire.AdapterError("checkout_fiscal_not_found"))
+        accepted_order_headers(session, tenant_id, order_id, response)
+        return fiscal.project(session, tenant_id, order_id)
 
 
 @storefront.post("/orders/{order_id}/payment")

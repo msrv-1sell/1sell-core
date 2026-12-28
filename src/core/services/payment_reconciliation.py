@@ -19,6 +19,7 @@ from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.tenants import maintenance_tenants
 from . import checkout_adapter_flow as installed_flow, checkout_adapter_refunds as installed_refunds
 from . import checkout_adapters as installed_wire
+from . import checkout_fiscal as fiscal
 from .checkout_legacy_ports import LegacyPortUnavailable, configured_pins
 from .checkout_provider_profiles import provider_encryption_key
 
@@ -212,10 +213,10 @@ _INSTALLED_CANDIDATES = """
         FROM checkout_adapter_operations AS o
         WHERE tenant_id=:tenant AND COALESCE(result->>'dispatch_state','') <> 'queued' AND (
             (kind='payment' AND (COALESCE(result->>'status','unknown') IN ('unknown','pending')
-                OR ((request->>'observe_receipt')::boolean IS TRUE
+                OR ((request->>'observe_receipt')::boolean IS TRUE AND request->>'fiscal_mode' IS NULL
                     AND NOT EXISTS (SELECT FROM checkout_adapter_receipt_events e
                         WHERE e.tenant_id=o.tenant_id AND e.kind='payment' AND e.operation_id=o.id
-                        AND e.status IN ('succeeded','cancelled')))))
+                        AND e.status IN ('succeeded','cancelled'))) {payment_fiscal}))
             OR (kind='shipping' AND COALESCE(result->>'status','unknown')
                 NOT IN ('delivered','failed','cancelled'))
         )
@@ -225,14 +226,37 @@ _INSTALLED_CANDIDATES = """
         JOIN checkout_adapter_operations o ON (o.id,o.tenant_id)=(r.payment_id,r.tenant_id)
         WHERE r.tenant_id=:tenant AND COALESCE(r.result->>'dispatch_state','') <> 'queued' AND (
             COALESCE(r.result->>'status','pending')='pending'
-            OR ((o.request->>'observe_receipt')::boolean IS TRUE AND NOT EXISTS (
+            OR ((o.request->>'observe_receipt')::boolean IS TRUE AND o.request->>'fiscal_mode' IS NULL AND NOT EXISTS (
                 SELECT FROM checkout_adapter_receipt_events e WHERE e.tenant_id=r.tenant_id
-                AND e.kind='refund' AND e.operation_id=r.id AND e.status IN ('succeeded','cancelled')))
+                AND e.kind='refund' AND e.operation_id=r.id AND e.status IN ('succeeded','cancelled'))) {refund_fiscal}
         )
+        {settlement_fiscal}
     ) operations
     WHERE CAST(:after_at AS timestamptz) IS NULL OR (at,id,kind) > (:after_at,:after_id,:after_kind)
     ORDER BY at,id,kind LIMIT :limit
 """
+
+_FISCAL_OBSERVABLE = """
+    d.dispatch NOT IN ('closed','blocked') AND (
+        d.registration IN ('unknown','pending')
+        OR (d.observe_delivery AND d.registration='registered' AND d.delivery IN ('unknown','pending'))
+    )
+"""
+
+
+def _installed_candidates():
+    if not fiscal.enabled():
+        return _INSTALLED_CANDIDATES.format(payment_fiscal="", refund_fiscal="", settlement_fiscal="")
+    return _INSTALLED_CANDIDATES.format(
+        payment_fiscal=f"""OR EXISTS (SELECT FROM checkout_fiscal_documents d
+            WHERE d.tenant_id=o.tenant_id AND d.payment_id=o.id AND d.purpose IN ('sale','prepayment')
+            AND {_FISCAL_OBSERVABLE})""",
+        refund_fiscal=f"""OR EXISTS (SELECT FROM checkout_fiscal_documents d
+            WHERE d.tenant_id=r.tenant_id AND d.refund_id=r.id AND {_FISCAL_OBSERVABLE})""",
+        settlement_fiscal=f"""UNION ALL SELECT d.created_at, 'settlement', d.id, d.order_id, ''
+            FROM checkout_fiscal_documents d WHERE d.tenant_id=:tenant AND d.purpose='settlement'
+            AND {_FISCAL_OBSERVABLE}""",
+    )
 
 
 def _scan_installed(deadline, budget):
@@ -255,7 +279,7 @@ def _scan_installed(deadline, budget):
         limit = min(PER_TENANT, budget - checked)
         with session_scope(tenant_id=tenant, bind=_engine) as session:
             installed_refunds.release_stale_queued(session, tenant)
-            work = session.execute(text(_INSTALLED_CANDIDATES), dict(
+            work = session.execute(text(_installed_candidates()), dict(
                 tenant=tenant, after_at=after_at, after_id=after_id, after_kind=after_kind, limit=limit,
             )).all()
         processed = 0
@@ -266,6 +290,9 @@ def _scan_installed(deadline, budget):
             processed += 1
             checked += 1
             try:
+                if item.kind == "settlement":
+                    fiscal.reconcile_settlement(tenant, item.id, bind=_engine)
+                    continue
                 with session_scope(tenant_id=tenant, bind=_engine) as session:
                     kind = "payment" if item.kind == "refund" else item.kind
                     row = storage.operation(session, tenant, kind, item.order_id, target=item.target)

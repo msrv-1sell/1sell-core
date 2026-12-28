@@ -9,8 +9,9 @@ from pydantic import Field, StrictBool, StrictInt, StringConstraints, model_vali
 from sqlalchemy import func, insert, select, text, update
 
 from ..db import session_scope
-from ..repositories.payments import PaymentsRepository, apply_payment_order_status
+from ..repositories.payments import PaymentsRepository, apply_payment_order_status, payment_order
 from . import checkout_adapter_storage as storage, checkout_adapters as wire
+from . import checkout_fiscal as fiscal
 
 REFUNDS = "checkout_adapter_refunds"
 RECEIPTS = "checkout_adapter_receipt_events"
@@ -213,11 +214,16 @@ def release_stale_queued(session, tenant, *, payment_id=None):
         repo = PaymentsRepository(session)
         for identity in identities:
             repo.update_refund(str(identity), status="failed")
+            if fiscal.enabled() and (document := fiscal.refund_document(session, tenant, identity)) is not None:
+                fiscal.observe(session, document, None, close=True)
     return len(identities)
 
 
 def reserve(session, tenant, order_id, actor, key, selection, owner_revision):
     payment = _payment(session, tenant, order_id, locked=True)
+    fiscal_mode = payment["request"].get("fiscal_mode")
+    if fiscal_mode and not fiscal.enabled():
+        raise wire.AdapterError("checkout_fiscal_unavailable")
     stored = {"full":selection.full,"lines":sorted((line.model_dump(exclude_none=True) for line in selection.lines),key=lambda d:d["line_id"])}
     digest = sha256(key.encode()).hexdigest()
     release_stale_queued(session, tenant, payment_id=payment["id"])
@@ -273,15 +279,22 @@ def reserve(session, tenant, order_id, actor, key, selection, owner_revision):
                               result={"dispatch_state": "queued"}).returning(table)).mappings().one()
     PaymentsRepository(session).create_refund(str(identity),str(payment["id"]),Decimal(_display(amount,data["scale"])),
                                               payment["request"]["currency"],"pending",{})
+    if fiscal_mode:
+        fiscal.reserve_refund(session, payment, created)
     return payment, created, True
 
 
 def claim(session, refund):
     table = storage.table(session, REFUNDS)
-    return session.execute(update(table).where(table.c.tenant_id == refund["tenant_id"], table.c.id == refund["id"],
+    claimed = session.execute(update(table).where(table.c.tenant_id == refund["tenant_id"], table.c.id == refund["id"],
                            table.c.result["dispatch_state"].as_string() == "queued",
                            table.c.created_at > func.clock_timestamp() - text("interval '15 minutes'"))
                            .values(result={"dispatch_state": "in_flight"})).rowcount == 1
+    if claimed and fiscal.enabled():
+        document = fiscal.refund_document(session, refund["tenant_id"], refund["id"])
+        if document is not None:
+            fiscal.mark_linked_in_flight(session, document)
+    return claimed
 
 
 def dispatch(payment, refund, start):
@@ -295,8 +308,16 @@ def dispatch(payment, refund, start):
             raise wire.AdapterError("checkout_refund_adapter_unavailable")
         adapter, manifest = wire.installed("payment", profile["adapter_id"], profile["adapter_version"])
         context = storage.context(profile)
+        fiscal_mode = payment["request"].get("fiscal_mode")
+        if fiscal_mode and not fiscal.enabled():
+            return view(refund, payment, old_receipt)
+        document = fiscal.refund_document(session, tenant, identity) if fiscal_mode else None
     previous = refund["result"] or {}
-    if previous.get("status") in TERMINAL and (old_receipt in {"succeeded","cancelled"} or "payment.receipt" not in manifest.capabilities):
+    if previous.get("status") in TERMINAL and (
+        not fiscal.needs_observation(document) if fiscal_mode else (
+            old_receipt in {"succeeded", "cancelled"} or "payment.receipt" not in manifest.capabilities
+        )
+    ):
         return view(refund,payment,old_receipt)
     initial = view(refund,payment,old_receipt)
     request = {"operation_id":str(identity),"payment_operation_id":str(payment["id"]),
@@ -304,29 +325,46 @@ def dispatch(payment, refund, start):
                "amount":initial["amount"],"currency":initial["currency"],"lines":initial["lines"],
                "external_id":previous.get("external_id")}
     try:
+        if fiscal_mode and document is None:
+            return initial
         adapter_request = request
         if "payment.minor-units" in manifest.capabilities:
             adapter_request = {k:v for k,v in request.items() if k not in {"amount", "currency", "lines"}}
             adapter_request["money"] = wire.money_view(initial["currency"], refund["minor_amount"])
             adapter_request["payment_amount"] = payment["request"]["amount"]
             adapter_request["allocations"] = adapter_allocations(refund["allocations"])
+        if document is not None:
+            if start:
+                with session_scope(tenant_id=tenant) as session:
+                    parent = fiscal.payment_document(session, tenant, payment["id"])
+                    adapter_request["fiscal"] = fiscal.fiscal_input(session, document, refund["allocations"], parent)
+            else:
+                adapter_request.update(fiscal.lookup_identity(document))
+        raw = (adapter.start_refund if start else adapter.lookup_refund)(context, adapter_request)
+        reported = None
+        if document is not None:
+            raw, reported = fiscal.split_observation(raw)
         response = wire.payment_wire_result(
-            (adapter.start_refund if start else adapter.lookup_refund)(context, adapter_request),
-            wire.RefundResult, adapter_request, payment["refund_basis"]["scale"],
+            raw, wire.RefundResult, adapter_request, payment["refund_basis"]["scale"],
         )
     except Exception:
         return initial
-    if response.amount != request["amount"] or response.currency != request["currency"] or response.status == "unknown":
+    if response.amount != request["amount"] or response.currency != request["currency"]:
         return initial
     if response.status == "succeeded" and response.external_id is None:
         return initial
     with session_scope(tenant_id=tenant) as session:
+        payment_order(session, payment["order_id"], lock=True)
         payment_operation = storage.operation(session, tenant, "payment", payment["order_id"], locked=True)
         if payment_operation is None or payment_operation["id"] != payment["id"]:
             raise wire.AdapterError("checkout_refund_not_found")
         table = storage.table(session, REFUNDS)
         current = session.execute(select(table).where(table.c.tenant_id == tenant, table.c.id == identity).with_for_update()).mappings().one()
         monetary = current["result"] or {}
+        if response.status == "unknown":
+            if document is not None:
+                fiscal.observe(session, document, reported)
+            return view(current, payment, receipt_status(session, tenant, "refund", identity))
         if (monetary.get("external_id") and monetary["external_id"] != response.external_id
                 or monetary.get("status") in TERMINAL and monetary["status"] != response.status):
             return view(current,payment,receipt_status(session,tenant,"refund",identity))
@@ -346,4 +384,6 @@ def dispatch(payment, refund, start):
                     apply_payment_order_status(session, paid["order_id"], "refunded")
         if "payment.receipt" in manifest.capabilities:
             record_receipt(session,tenant,"refund",identity,response.receipt_status)
+        if document is not None:
+            fiscal.observe(session, document, reported, close=response.status == "failed")
         return view({**current,"result":monetary},payment,receipt_status(session,tenant,"refund",identity))

@@ -999,6 +999,8 @@ def confirm_manual_payment(tenant_id: TenantId, order_id: str, user_id: SellerUs
 
 @router.patch("/{tenant_id}/orders/{order_id}/fulfillment")
 def update_fulfillment(tenant_id: TenantId, order_id: str, user_id: SellerUser, change: FulfillmentUpdate):
+    from ..services import checkout_fiscal
+
     params = {"tenant": tenant_id, "id": order_id, "channels": list(BUILTIN_ORDER_CHANNELS)}
     with seller_session(tenant_id, user_id, "orders.write", write=True) as session:
         order = session.execute(text("""
@@ -1024,6 +1026,11 @@ def update_fulfillment(tenant_id: TenantId, order_id: str, user_id: SellerUser, 
                     stock.settle(order_id, "consumed")
         if not allowed:
             raise seller_error(409, "seller_fulfillment_transition_conflict")
+        if change.status == "delivered" and order.channel in {"web", "agent"}:
+            try:
+                checkout_fiscal.reserve_settlement(session, tenant_id, order_id)
+            except checkout_wire.AdapterError as exc:
+                raise seller_error(503, str(exc)) from None
         session.execute(text("""
             UPDATE orders SET status = :status, updated_at = clock_timestamp()
             WHERE tenant_id = :tenant AND id = :id

@@ -33,6 +33,9 @@ OPTIONAL = {
         "payment.minor-units": (), "payment.cancel": ("cancel_payment",),
         "payment.refund": ("start_refund", "lookup_refund"),
         "payment.partial-refund": (), "payment.refund.partial": (), "payment.receipt": (),
+        "payment.fiscal-documents": ("fiscal_policy",),
+        "payment.fiscal-settlement": ("issue_fiscal_document", "lookup_fiscal_document"),
+        "payment.fiscal-delivery-observation": (),
     },
     "shipping": {
         "shipping.parcels": (), "shipping.eta": (), "shipping.split": (),
@@ -42,6 +45,9 @@ OPTIONAL = {
 }
 PARTIAL_REFUND = {"payment.partial-refund", "payment.refund.partial"}
 MERCHANT_QUOTE = "shipping.merchant-quote"
+FISCAL_DOCUMENTS = "payment.fiscal-documents"
+FISCAL_SETTLEMENT = "payment.fiscal-settlement"
+FISCAL_DELIVERY_OBSERVATION = "payment.fiscal-delivery-observation"
 
 
 class AdapterError(ValueError):
@@ -169,6 +175,10 @@ class Manifest(Wire):
             raise ValueError("Invalid or unsupported capability set")
         if PARTIAL_REFUND.intersection(self.capabilities) and "payment.refund" not in self.capabilities:
             raise ValueError("Partial refunds require refund capability")
+        if FISCAL_DOCUMENTS in flags and "payment.minor-units" not in flags:
+            raise ValueError("Fiscal documents require minor-unit money")
+        if flags.intersection({FISCAL_SETTLEMENT, FISCAL_DELIVERY_OBSERVATION}) and FISCAL_DOCUMENTS not in flags:
+            raise ValueError("Fiscal settlement and delivery observation require fiscal documents")
         if self.kind == "payment" and any(method.delivery_mode is not None for method in self.methods):
             raise ValueError("Invalid method delivery mode")
         if "shipping.split" in self.capabilities and "shipping.parcels" not in self.capabilities:
@@ -181,6 +191,17 @@ class Manifest(Wire):
 
 
 ReceiptStatus = Literal["pending", "succeeded", "cancelled"]
+
+
+class FiscalPolicy(Wire):
+    mode: Literal["off", "sale", "prepayment_and_settlement"]
+
+
+class FiscalObservation(Wire):
+    document_id: UUID
+    registration_status: Literal["unknown", "pending", "registered", "failed"]
+    delivery_status: Literal["unknown", "pending", "delivered", "failed"]
+    fiscal_external_id: Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_-]{1,64}$")] | None = None
 
 
 class RefundResult(Wire):

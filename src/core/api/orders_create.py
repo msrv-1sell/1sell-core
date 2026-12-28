@@ -784,6 +784,10 @@ def create_order(
                 terms, datetime.fromisoformat(order_result.created_at),
                 order_id=order_id, request_hash=request_hash,
             )
+            if storefront:
+                from ..services import checkout_fiscal
+
+                checkout_fiscal.record_acceptance(s, tenant_id, order_id, terms.version, final_total, currency, shipping)
             set_acceptance_version(response, terms.version)
 
         if idempotency_key and not storefront:

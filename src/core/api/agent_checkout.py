@@ -514,6 +514,12 @@ def purchase_quote(
             )
             if shipping is not None:
                 sale_terms.record(accepted, accepted.accepted_at, order_id=order_id)
+                if chosen is not None:
+                    from ..services import checkout_fiscal
+
+                    checkout_fiscal.record_acceptance(
+                        session, tenant_id, order_id, accepted.version, terms.total, terms.currency, shipping,
+                    )
             stock = AgentStockRepository(session, tenant_id)
             stock.hold(
                 order_id, {item.offer_id: item.qty for item in terms.items}, reserved_at + STOCK_HOLD_TTL,

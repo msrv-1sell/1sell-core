@@ -14,6 +14,7 @@ from ..repositories.agent_stock import AgentStockRepository
 from . import checkout_adapter_refunds as refunds
 from . import checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
 from . import checkout_merchant_address as merchant_address
+from . import checkout_fiscal as fiscal
 
 QUOTE_PREFIX = "v1a_"
 TERMINAL_PAYMENTS = {"succeeded", "failed", "cancelled"}
@@ -145,7 +146,7 @@ def prepare_payment(session, tenant, order, hold, profile_id, profile_version, m
             or payments.latest_id_for_order(order_id) is not None or not order["total"] or order["total"] <= 0):
         raise wire.AdapterError("checkout_adapter_order_conflict")
     storage.lock(session, tenant, profile_id)
-    profile, _, manifest = storage.current(session, tenant, profile_id, "payment", method_id)
+    profile, adapter, manifest = storage.current(session, tenant, profile_id, "payment", method_id)
     if profile["version"] != profile_version:
         raise wire.AdapterError("checkout_adapter_profile_changed")
     if hold.currency != profile["currency"]:
@@ -165,12 +166,21 @@ def prepare_payment(session, tenant, order, hold, profile_id, profile_version, m
             raise wire.AdapterError("checkout_adapter_order_conflict")
         request.update(money=wire.money_view(hold.currency, wire.minor_amount(order["total"], places)),
                        allocations=refunds.adapter_allocations(basis["lines"]), currency_scale=places)
+    policy = fiscal.policy(adapter, manifest, profile["settings"])
+    if policy is not None and policy["mode"] != "off":
+        if not fiscal.enabled():
+            raise wire.AdapterError("checkout_fiscal_unavailable")
+        request["fiscal_mode"] = policy["mode"]
+        request["observe_fiscal_delivery"] = wire.FISCAL_DELIVERY_OBSERVATION in manifest.capabilities
     stock = AgentStockRepository(session, tenant)
     config = SimpleNamespace(provider=profile["adapter_id"], shop_id=None, secret_ref=None, return_url=request["return_url"])
     stock.reserve_payment(order_id, str(identity), order["total"], config)
     payments.create_intent(str(identity), order_id, order["total"], hold.currency, profile["adapter_id"], "pending",
                                {wire.PAYMENT_MARKER: True}, {})
-    return _insert(session, tenant, profile, identity, request, "payment", refund_basis=basis), True
+    row = _insert(session, tenant, profile, identity, request, "payment", refund_basis=basis)
+    if "fiscal_mode" in request:
+        fiscal.reserve_payment(session, row, order, policy)
+    return row, True
 
 
 def _accepted_quote(session, tenant, order_id):
@@ -433,6 +443,10 @@ def expire_queued_payment(session, tenant, order_id, payment_id):
     table = storage.table(session, storage.OPERATION)
     session.execute(update(table).where(table.c.id == current["id"], table.c.tenant_id == tenant)
                     .values(result={"status": "cancelled"}))
+    if fiscal.enabled() and current["request"].get("fiscal_mode"):
+        document = fiscal.payment_document(session, tenant, current["id"])
+        if document is not None:
+            fiscal.observe(session, document, None, close=True)
     return True
 
 
@@ -457,6 +471,14 @@ def _claim_dispatch(row):
             if (order["status"] != "new" or hold is None or hold.due or hold.state != "held"
                     or hold.payment_id != str(row["id"])):
                 raise wire.AdapterError("checkout_adapter_order_conflict")
+            if current["request"].get("fiscal_mode"):
+                if not fiscal.enabled():
+                    raise wire.AdapterError("checkout_fiscal_unavailable")
+                fiscal.check_before_dispatch(session, order, current)
+                document = fiscal.payment_document(session, tenant, current["id"])
+                if document is None:
+                    raise wire.AdapterError("checkout_fiscal_snapshot_unavailable")
+                fiscal.mark_linked_in_flight(session, document)
             stock.mark_dispatch(order_id)
             if not stock.get(order_id).dispatch_started:
                 raise wire.AdapterError("checkout_adapter_order_conflict")
@@ -476,14 +498,20 @@ def dispatch(row, start=False, *, cancel=False):
         return public_operation(row)
     with session_scope(tenant_id=tenant) as session:
         receipt = refunds.receipt_status(session,tenant,kind,row["id"]) if kind == "payment" else None
-        if previous.get("status") in terminal and (kind == "shipping" or receipt in {"succeeded","cancelled"}):
+        fiscal_mode = row["request"].get("fiscal_mode")
+        if fiscal_mode and not fiscal.enabled():
+            return public_operation(row, receipt)
+        document = fiscal.payment_document(session, tenant, row["id"]) if fiscal_mode else None
+        if previous.get("status") in terminal and (kind == "shipping" or (
+            not fiscal.needs_observation(document) if fiscal_mode else receipt in {"succeeded", "cancelled"}
+        )):
             return public_operation(row, receipt)
         profile = storage.profiles(session, tenant, row["profile_id"], row["profile_version"])
         if profile is None:
             raise wire.AdapterError("checkout_adapter_profile_unavailable")
         adapter, manifest = wire.installed(kind, profile["adapter_id"], profile["adapter_version"])
         context = storage.context(profile)
-    if previous.get("status") in terminal and "payment.receipt" not in manifest.capabilities:
+    if previous.get("status") in terminal and not fiscal.needs_observation(document) and "payment.receipt" not in manifest.capabilities:
         return public_operation(row, receipt)
 
     if cancel:
@@ -499,14 +527,26 @@ def dispatch(row, start=False, *, cancel=False):
     method = {"payment": "cancel_payment", "shipping": "cancel_shipment"}[kind] if cancel else (
         {"payment": "start_payment", "shipping": "create_shipment"} if start else
               {"payment": "lookup_payment", "shipping": "lookup_shipment"})[kind]
-    request = {key: value for key, value in row["request"].items() if key != "observe_receipt"}
+    request = {key: value for key, value in row["request"].items()
+               if key not in {"observe_receipt", "fiscal_mode", "observe_fiscal_delivery"}}
     if not start:
         request["external_id"] = previous.get("external_id")
     validator = wire.PaymentResult if kind == "payment" else wire.ShipmentResult
     try:
+        if fiscal_mode and document is None:
+            return public_operation(row, receipt)
+        if document is not None:
+            if start:
+                with session_scope(tenant_id=tenant) as session:
+                    request["fiscal"] = fiscal.fiscal_input(session, document, row["refund_basis"]["lines"])
+            else:
+                request.update(fiscal.lookup_identity(document))
         if kind == "payment" and "money" in request:
             request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
         raw = getattr(adapter, method)(context, request)
+        reported = None
+        if document is not None:
+            raw, reported = fiscal.split_observation(raw)
         validated = (wire.payment_wire_result(raw, validator, request, row["request"].get("currency_scale"))
                      if kind == "payment" else validator.model_validate(raw))
         result = validated.model_dump(exclude_none=True, exclude_defaults=True)
@@ -517,14 +557,20 @@ def dispatch(row, start=False, *, cancel=False):
         return public_operation(row, receipt)
     if kind == "shipping" and "parcel_ids" in request and sorted(result.get("parcel_ids", [])) != request["parcel_ids"]:
         return public_operation(row)
-    if result["status"] == "unknown":
+    if kind == "shipping" and result["status"] == "unknown":
         return public_operation(row, receipt)
     if kind == "payment" and (result["amount"] != row["request"]["amount"] or result["currency"] != row["request"]["currency"]):
         return public_operation(row, receipt)
 
     with session_scope(tenant_id=tenant) as session:
+        if kind == "payment":
+            payment_order(session, row["order_id"], lock=True)
         current = storage.operation(session, tenant, kind, row["order_id"], target=row["target"], locked=True)
         existing = current["result"] or {}
+        if result["status"] == "unknown":
+            if document is not None and existing.get("dispatch_state") != "queued":
+                fiscal.observe(session, document, reported)
+            return public_operation(current, receipt)
         if (existing.get("dispatch_state") == "queued"
                 or existing.get("external_id") and existing["external_id"] != result.get("external_id")):
             return public_operation(current, receipt)
@@ -534,6 +580,8 @@ def dispatch(row, start=False, *, cancel=False):
         if kind == "payment" and "payment.receipt" in manifest.capabilities:
             refunds.record_receipt(session,tenant,"payment",row["id"],status)
             receipt = refunds.receipt_status(session,tenant,"payment",row["id"])
+        if document is not None:
+            fiscal.observe(session, document, reported, close=result["status"] in {"failed", "cancelled"})
         if existing.get("status") in terminal:
             return public_operation(current, receipt)
         statuses = {"pending": 0, "created": 1, "in_transit": 2, "delivered": 3}
