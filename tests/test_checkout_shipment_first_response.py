@@ -20,7 +20,7 @@ ANCHOR = "fixture-private-first-response"
 CONFLICT = "fixture-conflicting-reference"
 
 
-@pytest.mark.parametrize("first_result", ["anchor", "timeout", "lost_database"])
+@pytest.mark.parametrize("first_result", ["anchor", "timeout", "connection", "invalid_result", "lost_database"])
 def test_shipment_first_response_controls_all_recovery(action_fixture, runtime_role, monkeypatch, caplog, first_result):
     import fixture_ship
 
@@ -35,6 +35,10 @@ def test_shipment_first_response_controls_all_recovery(action_fixture, runtime_r
             assert finish.wait(5)
             if first_result == "timeout":
                 raise TimeoutError("Synthetic lost first carrier reply")
+            if first_result == "connection":
+                raise ConnectionError("Synthetic carrier connection closed")
+            if first_result == "invalid_result":
+                return {"status": "unknown", "external_id": ANCHOR, "parcel_ids": ["different-parcel"]}
             return {"status": "unknown", "external_id": ANCHOR, "parcel_ids": request["parcel_ids"],
                     "tracking_number": "unconfirmed-tracking"}
 
@@ -87,7 +91,8 @@ def test_shipment_first_response_controls_all_recovery(action_fixture, runtime_r
     with db.session_scope(tenant_id=tenant) as session:
         saved = session.scalar(text("SELECT result FROM checkout_adapter_operations WHERE id=:id"), {"id": identity})
     expected = {"anchor": {"status": "unknown", "lookup_anchor": ANCHOR},
-                "timeout": {"status": "unknown"}, "lost_database": {"dispatch_state": "in_flight"}}
+                "timeout": {"status": "unknown"}, "connection": {"status": "unknown"},
+                "invalid_result": {"dispatch_state": "in_flight"}, "lost_database": {"dispatch_state": "in_flight"}}
     assert saved == expected[first_result]
     assert terminated == ([True] if first_result == "lost_database" else [])
 
@@ -103,7 +108,7 @@ def test_shipment_first_response_controls_all_recovery(action_fixture, runtime_r
             observed["reference"] = ANCHOR
             assert restarted.post(route, headers=auth).json()["status"] == "pending"
             assert calls[-1] == ("lookup", ANCHOR)
-        elif first_result == "timeout":
+        elif first_result in {"timeout", "connection"}:
             assert repeat.json()["status"] == "pending"
             assert calls == [("create", str(identity)), ("lookup", None)]
         else:

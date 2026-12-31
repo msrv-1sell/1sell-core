@@ -635,20 +635,21 @@ def dispatch(row, start=False, *, cancel=False):
         if kind == "payment" and "money" in request:
             request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
         operation = getattr(adapter, method)
-        if kind == "shipping" or document is not None or wire.PAYMENT_NOTIFICATION in manifest.capabilities:
-            raw = call_private_adapter(operation, context, request)
-        else:
-            raw = operation(context, request)
+        try:
+            if kind == "shipping" or document is not None or wire.PAYMENT_NOTIFICATION in manifest.capabilities:
+                raw = call_private_adapter(operation, context, request)
+            else:
+                raw = operation(context, request)
+        except (ConnectionError, TimeoutError, TimeoutException):
+            if kind != "shipping" or not start:
+                raise
+            raw = {"status": "unknown", "parcel_ids": request.get("parcel_ids", [])}
         reported = None
         if document is not None:
             raw, reported = fiscal.split_observation(raw)
         validated = (wire.payment_wire_result(raw, validator, request, row["request"].get("currency_scale"))
                      if kind == "payment" else validator.model_validate(raw))
         result = validated.model_dump(exclude_none=True, exclude_defaults=True)
-    except (TimeoutError, TimeoutException):
-        if kind != "shipping" or not start:
-            return public_operation(row, receipt, show_redirect=show_redirect)
-        result = {"status": "unknown", "parcel_ids": request.get("parcel_ids", [])}
     except Exception:
         return public_operation(row, receipt, show_redirect=show_redirect)
     redirect = result.get("redirect_url")
