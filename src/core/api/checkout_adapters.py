@@ -427,12 +427,13 @@ def payment_status(order_id: str, request: Request, response: Response, credenti
                    guest_session: GuestSession = None):
     tenant = tenant_for_request(request)
     with session_scope(tenant_id=tenant) as session:
-        owned_payment(session, tenant, order_id, request, credentials, guest_session)
+        order, hold = owned_payment(session, tenant, order_id, request, credentials, guest_session)
         row = storage.operation(session, tenant, "payment", order_id)
         if row is None:
             raise error(wire.AdapterError("checkout_adapter_operation_not_found"))
         accepted_order_headers(session, tenant, order_id, response)
-        result = flow.public_operation(row, refunds.receipt_status(session, tenant, "payment", row["id"]))
+        result = flow.public_operation(row, refunds.receipt_status(session, tenant, "payment", row["id"]),
+                                       show_redirect=order["status"] == "new" and flow.payment_hold_live(hold, row["id"]))
         return {**result, **refunds.buyer_projection(session, tenant, row)}
 
 

@@ -212,6 +212,17 @@ class RefundResult(Wire):
     receipt_status: ReceiptStatus | None = None
 
 
+def payment_redirect_host(value):
+    try:
+        url = urlsplit(value)
+        if (url.scheme == "https" and url.hostname and url.port in (None, 443) and not url.username and not url.password
+                and not any(char.isspace() or ord(char) < 32 or char == "\\" for char in value)):
+            return url.hostname
+    except ValueError:
+        pass
+    return None
+
+
 class PaymentResult(Wire):
     status: Literal["pending", "succeeded", "failed", "cancelled", "unknown"]
     amount: Money
@@ -224,11 +235,8 @@ class PaymentResult(Wire):
     def consistent(self):
         if self.status not in {"unknown", "failed"} and self.external_id is None:
             raise ValueError("Missing external payment identifier")
-        if self.redirect_url is not None:
-            url = urlsplit(self.redirect_url)
-            if (self.status != "pending" or url.scheme != "https" or not url.hostname or url.port not in (None, 443) or url.username or url.password
-                    or any(char.isspace() or ord(char) < 32 or char == "\\" for char in self.redirect_url)):
-                raise ValueError("Invalid checkout redirect")
+        if self.redirect_url is not None and (self.status != "pending" or payment_redirect_host(self.redirect_url) is None):
+            raise ValueError("Invalid checkout redirect")
         return self
 
 

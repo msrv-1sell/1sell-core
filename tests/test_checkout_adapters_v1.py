@@ -424,3 +424,79 @@ def test_courier_quote_binds_exact_destination(isolated):
     assert client.post(ORDERS,headers=host,json={**body,"recipient_address":"Berlin, Test 2"}).status_code==409
     accepted=client.post(ORDERS,headers=host,json={**body,"recipient_address":"Berlin, Test 1"})
     assert accepted.status_code==201 and accepted.json()["total"]==28.74,accepted.text
+
+
+@pytest.mark.parametrize("finish", ["succeeded", "expired", "host_removed"])
+def test_pending_payment_keeps_verified_redirect_for_the_live_intent(isolated, monkeypatch, finish):
+    from time import monotonic
+
+    import fixture_pay
+
+    from src.core.services import payment_reconciliation
+
+    (client, tenant, offer, host, *_), terms, owners = isolated
+    redirect = "https://pay.example.test/session"
+    external_id = "verified-fixture-intent"
+    change = {"status": "pending", "id": external_id}
+    hosts = ["pay.example.test"]
+    calls = []
+    manifest = fixture_pay.Payment.manifest
+    monkeypatch.setattr(fixture_pay.Payment, "manifest", lambda self: {**manifest(self), "redirect_hosts": hosts})
+
+    def start(_self, _context, request):
+        calls.append(("start", request["operation_id"]))
+        return {"status": "pending", "external_id": external_id, "redirect_url": redirect,
+                "amount": request["amount"], "currency": request["currency"]}
+
+    def lookup(_self, _context, request):
+        calls.append(("lookup", request["operation_id"]))
+        return {"status": change["status"], "external_id": change["id"],
+                "amount": request["amount"], "currency": request["currency"]}
+
+    monkeypatch.setattr(fixture_pay.Payment, "start_payment", start)
+    monkeypatch.setattr(fixture_pay.Payment, "lookup_payment", lookup)
+    identity = str(uuid4())
+    version = put(client, tenant, owners[tenant], identity, profile("payment", "returns"))
+    body = {"items": [{"offer_id": offer, "qty": 1}], "fulfillment_method": "pickup",
+            "sale_terms_acceptance": {"version": terms}}
+    placed = client.post(ORDERS, headers=host, json=body)
+    assert placed.status_code == 201
+    order = placed.json()["id"]
+    guest = {**host, "X-Guest-Order-Session": placed.headers["X-Guest-Order-Session"]}
+    method = {"profile_id": identity, "profile_version": version, "method_id": "card"}
+    path = f"{FRONT}/orders/{order}/payment"
+    action = {"type": "redirect", "redirect_url": redirect}
+    first = client.post(path, headers=guest, json=method).json()
+    assert first["next_action"] == action
+    replay = client.post(path, headers=guest, json=method).json()
+    assert replay["operation_id"] == first["operation_id"] and replay["next_action"] == action
+
+    monkeypatch.setattr(payment_reconciliation, "maintenance_tenants", lambda: [tenant])
+    monkeypatch.setattr(payment_reconciliation, "_installed_position", ("", {}))
+    assert payment_reconciliation._scan_installed(monotonic() + 8, 4) == 1
+    assert client.get(path, headers=guest).json()["next_action"] == action
+    with session_scope(tenant_id=tenant) as session:
+        assert session.scalar(text("SELECT next_action FROM payments WHERE id=:id"),
+                              {"id": first["operation_id"]}) == action
+
+    change["id"] = "unrelated-fixture-intent"
+    mismatched = client.post(path, headers=guest, json=method).json()
+    assert mismatched["operation_id"] == first["operation_id"] and "next_action" not in mismatched
+    change["id"] = external_id
+    if finish == "succeeded":
+        change["status"] = "succeeded"
+    elif finish == "expired":
+        with session_scope(tenant_id=tenant) as session:
+            session.execute(text("UPDATE agent_stock_reservations SET expires_at=clock_timestamp()-interval '1 second' "
+                                 "WHERE tenant_id=:tenant AND order_id=:order"), {"tenant": tenant, "order": order})
+        assert "next_action" not in client.get(path, headers=guest).json()
+    else:
+        hosts.clear()
+
+    final = client.post(path, headers=guest, json=method).json()
+    assert final["status"] == ("succeeded" if finish == "succeeded" else "pending")
+    assert "next_action" not in final and "next_action" not in client.get(path, headers=guest).json()
+    with session_scope(tenant_id=tenant) as session:
+        assert session.scalar(text("SELECT next_action FROM payments WHERE id=:id"),
+                              {"id": first["operation_id"]}) == {}
+    assert calls == [("start", first["operation_id"])] + [("lookup", first["operation_id"])] * 4

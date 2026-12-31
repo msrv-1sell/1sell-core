@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
@@ -21,7 +21,11 @@ TERMINAL_PAYMENTS = {"succeeded", "failed", "cancelled"}
 TERMINAL_SHIPMENTS = {"delivered", "failed", "cancelled"}
 
 
-def public_operation(row, receipt=None):
+def payment_hold_live(hold, identity):
+    return hold is not None and hold.state == "held" and not hold.due and hold.payment_id == str(identity)
+
+
+def public_operation(row, receipt=None, *, show_redirect=True):
     result = row["result"] or {}
     result_view = {"tracking_number": result["tracking_number"]} if result.get("tracking_number") else {}
     if row["kind"] == "payment":
@@ -32,7 +36,7 @@ def public_operation(row, receipt=None):
                                                     row["request"]["currency_scale"])
     elif "parcel_ids" in row["request"]:
         result_view["parcel_ids"] = row["request"]["parcel_ids"]
-    if redirect := result.get("redirect_url"):
+    if show_redirect and (redirect := result.get("redirect_url")):
         result_view["next_action"] = {"type": "redirect", "redirect_url": redirect}
     return {"operation_id": row["id"], "profile_id": row["profile_id"], "profile_version": row["profile_version"],
             "method_id": row["method_id"], "order_id": row["order_id"], "status": result.get("status", "unknown"),
@@ -496,11 +500,14 @@ def dispatch(row, start=False, *, cancel=False):
     previous = row["result"] or {}
     if previous.get("dispatch_state") == "queued" and not start:
         return public_operation(row)
+    show_redirect = True
     with session_scope(tenant_id=tenant) as session:
         receipt = refunds.receipt_status(session,tenant,kind,row["id"]) if kind == "payment" else None
+        if kind == "payment" and previous.get("redirect_url"):
+            show_redirect = payment_hold_live(AgentStockRepository(session, tenant).get(row["order_id"]), row["id"])
         fiscal_mode = row["request"].get("fiscal_mode")
         if fiscal_mode and not fiscal.enabled():
-            return public_operation(row, receipt)
+            return public_operation(row, receipt, show_redirect=False)
         document = fiscal.payment_document(session, tenant, row["id"]) if fiscal_mode else None
         if previous.get("status") in terminal and (kind == "shipping" or (
             not fiscal.needs_observation(document) if fiscal_mode else receipt in {"succeeded", "cancelled"}
@@ -512,7 +519,7 @@ def dispatch(row, start=False, *, cancel=False):
         adapter, manifest = wire.installed(kind, profile["adapter_id"], profile["adapter_version"])
         context = storage.context(profile)
     if previous.get("status") in terminal and not fiscal.needs_observation(document) and "payment.receipt" not in manifest.capabilities:
-        return public_operation(row, receipt)
+        return public_operation(row, receipt, show_redirect=show_redirect)
 
     if cancel:
         if f"{kind}.cancel" not in manifest.capabilities:
@@ -552,29 +559,31 @@ def dispatch(row, start=False, *, cancel=False):
                      if kind == "payment" else validator.model_validate(raw))
         result = validated.model_dump(exclude_none=True, exclude_defaults=True)
     except Exception:
-        return public_operation(row, receipt)
+        return public_operation(row, receipt, show_redirect=show_redirect)
     redirect = result.get("redirect_url")
-    if redirect and urlsplit(redirect).hostname not in manifest.redirect_hosts:
-        return public_operation(row, receipt)
+    if redirect and wire.payment_redirect_host(redirect) not in manifest.redirect_hosts:
+        return public_operation(row, receipt, show_redirect=show_redirect)
     if kind == "shipping" and "parcel_ids" in request and sorted(result.get("parcel_ids", [])) != request["parcel_ids"]:
         return public_operation(row)
     if kind == "shipping" and result["status"] == "unknown":
         return public_operation(row, receipt)
     if kind == "payment" and (result["amount"] != row["request"]["amount"] or result["currency"] != row["request"]["currency"]):
-        return public_operation(row, receipt)
+        return public_operation(row, receipt, show_redirect=show_redirect)
 
     with session_scope(tenant_id=tenant) as session:
-        if kind == "payment":
-            payment_order(session, row["order_id"], lock=True)
+        order = payment_order(session, row["order_id"], lock=True) if kind == "payment" else None
         current = storage.operation(session, tenant, kind, row["order_id"], target=row["target"], locked=True)
         existing = current["result"] or {}
+        if kind == "payment" and result["status"] in {"pending", "unknown"}:
+            hold = AgentStockRepository(session, tenant).get(row["order_id"])
+            show_redirect = (order is not None and order["status"] == "new" and payment_hold_live(hold, current["id"]))
         if result["status"] == "unknown":
             if document is not None and existing.get("dispatch_state") != "queued":
                 fiscal.observe(session, document, reported)
-            return public_operation(current, receipt)
+            return public_operation(current, receipt, show_redirect=show_redirect)
         if (existing.get("dispatch_state") == "queued"
                 or existing.get("external_id") and existing["external_id"] != result.get("external_id")):
-            return public_operation(current, receipt)
+            return public_operation(current, receipt, show_redirect=False)
         status = result.pop("receipt_status", None)
         if existing.get("status") in terminal and result["status"] != existing["status"]:
             return public_operation(current, receipt)
@@ -585,6 +594,12 @@ def dispatch(row, start=False, *, cancel=False):
             fiscal.observe(session, document, reported, close=result["status"] in {"failed", "cancelled"})
         if existing.get("status") in terminal:
             return public_operation(current, receipt)
+        if kind == "payment" and result["status"] == "pending":
+            if not show_redirect:
+                result.pop("redirect_url", None)
+            elif (not redirect and existing.get("status") == "pending" and existing.get("external_id") == result["external_id"]
+                  and (saved := existing.get("redirect_url")) and wire.payment_redirect_host(saved) in manifest.redirect_hosts):
+                result["redirect_url"] = saved
         statuses = {"pending": 0, "created": 1, "in_transit": 2, "delivered": 3}
         if kind == "shipping" and statuses.get(result["status"], 3) < statuses.get(existing.get("status"), -1):
             return public_operation(current)
@@ -601,4 +616,4 @@ def dispatch(row, start=False, *, cancel=False):
             if payment["status"] != result["status"]:
                 payments.add_event(payment["id"], "intent.reconciled", {"status": result["status"]}, None)
                 apply_payment_order_status(session, row["order_id"], result["status"])
-        return public_operation({**current, "result": result}, receipt)
+        return public_operation({**current, "result": result}, receipt, show_redirect=show_redirect)
