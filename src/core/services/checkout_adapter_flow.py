@@ -1,5 +1,6 @@
 """Quote binding and one-time external writes with version-pinned lookup."""
 
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -12,6 +13,8 @@ from ..db import session_scope
 from ..repositories.payments import PaymentsRepository, apply_payment_order_status, payment_order
 from ..repositories.agent_stock import AgentStockRepository
 from . import checkout_adapter_refunds as refunds
+from . import checkout_shipment_actions as shipment_actions
+from .checkout_private_transport import call_adapter as call_private_adapter
 from . import checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
 from . import checkout_merchant_address as merchant_address
 from . import checkout_fiscal as fiscal
@@ -314,11 +317,11 @@ def prepare_shipment(session, tenant, order_id, target=None, parcel_ids=None):
     return _insert(session, tenant, profile, identity, request, "shipping", target), True
 
 
-def shipment_operation(session, tenant, order_id, target):
+def shipment_operation(session, tenant, order_id, target, *, locked=False):
     if target is not None:
-        return storage.operation(session, tenant, "shipping", order_id, target=target)
+        return storage.operation(session, tenant, "shipping", order_id, target=target, locked=locked)
     _, parcel = shipment_target(session, tenant, order_id, None)
-    return storage.operation(session, tenant, "shipping", order_id, target=parcel["id"] if parcel else "")
+    return storage.operation(session, tenant, "shipping", order_id, target=parcel["id"] if parcel else "", locked=locked)
 
 
 def shipment_projection(session, tenant, order_id, *, status=None, seller_view=False, can_write=False):
@@ -345,6 +348,22 @@ def shipment_projection(session, tenant, order_id, *, status=None, seller_view=F
     operations = session.execute(select(table).where(table.c.tenant_id == tenant, table.c.kind == "shipping",
                                  table.c.order_id == order_id).order_by(table.c.target)).mappings()
     shipments = []
+    async_cancel = "shipping.cancel-async" in capabilities
+    async_label = "shipping.label-async" in capabilities
+    async_enabled = shipment_actions.enabled()
+    action_statuses = defaultdict(dict)
+    if async_enabled and (async_cancel or async_label):
+        actions = storage.table(session, shipment_actions.TABLE)
+        kinds = [action for action, admitted in (("cancel", async_cancel), ("label", async_label)) if admitted]
+        for operation, action, result in session.execute(select(
+            actions.c.shipment_operation_id, actions.c.action, actions.c.status,
+        ).where(
+            actions.c.tenant_id == tenant, actions.c.action.in_(kinds),
+            actions.c.shipment_operation_id.in_(select(table.c.id).where(
+                table.c.tenant_id == tenant, table.c.kind == "shipping", table.c.order_id == order_id,
+            )),
+        )):
+            action_statuses[operation][action] = result
     for row in operations:
         ids = row["request"].get("parcel_ids", [row["target"]] if row["target"] in lookup else [])
         assigned.update(ids)
@@ -357,13 +376,25 @@ def shipment_projection(session, tenant, order_id, *, status=None, seller_view=F
         if seller_view:
             state = projected["status"]
             actions = []
+            saved_actions = action_statuses.get(row["id"], {})
+            has_reference = bool((row["result"] or {}).get("external_id"))
             if capabilities and can_write and state not in TERMINAL_SHIPMENTS:
                 actions.append("reconcile")
-                if state in {"pending", "created"} and "shipping.cancel" in capabilities and (row["result"] or {}).get("external_id"):
+                can_cancel = (async_enabled and "cancel" not in saved_actions
+                              if async_cancel else "shipping.cancel" in capabilities)
+                if can_cancel and state in {"pending", "created"} and has_reference:
                     actions.append("cancel")
-            if state in {"created", "in_transit", "delivered"} and "shipping.label" in capabilities:
-                actions.append("label")
+            if state in {"created", "in_transit", "delivered"}:
+                if async_label:
+                    if saved_actions.get("label") == "succeeded":
+                        actions.append("label")
+                    elif async_enabled and can_write and has_reference and "label" not in saved_actions:
+                        actions.append("prepare_label")
+                elif "shipping.label" in capabilities:
+                    actions.append("label")
             projected["actions"] = actions
+            if saved_actions:
+                projected["action_statuses"] = saved_actions
         shipments.append(projected)
     if seller_view:
         unassigned = sorted(lookup.keys() - assigned)
@@ -406,15 +437,24 @@ def shipment_label(row):
     if result.get("status") in {None, "unknown", "failed", "cancelled"}:
         raise wire.AdapterError("checkout_adapter_order_conflict")
     with session_scope(tenant_id=tenant) as session:
-        profile = storage.profiles(session, tenant, row["profile_id"], row["profile_version"])
-        if profile is None:
-            raise wire.AdapterError("checkout_adapter_profile_unavailable")
-        adapter, manifest = wire.installed("shipping", profile["adapter_id"], profile["adapter_version"])
+        adapter, manifest, profile = shipment_actions.adapter_for(session, row)
+        external_id = result.get("external_id")
+        request = {**row["request"], "external_id": external_id}
+        async_label = "shipping.label-async" in manifest.capabilities
+        if async_label:
+            if not shipment_actions.enabled():
+                raise wire.AdapterError("checkout_adapter_method_unavailable")
+            action = shipment_actions.action_for(session, row, "label")
+            if action is None or action["status"] != "succeeded" or action["shipment_ref"] != external_id:
+                raise wire.AdapterError("checkout_shipment_action_not_ready_conflict")
+            request.update(shipment_actions.request_for(row, action))
+        elif "shipping.label" not in manifest.capabilities:
+            raise wire.AdapterError("checkout_adapter_method_unavailable")
+        elif external_id is None:
+            raise wire.AdapterError("checkout_adapter_label_unavailable")
         context = storage.context(profile)
-    if "shipping.label" not in manifest.capabilities:
-        raise wire.AdapterError("checkout_adapter_method_unavailable")
     try:
-        label = adapter.label(context, {**row["request"], "external_id": result["external_id"]})
+        label = call_private_adapter(adapter.label, context, request) if async_label else adapter.label(context, request)
         if (set(label) != {"status", "content_type", "content"} or label["status"] != "ready"
                 or label["content_type"] != "application/pdf" or type(label["content"]) is not bytes
                 or len(label["content"]) > 2_000_000 or not label["content"].startswith(b"%PDF-")):

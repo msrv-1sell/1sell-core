@@ -20,6 +20,7 @@ from ..repositories.tenants import maintenance_tenants
 from . import checkout_adapter_flow as installed_flow, checkout_adapter_refunds as installed_refunds
 from . import checkout_adapters as installed_wire
 from . import checkout_fiscal as fiscal
+from . import checkout_shipment_actions as shipment_actions
 from .checkout_legacy_ports import LegacyPortUnavailable, configured_pins
 from .checkout_provider_profiles import provider_encryption_key
 
@@ -231,6 +232,7 @@ _INSTALLED_CANDIDATES = """
                 AND e.kind='refund' AND e.operation_id=r.id AND e.status IN ('succeeded','cancelled'))) {refund_fiscal}
         )
         {settlement_fiscal}
+        {shipment_action}
     ) operations
     WHERE CAST(:after_at AS timestamptz) IS NULL OR (at,id,kind) > (:after_at,:after_id,:after_kind)
     ORDER BY at,id,kind LIMIT :limit
@@ -245,8 +247,13 @@ _FISCAL_OBSERVABLE = """
 
 
 def _installed_candidates():
+    due_actions = ("""UNION ALL SELECT a.created_at, 'shipment-action', a.id, '', ''
+        FROM checkout_shipment_actions a WHERE a.tenant_id=:tenant
+        AND a.claimed_at IS NOT NULL AND a.status IN ('unknown','pending')""" if shipment_actions.enabled() else "")
     if not fiscal.enabled():
-        return _INSTALLED_CANDIDATES.format(payment_fiscal="", refund_fiscal="", settlement_fiscal="")
+        return _INSTALLED_CANDIDATES.format(
+            payment_fiscal="", refund_fiscal="", settlement_fiscal="", shipment_action=due_actions,
+        )
     return _INSTALLED_CANDIDATES.format(
         payment_fiscal=f"""OR EXISTS (SELECT FROM checkout_fiscal_documents d
             WHERE d.tenant_id=o.tenant_id AND d.payment_id=o.id AND d.purpose IN ('sale','prepayment')
@@ -256,6 +263,7 @@ def _installed_candidates():
         settlement_fiscal=f"""UNION ALL SELECT d.created_at, 'settlement', d.id, d.order_id, ''
             FROM checkout_fiscal_documents d WHERE d.tenant_id=:tenant AND d.purpose='settlement'
             AND {_FISCAL_OBSERVABLE}""",
+        shipment_action=due_actions,
     )
 
 
@@ -290,6 +298,9 @@ def _scan_installed(deadline, budget):
             processed += 1
             checked += 1
             try:
+                if item.kind == "shipment-action":
+                    shipment_actions.reconcile(tenant, item.id, bind=_engine)
+                    continue
                 if item.kind == "settlement":
                     fiscal.reconcile_settlement(tenant, item.id, bind=_engine)
                     continue

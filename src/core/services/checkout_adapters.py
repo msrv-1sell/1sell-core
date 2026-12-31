@@ -41,6 +41,8 @@ OPTIONAL = {
         "shipping.parcels": (), "shipping.eta": (), "shipping.split": (),
         "shipping.tracking": ("lookup_shipment",), "shipping.cancel": ("cancel_shipment",),
         "shipping.label": ("label",),
+        "shipping.cancel-async": ("start_shipment_action", "lookup_shipment_action"),
+        "shipping.label-async": ("start_shipment_action", "lookup_shipment_action", "label"),
     },
 }
 PARTIAL_REFUND = {"payment.partial-refund", "payment.refund.partial"}
@@ -300,6 +302,16 @@ class ShipmentResult(Wire):
         if self.status in {"created", "in_transit", "delivered"} and self.external_id is None:
             raise ValueError("Missing external shipment identifier")
         return self
+
+
+ShipmentAction = Literal["cancel", "label"]
+ShipmentActionStatus = Literal["pending", "succeeded", "failed", "unknown"]
+
+
+class ShipmentActionResult(Wire):
+    operation_id: UUID
+    status: ShipmentActionStatus
+    action_ref: Reference | None = None
 
 
 def enabled():

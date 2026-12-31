@@ -15,6 +15,7 @@ from uuid import uuid4
 from fastapi import APIRouter, File, Form, Query, Request, Response, UploadFile
 from PIL import Image, ImageOps
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StrictInt, StringConstraints, model_validator
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import and_, func, select, text
 
 from ..catalog_attributes import catalog_attributes, display_attribute, edited_attribute
@@ -1079,7 +1080,8 @@ class SellerShipmentActions(BaseModel):
     parcel_ids: list[str]
     status: str | None
     tracking_number: str | None = None
-    actions: list[Literal["create", "reconcile", "cancel", "label"]]
+    actions: list[Literal["create", "reconcile", "cancel", "label"] | SkipJsonSchema[Literal["prepare_label"]]]
+    action_statuses: SkipJsonSchema[dict[checkout_wire.ShipmentAction, checkout_wire.ShipmentActionStatus] | None] = None
 
 
 class SellerCarrierParcelSize(BaseModel):

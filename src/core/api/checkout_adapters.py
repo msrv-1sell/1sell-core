@@ -15,6 +15,7 @@ from ..repositories.agent_checkout import AgentCheckoutRepository
 from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.payments import managed_carrier_order
 from ..services import checkout_adapter_refunds as refunds
+from ..services import checkout_shipment_actions as shipment_actions
 from ..services import checkout_adapter_flow as flow, checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
 from ..services.checkout_common import claim_quote_attempt
 from ..services import checkout_merchant_address as merchant_address
@@ -540,11 +541,64 @@ def read_shipment(tenant_id, order_id, user_id, target, *, write=False):
     return row
 
 
+def perform_shipment_action(tenant_id, order_id, target, user_id, action, *, legacy_cancel=False):
+    with seller_session(tenant_id, user_id, "orders.write", write=True) as session:
+        shipment = flow.shipment_operation(session, tenant_id, order_id, target, locked=True)
+        if shipment is None:
+            raise wire.AdapterError("checkout_adapter_operation_not_found")
+        if legacy_cancel and (shipment["result"] or {}).get("status") in flow.TERMINAL_SHIPMENTS:
+            return flow.public_operation(shipment)
+        adapter, manifest, profile = shipment_actions.adapter_for(session, shipment)
+        async_action = f"shipping.{action}-async" in manifest.capabilities
+        if async_action:
+            if not shipment_actions.enabled():
+                raise wire.AdapterError("checkout_adapter_method_unavailable")
+            context = storage.context(profile)
+            row, start = shipment_actions.reserve(session, shipment, action)
+        elif not legacy_cancel:
+            raise wire.AdapterError("checkout_adapter_method_unavailable")
+    if not async_action:
+        return flow.dispatch(shipment, cancel=True)
+    outcome = shipment_actions.dispatch(shipment, row, adapter, context, start=start)
+    if legacy_cancel:
+        return flow.public_operation(read_shipment(tenant_id, order_id, user_id, target))
+    return shipment_actions.public(outcome)
+
+
 @seller.post("/orders/{order_id}/shipments/{target}/cancel")
 def cancel_shipment(tenant_id: TenantId, order_id: str, target: wire.ID, user_id: SellerUser):
     require_enabled()
     try:
-        return flow.dispatch(read_shipment(tenant_id, order_id, user_id, target, write=True), cancel=True)
+        return perform_shipment_action(tenant_id, order_id, target, user_id, "cancel", legacy_cancel=True)
+    except wire.AdapterError as exc:
+        raise error(exc) from None
+
+
+@seller.post("/orders/{order_id}/shipments/{target}/actions/{action}")
+def start_shipment_action(tenant_id: TenantId, order_id: str, target: wire.ID, action: wire.ShipmentAction,
+                          user_id: SellerUser, response: Response):
+    require_enabled()
+    response.headers["Cache-Control"] = "private, no-store"
+    try:
+        return perform_shipment_action(tenant_id, order_id, target, user_id, action)
+    except wire.AdapterError as exc:
+        raise error(exc) from None
+
+
+@seller.get("/orders/{order_id}/shipments/{target}/actions/{action}")
+def shipment_action_status(tenant_id: TenantId, order_id: str, target: wire.ID, action: wire.ShipmentAction,
+                           user_id: SellerUser, response: Response):
+    require_enabled()
+    try:
+        if not shipment_actions.enabled():
+            raise wire.AdapterError("checkout_shipment_action_not_found")
+        with seller_session(tenant_id, user_id, "orders.read") as session:
+            shipment = flow.shipment_operation(session, tenant_id, order_id, target)
+            row = shipment_actions.action_for(session, shipment, action) if shipment is not None else None
+            if row is None:
+                raise wire.AdapterError("checkout_shipment_action_not_found")
+            response.headers["Cache-Control"] = "private, no-store"
+            return shipment_actions.public(row)
     except wire.AdapterError as exc:
         raise error(exc) from None
 
