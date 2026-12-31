@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, St
 
 CONTRACT = "checkout-adapter/v1"
 PAYMENT_MARKER = "checkout_adapter_v1"
+PAYMENT_NOTIFICATION = "payment.notification-verify"
 Kind = Literal["payment", "shipping"]
 ID = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9-]{0,62}$")]
 Version = Annotated[str, StringConstraints(pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(?:[a-z0-9.-]{1,24})?$")]
@@ -36,6 +37,7 @@ OPTIONAL = {
         "payment.fiscal-documents": ("fiscal_policy",),
         "payment.fiscal-settlement": ("issue_fiscal_document", "lookup_fiscal_document"),
         "payment.fiscal-delivery-observation": (),
+        PAYMENT_NOTIFICATION: ("payment_notification_binding", "verify_payment_notification"),
     },
     "shipping": {
         "shipping.parcels": (), "shipping.eta": (), "shipping.split": (),

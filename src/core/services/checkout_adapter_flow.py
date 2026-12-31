@@ -13,6 +13,7 @@ from ..db import session_scope
 from ..repositories.payments import PaymentsRepository, apply_payment_order_status, payment_order
 from ..repositories.agent_stock import AgentStockRepository
 from . import checkout_adapter_refunds as refunds
+from . import checkout_payment_notifications as notifications
 from . import checkout_shipment_actions as shipment_actions
 from .checkout_private_transport import call_adapter as call_private_adapter
 from . import checkout_adapter_storage as storage, checkout_adapters as wire, checkout_logistics as logistics
@@ -158,7 +159,7 @@ def prepare_payment(session, tenant, order, hold, profile_id, profile_version, m
         raise wire.AdapterError("checkout_adapter_profile_changed")
     if hold.currency != profile["currency"]:
         raise wire.AdapterError("checkout_adapter_currency_mismatch")
-    storage.context(profile)
+    profile_context = storage.context(profile)
     identity = uuid4()
     places = wire.scale(hold.currency)
     basis = (refunds.basis(session, tenant, order_id, order["total"], places)
@@ -185,6 +186,7 @@ def prepare_payment(session, tenant, order, hold, profile_id, profile_version, m
     payments.create_intent(str(identity), order_id, order["total"], hold.currency, profile["adapter_id"], "pending",
                                {wire.PAYMENT_MARKER: True}, {})
     row = _insert(session, tenant, profile, identity, request, "payment", refund_basis=basis)
+    notifications.bind(session, row, adapter, manifest, profile_context)
     if "fiscal_mode" in request:
         fiscal.reserve_payment(session, row, order, policy)
     return row, True
@@ -591,7 +593,10 @@ def dispatch(row, start=False, *, cancel=False):
         if kind == "payment" and "money" in request:
             request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
         operation = getattr(adapter, method)
-        raw = fiscal.call_adapter(operation, context, request) if document is not None else operation(context, request)
+        if document is not None or wire.PAYMENT_NOTIFICATION in manifest.capabilities:
+            raw = call_private_adapter(operation, context, request)
+        else:
+            raw = operation(context, request)
         reported = None
         if document is not None:
             raw, reported = fiscal.split_observation(raw)

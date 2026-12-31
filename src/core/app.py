@@ -147,6 +147,8 @@ def create_app() -> FastAPI:
 
     app.include_router(checkout_adapters.seller)
     app.include_router(checkout_adapters.storefront)
+    from .api.checkout_payment_notifications import router as payment_notifications_router
+    app.include_router(payment_notifications_router)
 
     # Заказы/экспорт
     try:

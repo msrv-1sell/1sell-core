@@ -19,6 +19,7 @@ from ..repositories.agent_stock import AgentStockRepository
 from ..repositories.tenants import maintenance_tenants
 from . import checkout_adapter_flow as installed_flow, checkout_adapter_refunds as installed_refunds
 from . import checkout_adapters as installed_wire
+from . import checkout_payment_notifications as notifications
 from . import checkout_fiscal as fiscal
 from . import checkout_shipment_actions as shipment_actions
 from .checkout_legacy_ports import LegacyPortUnavailable, configured_pins
@@ -267,6 +268,21 @@ def _installed_candidates():
     )
 
 
+def _wake_payment(tenant):
+    from . import checkout_adapter_storage as storage
+
+    wake = None
+    try:
+        with session_scope(tenant_id=tenant, bind=_engine) as session:
+            wake = notifications.take_wake(session, tenant)
+            row = storage.operation(session, tenant, "payment", wake.order_id) if wake is not None else None
+        if row is not None and row["id"] == wake.operation_id:
+            installed_flow.dispatch(row)
+    except Exception:
+        logger.warning("Installed checkout notification lookup deferred")
+    return wake.operation_id if wake is not None else None
+
+
 def _scan_installed(deadline, budget):
     global _installed_position
     from . import checkout_adapter_storage as storage
@@ -285,6 +301,10 @@ def _scan_installed(deadline, budget):
         last_tenant = tenant
         after_at, after_id, after_kind = cursors.get(tenant, (None, None, None))
         limit = min(PER_TENANT, budget - checked)
+        woken = _wake_payment(tenant) if notifications.enabled() and limit > 1 else None
+        if woken is not None:
+            checked += 1
+            limit -= 1
         with session_scope(tenant_id=tenant, bind=_engine) as session:
             installed_refunds.release_stale_queued(session, tenant)
             work = session.execute(text(_installed_candidates()), dict(
@@ -297,6 +317,8 @@ def _scan_installed(deadline, budget):
             cursors[tenant] = item.at, item.id, item.kind
             processed += 1
             checked += 1
+            if item.kind == "payment" and item.id == woken:
+                continue
             try:
                 if item.kind == "shipment-action":
                     shipment_actions.reconcile(tenant, item.id, bind=_engine)
