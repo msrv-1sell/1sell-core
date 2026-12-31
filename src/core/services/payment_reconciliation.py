@@ -219,8 +219,8 @@ _INSTALLED_CANDIDATES = """
                     AND NOT EXISTS (SELECT FROM checkout_adapter_receipt_events e
                         WHERE e.tenant_id=o.tenant_id AND e.kind='payment' AND e.operation_id=o.id
                         AND e.status IN ('succeeded','cancelled'))) {payment_fiscal}))
-            OR (kind='shipping' AND COALESCE(result->>'status','unknown')
-                NOT IN ('delivered','failed','cancelled'))
+            OR (kind='shipping' AND COALESCE(result->>'dispatch_state','') <> 'in_flight'
+                AND COALESCE(result->>'status','unknown') NOT IN ('delivered','failed','cancelled'))
         )
         UNION ALL
         SELECT r.created_at, 'refund', r.id, o.order_id, ''

@@ -7,7 +7,9 @@ from types import SimpleNamespace
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
+from httpx import TimeoutException
 from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import OperationalError
 
 from ..db import session_scope
 from ..repositories.payments import PaymentsRepository, apply_payment_order_status, payment_order
@@ -536,11 +538,47 @@ def _claim_dispatch(row):
         return True
 
 
+def _record_shipment(row, result, *, first_response):
+    tenant = row["tenant_id"]
+    try:
+        with session_scope(tenant_id=tenant) as session:
+            current = storage.operation(session, tenant, "shipping", row["order_id"], target=row["target"], locked=True)
+            if current is None or any(current[key] != row[key] for key in
+                                      ("id", "profile_id", "profile_version", "method_id", "request")):
+                return public_operation(row)
+            existing = current["result"] or {}
+            phase = existing.get("dispatch_state")
+            if phase == "queued" or (phase == "in_flight") != first_response:
+                return public_operation(current)
+            status = existing.get("status")
+            if status in TERMINAL_SHIPMENTS:
+                return public_operation(current)
+            anchor = existing.get("lookup_anchor") or existing.get("external_id")
+            observed = result.get("external_id")
+            if anchor and observed != anchor:
+                return public_operation(current)
+            if result["status"] == "unknown":
+                if not first_response:
+                    return public_operation(current)
+                # The private first-response reference is only for lookup.
+                result = {"status": "unknown", **({"lookup_anchor": observed} if observed else {})}
+            ranks = {"pending": 0, "created": 1, "in_transit": 2, "delivered": 3}
+            if ranks.get(result["status"], 3) < ranks.get(status, -1):
+                return public_operation(current)
+            table = storage.table(session, storage.OPERATION)
+            session.execute(update(table).where(table.c.id == row["id"], table.c.tenant_id == tenant).values(result=result))
+        return public_operation({**current, "result": result})
+    except OperationalError:
+        # Without a committed first response, the durable claim still blocks lookup.
+        return public_operation(row)
+
+
 def dispatch(row, start=False, *, cancel=False):
     tenant, kind = row["tenant_id"], row["kind"]
     terminal = TERMINAL_PAYMENTS if kind == "payment" else TERMINAL_SHIPMENTS
     previous = row["result"] or {}
-    if previous.get("dispatch_state") == "queued" and not start:
+    phase = previous.get("dispatch_state")
+    if (phase == "queued" and not start) or (kind == "shipping" and phase == "in_flight"):
         return public_operation(row)
     show_redirect = True
     with session_scope(tenant_id=tenant) as session:
@@ -573,6 +611,8 @@ def dispatch(row, start=False, *, cancel=False):
     if start:
         start = _claim_dispatch(row)
         row = {**row, "result": {"dispatch_state": "in_flight"}}
+        if kind == "shipping" and not start:
+            return public_operation(row)
     method = {"payment": "cancel_payment", "shipping": "cancel_shipment"}[kind] if cancel else (
         {"payment": "start_payment", "shipping": "create_shipment"} if start else
               {"payment": "lookup_payment", "shipping": "lookup_shipment"})[kind]
@@ -580,6 +620,8 @@ def dispatch(row, start=False, *, cancel=False):
                if key not in {"observe_receipt", "fiscal_mode", "observe_fiscal_delivery"}}
     if not start:
         request["external_id"] = previous.get("external_id")
+        if kind == "shipping" and not cancel and "lookup_anchor" in previous:
+            request["external_id"] = previous["lookup_anchor"]
     validator = wire.PaymentResult if kind == "payment" else wire.ShipmentResult
     try:
         if fiscal_mode and document is None:
@@ -593,7 +635,7 @@ def dispatch(row, start=False, *, cancel=False):
         if kind == "payment" and "money" in request:
             request = {key: value for key, value in request.items() if key not in {"amount", "currency", "currency_scale"}}
         operation = getattr(adapter, method)
-        if document is not None or wire.PAYMENT_NOTIFICATION in manifest.capabilities:
+        if kind == "shipping" or document is not None or wire.PAYMENT_NOTIFICATION in manifest.capabilities:
             raw = call_private_adapter(operation, context, request)
         else:
             raw = operation(context, request)
@@ -603,15 +645,19 @@ def dispatch(row, start=False, *, cancel=False):
         validated = (wire.payment_wire_result(raw, validator, request, row["request"].get("currency_scale"))
                      if kind == "payment" else validator.model_validate(raw))
         result = validated.model_dump(exclude_none=True, exclude_defaults=True)
+    except (TimeoutError, TimeoutException):
+        if kind != "shipping" or not start:
+            return public_operation(row, receipt, show_redirect=show_redirect)
+        result = {"status": "unknown", "parcel_ids": request.get("parcel_ids", [])}
     except Exception:
         return public_operation(row, receipt, show_redirect=show_redirect)
     redirect = result.get("redirect_url")
     if redirect and wire.payment_redirect_host(redirect) not in manifest.redirect_hosts:
         return public_operation(row, receipt, show_redirect=show_redirect)
-    if kind == "shipping" and "parcel_ids" in request and sorted(result.get("parcel_ids", [])) != request["parcel_ids"]:
-        return public_operation(row)
-    if kind == "shipping" and result["status"] == "unknown":
-        return public_operation(row, receipt)
+    if kind == "shipping":
+        if "parcel_ids" in request and sorted(result.get("parcel_ids", [])) != request["parcel_ids"]:
+            return public_operation(row)
+        return _record_shipment(row, result, first_response=start)
     if kind == "payment" and (result["amount"] != row["request"]["amount"] or result["currency"] != row["request"]["currency"]):
         return public_operation(row, receipt, show_redirect=show_redirect)
 
@@ -645,9 +691,6 @@ def dispatch(row, start=False, *, cancel=False):
             elif (not redirect and existing.get("status") == "pending" and existing.get("external_id") == result["external_id"]
                   and (saved := existing.get("redirect_url")) and wire.payment_redirect_host(saved) in manifest.redirect_hosts):
                 result["redirect_url"] = saved
-        statuses = {"pending": 0, "created": 1, "in_transit": 2, "delivered": 3}
-        if kind == "shipping" and statuses.get(result["status"], 3) < statuses.get(existing.get("status"), -1):
-            return public_operation(current)
         table = storage.table(session, storage.OPERATION)
         session.execute(update(table).where(table.c.id == row["id"], table.c.tenant_id == tenant).values(result=result))
         if kind == "payment":
